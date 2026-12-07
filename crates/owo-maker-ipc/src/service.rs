@@ -221,14 +221,23 @@ impl<B: CadToolBackend> MakerService<B> {
 
     /// Human-confirmed resolution of a staged Micro-Approval Card (`owo ui maker` or CLI).
     ///
-    /// On [`ApprovalDecision::Approve`], atomically marks the card approved and executes the exact
-    /// staged mutation once. On [`ApprovalDecision::Deny`], marks the card denied without mutating
-    /// workspace or config files.
+    /// On [`ApprovalDecision::Approve`], re-verifies that policy is not `Off`, verifies the staged
+    /// target matches this service's configured paths, atomically marks the card approved under
+    /// exclusive lock, and executes the exact staged mutation once. On [`ApprovalDecision::Deny`],
+    /// marks the card denied without mutating workspace or config files.
     pub fn resolve_approval(
         &self,
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<Value, IpcError> {
+        if decision == ApprovalDecision::Approve {
+            let policy = self.effective_policy();
+            if policy.tier == PolicyTier::Off {
+                return Err(IpcError::Approval(
+                    "cannot apply approval card while mcp-policy.toml resolves to Off".to_owned(),
+                ));
+            }
+        }
         let card = self.approvals.resolve(approval_id, decision)?;
         if decision == ApprovalDecision::Deny {
             return Ok(json!({
@@ -243,12 +252,18 @@ impl<B: CadToolBackend> MakerService<B> {
                 config_path,
                 proposed_toml,
             } => {
+                if Path::new(config_path) != self.config.maker_config_path {
+                    return Err(IpcError::Approval(format!(
+                        "staged config_path '{config_path}' does not match active maker.toml path"
+                    )));
+                }
                 let parsed = MakerConfig::from_toml(proposed_toml).map_err(|err| {
                     IpcError::Approval(format!("staged maker.toml failed re-validation: {err}"))
                 })?;
-                let saved = save_to_path(Path::new(config_path), &parsed).map_err(|err| {
-                    IpcError::Approval(format!("failed committing approved maker.toml: {err}"))
-                })?;
+                let saved =
+                    save_to_path(&self.config.maker_config_path, &parsed).map_err(|err| {
+                        IpcError::Approval(format!("failed committing approved maker.toml: {err}"))
+                    })?;
                 Ok(json!({
                     "status": "approved_and_applied",
                     "approval_id": card.approval_id,
@@ -257,10 +272,16 @@ impl<B: CadToolBackend> MakerService<B> {
                 }))
             }
             ApprovalAction::ToolWrite {
+                wire_tool,
                 internal_tool,
                 arguments,
                 ..
             } => {
+                if wire_to_internal_tool(wire_tool) != Some(internal_tool.as_str()) {
+                    return Err(IpcError::Approval(format!(
+                        "staged tool mapping mismatch: '{wire_tool}' -> '{internal_tool}'"
+                    )));
+                }
                 let server_cfg = ServerConfig::new(self.config.workspace_root.clone(), false);
                 match dispatch_tool_call(&self.backend, &server_cfg, internal_tool, arguments) {
                     DispatchOutcome::Success(payload) => Ok(json!({
@@ -475,7 +496,7 @@ impl<B: CadToolBackend> MakerService<B> {
         arguments: &Value,
         tier: PolicyTier,
     ) -> Option<(String, Vec<String>)> {
-        let targets = extract_target_paths(arguments);
+        let targets = extract_target_paths(wire_name, arguments);
         if wire_name == "owo_maker_ecad_check_drc"
             && arguments
                 .get("save_board")
@@ -732,37 +753,83 @@ fn config_propose_schema() -> Value {
     })
 }
 
-fn extract_target_paths(arguments: &Value) -> Vec<String> {
+/// Maximum recursion depth when scanning an existing output directory for frozen baselines.
+const MAX_BASELINE_SCAN_DEPTH: usize = 8;
+/// Maximum directory entries inspected during a baseline scan before escalating fail-closed.
+const MAX_BASELINE_SCAN_ENTRIES: usize = 2048;
+
+fn extract_target_paths(wire_name: &str, arguments: &Value) -> Vec<String> {
     let mut paths = Vec::new();
-    if let Some(obj) = arguments.as_object() {
-        for key in ["output_dir", "output_path", "pcb_path", "sch_path"] {
-            if let Some(val) = obj.get(key).and_then(Value::as_str) {
+    let Some(obj) = arguments.as_object() else {
+        return paths;
+    };
+
+    for key in ["output_dir", "output_path"] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+            paths.push(val.to_owned());
+        }
+    }
+
+    if wire_name == "owo_maker_ecad_check_drc"
+        && obj
+            .get("save_board")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        && let Some(pcb) = obj.get("pcb_path").and_then(Value::as_str)
+    {
+        paths.push(pcb.to_owned());
+    }
+
+    if let Some(glb) = obj.get("glb_export").and_then(Value::as_object) {
+        for key in ["output_path", "manifest_path"] {
+            if let Some(val) = glb.get(key).and_then(Value::as_str) {
                 paths.push(val.to_owned());
             }
         }
-        if let Some(glb_out) = obj
-            .get("glb_export")
-            .and_then(|v| v.get("output_path"))
-            .and_then(Value::as_str)
-        {
-            paths.push(glb_out.to_owned());
+    }
+
+    for array_key in ["renders", "stl_exports"] {
+        if let Some(items) = obj.get(array_key).and_then(Value::as_array) {
+            for item in items {
+                if let Some(out) = item.get("output_path").and_then(Value::as_str) {
+                    paths.push(out.to_owned());
+                }
+            }
         }
     }
+
     paths
 }
 
 fn is_existing_baseline_path(path: &Path) -> bool {
+    let mut visited = 0usize;
+    scan_baseline_path(path, 0, &mut visited)
+}
+
+fn scan_baseline_path(path: &Path, depth: usize, visited: &mut usize) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
+    // Treat symlinks at a write target fail-closed so they always escalate to human approval.
+    if meta.file_type().is_symlink() {
+        return true;
+    }
     if meta.is_file() {
         return is_baseline_filename(path);
     }
-    if meta.is_dir()
-        && let Ok(entries) = fs::read_dir(path)
-    {
+    if meta.is_dir() {
+        if depth >= MAX_BASELINE_SCAN_DEPTH {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(path) else {
+            return true;
+        };
         for entry in entries.flatten() {
-            if is_baseline_filename(&entry.path()) {
+            *visited += 1;
+            if *visited > MAX_BASELINE_SCAN_ENTRIES {
+                return true;
+            }
+            if scan_baseline_path(&entry.path(), depth + 1, visited) {
                 return true;
             }
         }

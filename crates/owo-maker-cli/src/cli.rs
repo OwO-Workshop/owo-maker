@@ -10,9 +10,9 @@ use owo_cad_mcp::{
 use owo_fab_pack::{ReleaseMode, default_gates_path, evaluate_release_gates, load_release_gates};
 use owo_maker_config::default_config_path;
 use owo_maker_ipc::{
-    DEFAULT_CONNECTION_IO_TIMEOUT, MakerService, MakerServiceConfig, UnixIpcListener,
-    default_approvals_dir, default_control_socket_path, default_policy_path,
-    run_maker_mcp_socket_bridge, run_maker_mcp_stdio, serve_rpc_connection,
+    ConnectionGate, DEFAULT_CONNECTION_IO_TIMEOUT, MAX_CONNECTIONS, MakerService,
+    MakerServiceConfig, UnixIpcListener, default_approvals_dir, default_control_socket_path,
+    default_policy_path, run_maker_mcp_socket_bridge, run_maker_mcp_stdio, serve_rpc_connection,
 };
 use serde_json::{Map, Value, json};
 
@@ -826,116 +826,118 @@ fn parse_json_tool_args(
     })
 }
 
-/// Parses `owo-maker mcp [--workspace <dir>] [--policy <path>] [--profile <name>] [--socket <path>] [--config <path>] [--approvals-dir <dir>] [--read-only]`.
-fn parse_mcp_args(args: &[String]) -> Result<CliCommand, String> {
-    let mut workspace = PathBuf::from(".");
-    let mut policy_path: Option<PathBuf> = None;
-    let mut profile: Option<String> = None;
-    let mut socket_path: Option<PathBuf> = None;
-    let mut config_path: Option<PathBuf> = None;
-    let mut approvals_dir: Option<PathBuf> = None;
-    let mut read_only = false;
+/// Shared flags parsed by `owo-maker mcp` and `owo-maker serve`.
+struct ServiceCliFlags {
+    workspace: PathBuf,
+    workspace_explicit: bool,
+    policy_path: Option<PathBuf>,
+    profile: Option<String>,
+    socket_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    approvals_dir: Option<PathBuf>,
+    read_only: bool,
+}
+
+/// Shared flag parser for `mcp` and `serve` subcommands.
+fn parse_service_flags(
+    args: &[String],
+    subcommand: &str,
+) -> Result<Option<ServiceCliFlags>, String> {
+    let mut flags = ServiceCliFlags {
+        workspace: PathBuf::from("."),
+        workspace_explicit: false,
+        policy_path: None,
+        profile: None,
+        socket_path: None,
+        config_path: None,
+        approvals_dir: None,
+        read_only: false,
+    };
     let mut idx = 0;
 
     while idx < args.len() {
         match args[idx].as_str() {
             "--workspace" => {
-                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+                flags.workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?);
+                flags.workspace_explicit = true;
             }
             "--policy" => {
-                policy_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--policy")?))
+                flags.policy_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--policy")?))
             }
             "--profile" => {
                 let val = take_flag_value(args, &mut idx, "--profile", true)?;
-                profile = Some(val.to_owned());
+                flags.profile = Some(val.to_owned());
             }
             "--socket" => {
-                socket_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--socket")?))
+                flags.socket_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--socket")?))
             }
             "--config" => {
-                config_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--config")?))
+                flags.config_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--config")?))
             }
             "--approvals-dir" => {
-                approvals_dir = Some(PathBuf::from(take_path_flag(
+                flags.approvals_dir = Some(PathBuf::from(take_path_flag(
                     args,
                     &mut idx,
                     "--approvals-dir",
                 )?))
             }
-            "--read-only" => read_only = true,
-            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Mcp)),
-            other => return Err(format!("unknown flag '{other}' for mcp")),
+            "--read-only" => flags.read_only = true,
+            "-h" | "--help" => return Ok(None),
+            other => return Err(format!("unknown flag '{other}' for {subcommand}")),
         }
         idx += 1;
     }
 
+    Ok(Some(flags))
+}
+
+/// Parses `owo-maker mcp [--workspace <dir>] [--policy <path>] [--profile <name>] [--socket <path>] [--config <path>] [--approvals-dir <dir>] [--read-only]`.
+fn parse_mcp_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(flags) = parse_service_flags(args, "mcp")? else {
+        return Ok(CliCommand::Help(HelpTopic::Mcp));
+    };
+    if flags.socket_path.is_some()
+        && (flags.read_only
+            || flags.workspace_explicit
+            || flags.policy_path.is_some()
+            || flags.profile.is_some()
+            || flags.config_path.is_some()
+            || flags.approvals_dir.is_some())
+    {
+        return Err(
+            "mcp --socket cannot be combined with local-only flags (--read-only, --workspace, --policy, --profile, --config, --approvals-dir); configure those on `owo-maker serve`"
+                .to_owned(),
+        );
+    }
     Ok(CliCommand::Mcp {
-        workspace,
-        policy_path,
-        profile,
-        socket_path,
-        config_path,
-        approvals_dir,
-        read_only,
+        workspace: flags.workspace,
+        policy_path: flags.policy_path,
+        profile: flags.profile,
+        socket_path: flags.socket_path,
+        config_path: flags.config_path,
+        approvals_dir: flags.approvals_dir,
+        read_only: flags.read_only,
     })
 }
 
 /// Parses `owo-maker serve [--workspace <dir>] [--socket <path>] [--policy <path>] [--profile <name>] [--config <path>] [--approvals-dir <dir>] [--read-only]`.
 fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
-    let mut workspace = PathBuf::from(".");
-    let mut socket_path: Option<PathBuf> = None;
-    let mut policy_path: Option<PathBuf> = None;
-    let mut profile: Option<String> = None;
-    let mut config_path: Option<PathBuf> = None;
-    let mut approvals_dir: Option<PathBuf> = None;
-    let mut read_only = false;
-    let mut idx = 0;
-
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--workspace" => {
-                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
-            }
-            "--socket" => {
-                socket_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--socket")?))
-            }
-            "--policy" => {
-                policy_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--policy")?))
-            }
-            "--profile" => {
-                let val = take_flag_value(args, &mut idx, "--profile", true)?;
-                profile = Some(val.to_owned());
-            }
-            "--config" => {
-                config_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--config")?))
-            }
-            "--approvals-dir" => {
-                approvals_dir = Some(PathBuf::from(take_path_flag(
-                    args,
-                    &mut idx,
-                    "--approvals-dir",
-                )?))
-            }
-            "--read-only" => read_only = true,
-            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Serve)),
-            other => return Err(format!("unknown flag '{other}' for serve")),
-        }
-        idx += 1;
-    }
-
+    let Some(flags) = parse_service_flags(args, "serve")? else {
+        return Ok(CliCommand::Help(HelpTopic::Serve));
+    };
     Ok(CliCommand::Serve {
-        workspace,
-        socket_path,
-        policy_path,
-        profile,
-        config_path,
-        approvals_dir,
-        read_only,
+        workspace: flags.workspace,
+        socket_path: flags.socket_path,
+        policy_path: flags.policy_path,
+        profile: flags.profile,
+        config_path: flags.config_path,
+        approvals_dir: flags.approvals_dir,
+        read_only: flags.read_only,
     })
 }
 
 /// Executes the parsed CLI command using live FreeCAD probing and returns a POSIX exit code.
-pub fn run_cli<R: BufRead, W: Write, E: Write, B: CadToolBackend>(
+pub fn run_cli<R: BufRead, W: Write, E: Write, B: CadToolBackend + Sync>(
     args: &[String],
     reader: R,
     writer: W,
@@ -958,7 +960,7 @@ where
     R: BufRead,
     W: Write,
     E: Write,
-    B: CadToolBackend,
+    B: CadToolBackend + Sync,
     F: FnOnce() -> FreecadStatus,
 {
     let command = match parse_cli_args(args) {
@@ -1105,26 +1107,38 @@ where
                 read_only,
             );
             let service = MakerService::new(BorrowedBackend(backend), service_cfg);
+            let gate = ConnectionGate::new(MAX_CONNECTIONS);
             let _ = writeln!(
                 err_writer,
                 "owo-maker serve: listening on {}",
                 listener.path().display()
             );
-            loop {
-                match listener.accept_verified() {
-                    Ok((stream, peer)) => {
-                        let _ = stream.set_read_timeout(Some(DEFAULT_CONNECTION_IO_TIMEOUT));
-                        let _ = stream.set_write_timeout(Some(DEFAULT_CONNECTION_IO_TIMEOUT));
-                        if let Err(err) = serve_rpc_connection(stream, &peer, &service) {
-                            let _ =
-                                writeln!(err_writer, "owo-maker serve: connection ended: {err}");
+            std::thread::scope(|scope| {
+                loop {
+                    match listener.accept_verified() {
+                        Ok((stream, peer)) => {
+                            let Some(permit) = gate.try_enter() else {
+                                let _ = writeln!(
+                                    err_writer,
+                                    "owo-maker serve: refused peer pid={:?} (connection limit reached)",
+                                    peer.pid
+                                );
+                                continue;
+                            };
+                            let _ = stream.set_read_timeout(Some(DEFAULT_CONNECTION_IO_TIMEOUT));
+                            let _ = stream.set_write_timeout(Some(DEFAULT_CONNECTION_IO_TIMEOUT));
+                            let svc_ref = &service;
+                            scope.spawn(move || {
+                                let _permit = permit;
+                                let _ = serve_rpc_connection(stream, &peer, svc_ref);
+                            });
+                        }
+                        Err(err) => {
+                            let _ = writeln!(err_writer, "owo-maker serve: peer rejected: {err}");
                         }
                     }
-                    Err(err) => {
-                        let _ = writeln!(err_writer, "owo-maker serve: peer rejected: {err}");
-                    }
                 }
-            }
+            })
         }
     }
 }

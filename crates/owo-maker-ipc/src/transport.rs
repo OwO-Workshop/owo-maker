@@ -1,10 +1,11 @@
 //! Hardened `0700`/`0600` macOS `AF_UNIX` IPC listener, verified client connector, and connection gate.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, DirBuilder};
+use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,16 +29,12 @@ pub const DEFAULT_CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(360);
 /// Environment variable overriding `~/Library/Application Support/owo` for runtime sockets and state.
 pub const ENV_OWO_RUNTIME_DIR: &str = "OWO_RUNTIME_DIR";
 
+/// Forbidden shared system temp roots rejected fail-closed (`ADR-0014` / `security.md`).
+const FORBIDDEN_TEMP_ROOTS: [&str; 2] = ["/tmp", "/private/tmp"];
+
 static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
-/// Resolves the default `0600` Service RPC v1 socket path:
-/// `$OWO_RUNTIME_DIR/maker/control.sock` or `~/Library/Application Support/owo/maker/control.sock`.
-pub fn default_control_socket_path() -> Result<PathBuf, IpcError> {
-    default_control_socket_path_with_env(|key| std::env::var_os(key))
-}
-
-/// Resolves the default control socket path using an injectable environment lookup seam.
-pub fn default_control_socket_path_with_env<F>(mut get_env: F) -> Result<PathBuf, IpcError>
+fn runtime_maker_dir_with_env<F>(mut get_env: F, label: &str) -> Result<PathBuf, IpcError>
 where
     F: FnMut(&str) -> Option<OsString>,
 {
@@ -49,14 +46,28 @@ where
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| IpcError::InvalidPath {
                     path: String::new(),
-                    reason: "HOME is not set; cannot resolve default control.sock path".into(),
+                    reason: format!("HOME is not set; cannot resolve default {label}"),
                 })?;
         PathBuf::from(home)
             .join("Library")
             .join("Application Support")
             .join("owo")
     };
-    let path = base.join("maker").join("control.sock");
+    Ok(base.join("maker"))
+}
+
+/// Resolves the default `0600` Service RPC v1 socket path:
+/// `$OWO_RUNTIME_DIR/maker/control.sock` or `~/Library/Application Support/owo/maker/control.sock`.
+pub fn default_control_socket_path() -> Result<PathBuf, IpcError> {
+    default_control_socket_path_with_env(|key| std::env::var_os(key))
+}
+
+/// Resolves the default control socket path using an injectable environment lookup seam.
+pub fn default_control_socket_path_with_env<F>(get_env: F) -> Result<PathBuf, IpcError>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let path = runtime_maker_dir_with_env(get_env, "control.sock path")?.join("control.sock");
     validate_socket_path(&path)?;
     Ok(path)
 }
@@ -68,31 +79,16 @@ pub fn default_approvals_dir() -> Result<PathBuf, IpcError> {
 }
 
 /// Resolves the default approvals directory using an injectable environment lookup seam.
-pub fn default_approvals_dir_with_env<F>(mut get_env: F) -> Result<PathBuf, IpcError>
+pub fn default_approvals_dir_with_env<F>(get_env: F) -> Result<PathBuf, IpcError>
 where
     F: FnMut(&str) -> Option<OsString>,
 {
-    let base = if let Some(runtime_dir) = get_env(ENV_OWO_RUNTIME_DIR).filter(|v| !v.is_empty()) {
-        PathBuf::from(runtime_dir)
-    } else {
-        let home =
-            get_env("HOME")
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| IpcError::InvalidPath {
-                    path: String::new(),
-                    reason: "HOME is not set; cannot resolve default approvals directory".into(),
-                })?;
-        PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("owo")
-    };
-    let dir = base.join("maker").join("approvals");
+    let dir = runtime_maker_dir_with_env(get_env, "approvals directory")?.join("approvals");
     validate_path_hygiene(&dir, "approvals directory")?;
     Ok(dir)
 }
 
-/// Validates lexical path hygiene (non-empty, no NUL/control bytes, no `..` traversal).
+/// Validates lexical path hygiene (non-empty, no NUL/control chars, no `..`, no `/tmp`).
 pub(crate) fn validate_path_hygiene(path: &Path, label: &str) -> Result<(), IpcError> {
     let raw_bytes = path.as_os_str().as_bytes();
     if raw_bytes.is_empty() {
@@ -107,11 +103,27 @@ pub(crate) fn validate_path_hygiene(path: &Path, label: &str) -> Result<(), IpcE
             reason: format!("{label} contains NUL or control characters"),
         });
     }
+    if let Some(utf8) = path.to_str()
+        && utf8.chars().any(char::is_control)
+    {
+        return Err(IpcError::InvalidPath {
+            path: path.display().to_string(),
+            reason: format!("{label} contains Unicode control characters"),
+        });
+    }
     for comp in path.components() {
         if matches!(comp, Component::ParentDir) {
             return Err(IpcError::InvalidPath {
                 path: path.display().to_string(),
                 reason: format!("{label} contains disallowed '..' traversal"),
+            });
+        }
+    }
+    for forbidden in FORBIDDEN_TEMP_ROOTS {
+        if path.starts_with(Path::new(forbidden)) {
+            return Err(IpcError::InvalidPath {
+                path: path.display().to_string(),
+                reason: format!("{label} targets forbidden shared system temp root '{forbidden}'"),
             });
         }
     }
@@ -226,6 +238,8 @@ pub fn verify_socket_file(path: &Path) -> Result<(), IpcError> {
 pub struct UnixIpcListener {
     listener: UnixListener,
     path: PathBuf,
+    dev: u64,
+    ino: u64,
 }
 
 impl UnixIpcListener {
@@ -241,17 +255,19 @@ impl UnixIpcListener {
 
         match fs::symlink_metadata(parent) {
             Ok(_) => verify_private_dir(parent)?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(parent).map_err(|source| IpcError::Io {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let _guard = UMASK_LOCK.lock().map_err(|_| IpcError::LockPoisoned)?;
+                // SAFETY: `umask()` is serialized process-wide by `UMASK_LOCK` and restored immediately.
+                let prev_mask = unsafe { libc::umask(0o077) };
+                let created = DirBuilder::new().recursive(true).mode(0o700).create(parent);
+                // SAFETY: restores the prior process umask while holding `UMASK_LOCK`.
+                unsafe {
+                    libc::umask(prev_mask);
+                }
+                created.map_err(|source| IpcError::Io {
                     path: parent.to_path_buf(),
                     source,
                 })?;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(
-                    |source| IpcError::Io {
-                        path: parent.to_path_buf(),
-                        source,
-                    },
-                )?;
                 verify_private_dir(parent)?;
             }
             Err(source) => {
@@ -273,6 +289,16 @@ impl UnixIpcListener {
                         reason: "refusing to overwrite non-socket file".into(),
                     });
                 }
+                let expected_uid = current_euid();
+                if meta.uid() != expected_uid {
+                    return Err(IpcError::InsecurePermissions {
+                        path: path.to_path_buf(),
+                        mode: meta.mode() & 0o7777,
+                        uid: meta.uid(),
+                        expected_uid,
+                        reason: "existing socket is not owned by the current effective user".into(),
+                    });
+                }
                 match UnixStream::connect(path) {
                     Ok(_) => {
                         return Err(IpcError::InvalidPath {
@@ -280,15 +306,26 @@ impl UnixIpcListener {
                             reason: "socket is already in use by an active listener".into(),
                         });
                     }
-                    Err(_) => {
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
+                        ) =>
+                    {
                         fs::remove_file(path).map_err(|source| IpcError::Io {
                             path: path.to_path_buf(),
                             source,
                         })?;
                     }
+                    Err(source) => {
+                        return Err(IpcError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        });
+                    }
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(source) => {
                 return Err(IpcError::Io {
                     path: path.to_path_buf(),
@@ -312,17 +349,27 @@ impl UnixIpcListener {
             })?
         };
 
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            IpcError::Io {
+        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|source| IpcError::Io {
                 path: path.to_path_buf(),
                 source,
-            }
+            })
+            .and_then(|()| verify_socket_file(path))
+        {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+
+        let meta = fs::symlink_metadata(path).map_err(|source| IpcError::Io {
+            path: path.to_path_buf(),
+            source,
         })?;
-        verify_socket_file(path)?;
 
         Ok(Self {
             listener,
             path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
         })
     }
 
@@ -341,22 +388,14 @@ impl UnixIpcListener {
         let creds = verify_peer(stream.as_raw_fd())?;
         Ok((stream, creds))
     }
-
-    /// Sets non-blocking mode on the underlying listener.
-    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), IpcError> {
-        self.listener
-            .set_nonblocking(nonblocking)
-            .map_err(|source| IpcError::Io {
-                path: self.path.clone(),
-                source,
-            })
-    }
 }
 
 impl Drop for UnixIpcListener {
     fn drop(&mut self) {
         if let Ok(meta) = fs::symlink_metadata(&self.path)
             && meta.file_type().is_socket()
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
         {
             let _ = fs::remove_file(&self.path);
         }
@@ -422,12 +461,6 @@ impl ConnectionGate {
             }
         }
         None
-    }
-
-    /// Returns the number of currently active connections.
-    #[must_use]
-    pub fn active_count(&self) -> usize {
-        self.active.load(Ordering::SeqCst)
     }
 }
 

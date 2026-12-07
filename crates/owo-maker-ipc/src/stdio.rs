@@ -324,6 +324,9 @@ fn handle_frame<T: McpBridgeTarget>(raw_bytes: &[u8], target: &mut T) -> Option<
                 .and_then(Value::as_object)
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(Value::as_str)
+                .filter(|v| {
+                    !v.is_empty() && v.len() <= 64 && v.bytes().all(|b| b.is_ascii_graphic())
+                })
                 .unwrap_or(DEFAULT_MCP_PROTOCOL_VERSION);
             Some(jsonrpc_result(
                 request_id,
@@ -350,7 +353,7 @@ fn handle_frame<T: McpBridgeTarget>(raw_bytes: &[u8], target: &mut T) -> Option<
                             "annotations": {
                                 "readOnlyHint": t.read_only,
                                 "destructiveHint": t.destructive,
-                                "idempotentHint": true,
+                                "idempotentHint": t.read_only,
                                 "openWorldHint": false,
                             }
                         })

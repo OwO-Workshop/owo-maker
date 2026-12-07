@@ -10,6 +10,8 @@ const LOCAL_PEERPID: libc::c_int = 0x002;
 const LOCAL_PEERTOKEN: libc::c_int = 0x006;
 /// Index of effective UID (`euid`) inside Darwin `audit_token_t.val[8]`.
 const AUDIT_TOKEN_EUID_INDEX: usize = 1;
+/// Index of process ID (`pid`) inside Darwin `audit_token_t.val[8]`.
+const AUDIT_TOKEN_PID_INDEX: usize = 5;
 
 /// Verified peer credentials extracted from a connected macOS `AF_UNIX` stream socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +109,14 @@ pub fn verify_peer_with_expected_uid(
             peer_uid: token_euid,
             expected_uid,
         });
+    }
+    if let Some(peer_pid) = pid
+        && token_val[AUDIT_TOKEN_PID_INDEX] != peer_pid as u32
+    {
+        return Err(IpcError::PeerTokenMissing(format!(
+            "LOCAL_PEERTOKEN pid {} does not match LOCAL_PEERPID {peer_pid}",
+            token_val[AUDIT_TOKEN_PID_INDEX]
+        )));
     }
 
     Ok(PeerCredentials {

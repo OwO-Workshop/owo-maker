@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::IpcError;
-use crate::framing::{read_frame, write_frame};
+use crate::framing::{read_frame, read_frame_bytes, write_frame};
 use crate::peer::PeerCredentials;
 use crate::transport::connect_verified;
 
@@ -216,28 +216,20 @@ pub struct ToolCallResult {
 pub struct RpcClient {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
-    peer: PeerCredentials,
     next_id: AtomicU64,
 }
 
 impl RpcClient {
     /// Connects to `socket_path` with `0600`, `getpeereid()`, and `LOCAL_PEERTOKEN` verification.
     pub fn connect(socket_path: &Path, timeout: Duration) -> Result<Self, IpcError> {
-        let (stream, peer) = connect_verified(socket_path, timeout)?;
+        let (stream, _peer) = connect_verified(socket_path, timeout)?;
         let writer = stream.try_clone()?;
         let reader = BufReader::new(stream);
         Ok(Self {
             reader,
             writer,
-            peer,
             next_id: AtomicU64::new(1),
         })
-    }
-
-    /// Returns verified server peer credentials.
-    #[must_use]
-    pub fn peer(&self) -> &PeerCredentials {
-        &self.peer
     }
 
     /// Sends one RPC request and waits for the matching bounded response frame.
@@ -309,6 +301,16 @@ pub trait ServiceHandler {
     ) -> Result<ToolCallResult, IpcError>;
 }
 
+fn encode_rpc_result<T: Serialize>(id: Value, outcome: Result<T, IpcError>) -> RpcResponse {
+    match outcome {
+        Ok(res) => match serde_json::to_value(res) {
+            Ok(v) => RpcResponse::ok(id, v),
+            Err(e) => RpcResponse::err(id, -32603, e.to_string()),
+        },
+        Err(e) => RpcResponse::err(id, -32000, e.to_string()),
+    }
+}
+
 /// Serves bounded Service RPC v1 frames on an already-verified peer `UnixStream` until EOF.
 pub fn serve_rpc_connection<H: ServiceHandler>(
     stream: UnixStream,
@@ -318,7 +320,35 @@ pub fn serve_rpc_connection<H: ServiceHandler>(
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
 
-    while let Some(req) = read_frame::<_, RpcRequest>(&mut reader)? {
+    while let Some(raw_bytes) = read_frame_bytes(&mut reader)? {
+        if raw_bytes.is_empty() {
+            write_frame(
+                &mut writer,
+                &RpcResponse::err(Value::Null, -32700, "parse error: empty frame"),
+            )?;
+            continue;
+        }
+        let req: RpcRequest = match serde_json::from_slice(&raw_bytes) {
+            Ok(req) => req,
+            Err(err) => {
+                write_frame(
+                    &mut writer,
+                    &RpcResponse::err(Value::Null, -32700, format!("parse error: {err}")),
+                )?;
+                continue;
+            }
+        };
+        if !(req.id.is_string() || req.id.is_number() || req.id.is_null()) {
+            write_frame(
+                &mut writer,
+                &RpcResponse::err(
+                    Value::Null,
+                    -32600,
+                    "invalid request: id must be a string, number, or null",
+                ),
+            )?;
+            continue;
+        }
         if req.jsonrpc != "2.0" {
             write_frame(
                 &mut writer,
@@ -327,35 +357,11 @@ pub fn serve_rpc_connection<H: ServiceHandler>(
             continue;
         }
         let resp = match req.method.as_str() {
-            "ping" => match handler.ping(peer) {
-                Ok(res) => match serde_json::to_value(res) {
-                    Ok(v) => RpcResponse::ok(req.id, v),
-                    Err(e) => RpcResponse::err(req.id, -32603, e.to_string()),
-                },
-                Err(e) => RpcResponse::err(req.id, -32000, e.to_string()),
-            },
-            "health" => match handler.health(peer) {
-                Ok(res) => match serde_json::to_value(res) {
-                    Ok(v) => RpcResponse::ok(req.id, v),
-                    Err(e) => RpcResponse::err(req.id, -32603, e.to_string()),
-                },
-                Err(e) => RpcResponse::err(req.id, -32000, e.to_string()),
-            },
-            "service/describe" => match handler.describe(peer) {
-                Ok(res) => match serde_json::to_value(res) {
-                    Ok(v) => RpcResponse::ok(req.id, v),
-                    Err(e) => RpcResponse::err(req.id, -32603, e.to_string()),
-                },
-                Err(e) => RpcResponse::err(req.id, -32000, e.to_string()),
-            },
+            "ping" => encode_rpc_result(req.id, handler.ping(peer)),
+            "health" => encode_rpc_result(req.id, handler.health(peer)),
+            "service/describe" => encode_rpc_result(req.id, handler.describe(peer)),
             "tools/call" => match serde_json::from_value::<ToolCallParams>(req.params) {
-                Ok(params) => match handler.call_tool(peer, params) {
-                    Ok(res) => match serde_json::to_value(res) {
-                        Ok(v) => RpcResponse::ok(req.id, v),
-                        Err(e) => RpcResponse::err(req.id, -32603, e.to_string()),
-                    },
-                    Err(e) => RpcResponse::err(req.id, -32000, e.to_string()),
-                },
+                Ok(params) => encode_rpc_result(req.id, handler.call_tool(peer, params)),
                 Err(e) => RpcResponse::err(req.id, -32602, format!("invalid params: {e}")),
             },
             other => RpcResponse::err(req.id, -32601, format!("method not found: {other}")),

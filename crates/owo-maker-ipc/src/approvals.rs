@@ -1,8 +1,10 @@
 //! Pillar 5 Micro-Approval Card store (`0700` dir, `0600` atomic JSON records) for trust-boundary
 //! mutations such as overwriting frozen baseline CAD/ECAD sources or `~/.config/owo/maker.toml`.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,6 +20,20 @@ pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 600;
 
 /// Maximum serialized byte size for a single approval card file (256 KiB).
 const MAX_APPROVAL_CARD_BYTES: usize = 256 * 1024;
+/// Advisory lockfile inside the approvals directory serializing single-use card resolution.
+const APPROVAL_LOCK_FILENAME: &str = ".resolve.lock";
+
+/// RAII exclusive `flock(LOCK_EX)` guard on the approvals lockfile.
+struct ApprovalLockGuard(File);
+
+impl Drop for ApprovalLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
 
 /// Lifecycle status of a staged Pillar 5 Micro-Approval Card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,12 +134,6 @@ impl ApprovalStore {
         Self { dir, ttl_secs }
     }
 
-    /// Returns the backing directory path.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     /// Stages a new `Pending` Micro-Approval Card atomically at `0600` inside `self.dir`.
     pub fn stage(
         &self,
@@ -134,7 +144,7 @@ impl ApprovalStore {
         action: ApprovalAction,
     ) -> Result<MicroApprovalCard, IpcError> {
         self.ensure_verified_dir()?;
-        let now = unix_now_secs();
+        let now = unix_now_secs()?;
         let approval_id = generate_approval_id()?;
         let card = MicroApprovalCard {
             approval_id: approval_id.clone(),
@@ -156,10 +166,16 @@ impl ApprovalStore {
     /// Reads one Micro-Approval Card by `approval_id`, updating `Expired` status in-view if past TTL.
     pub fn get(&self, approval_id: &str) -> Result<Option<MicroApprovalCard>, IpcError> {
         validate_approval_id(approval_id)?;
-        if !self.dir.exists() {
-            return Ok(None);
+        match fs::symlink_metadata(&self.dir) {
+            Ok(_) => verify_private_dir(&self.dir)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(IpcError::Io {
+                    path: self.dir.clone(),
+                    source,
+                });
+            }
         }
-        verify_private_dir(&self.dir)?;
         let path = self.card_path(approval_id);
         match fs::symlink_metadata(&path) {
             Ok(meta) => {
@@ -167,7 +183,7 @@ impl ApprovalStore {
                     return Err(IpcError::SymlinkRefused(path));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(IpcError::Io { path, source }),
         }
         let filename = format!("{approval_id}.json");
@@ -178,7 +194,12 @@ impl ApprovalStore {
         )
         .map_err(|err| IpcError::Approval(format!("failed reading approval card: {err}")))?;
         let mut card: MicroApprovalCard = serde_json::from_slice(&bytes)?;
-        if card.status == ApprovalStatus::Pending && unix_now_secs() > card.expires_at_unix {
+        if card.approval_id != approval_id || card.service != "maker" {
+            return Err(IpcError::Approval(format!(
+                "approval card '{approval_id}' identity mismatch"
+            )));
+        }
+        if card.status == ApprovalStatus::Pending && unix_now_secs()? >= card.expires_at_unix {
             card.status = ApprovalStatus::Expired;
         }
         Ok(Some(card))
@@ -186,10 +207,16 @@ impl ApprovalStore {
 
     /// Lists all Micro-Approval Cards stored in `self.dir`, sorted by creation time ascending.
     pub fn list(&self) -> Result<Vec<MicroApprovalCard>, IpcError> {
-        if !self.dir.exists() {
-            return Ok(Vec::new());
+        match fs::symlink_metadata(&self.dir) {
+            Ok(_) => verify_private_dir(&self.dir)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => {
+                return Err(IpcError::Io {
+                    path: self.dir.clone(),
+                    source,
+                });
+            }
         }
-        verify_private_dir(&self.dir)?;
         let entries = fs::read_dir(&self.dir).map_err(|source| IpcError::Io {
             path: self.dir.clone(),
             source,
@@ -215,7 +242,8 @@ impl ApprovalStore {
         Ok(cards)
     }
 
-    /// Atomically transitions a single-use `Pending` card to `Approved` or `Denied`.
+    /// Atomically transitions a single-use `Pending` card to `Approved` or `Denied` under an
+    /// exclusive advisory `flock(LOCK_EX)` lock so concurrent callers can never double-execute.
     ///
     /// Fails closed if the card does not exist, was already resolved, or has expired.
     pub fn resolve(
@@ -223,6 +251,24 @@ impl ApprovalStore {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<MicroApprovalCard, IpcError> {
+        validate_approval_id(approval_id)?;
+        match fs::symlink_metadata(&self.dir) {
+            Ok(_) => verify_private_dir(&self.dir)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(IpcError::Approval(format!(
+                    "approval card '{approval_id}' not found"
+                )));
+            }
+            Err(source) => {
+                return Err(IpcError::Io {
+                    path: self.dir.clone(),
+                    source,
+                });
+            }
+        }
+
+        let _lock = self.acquire_resolve_lock()?;
+
         let Some(mut card) = self.get(approval_id)? else {
             return Err(IpcError::Approval(format!(
                 "approval card '{approval_id}' not found"
@@ -244,26 +290,48 @@ impl ApprovalStore {
             ApprovalDecision::Approve => ApprovalStatus::Approved,
             ApprovalDecision::Deny => ApprovalStatus::Denied,
         };
-        card.resolved_at_unix = Some(unix_now_secs());
+        card.resolved_at_unix = Some(unix_now_secs()?);
         self.persist_card(&card)?;
         Ok(card)
+    }
+
+    fn acquire_resolve_lock(&self) -> Result<ApprovalLockGuard, IpcError> {
+        let lock_path = self.dir.join(APPROVAL_LOCK_FILENAME);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+            .map_err(|source| IpcError::Io {
+                path: lock_path.clone(),
+                source,
+            })?;
+        // SAFETY: `file` is a valid open file descriptor; `LOCK_EX` blocks until exclusive lock is held.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(IpcError::Io {
+                path: lock_path,
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(ApprovalLockGuard(file))
     }
 
     fn ensure_verified_dir(&self) -> Result<(), IpcError> {
         validate_path_hygiene(&self.dir, "approvals directory")?;
         match fs::symlink_metadata(&self.dir) {
             Ok(_) => verify_private_dir(&self.dir),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(&self.dir).map_err(|source| IpcError::Io {
-                    path: self.dir.clone(),
-                    source,
-                })?;
-                fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700)).map_err(
-                    |source| IpcError::Io {
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&self.dir)
+                    .map_err(|source| IpcError::Io {
                         path: self.dir.clone(),
                         source,
-                    },
-                )?;
+                    })?;
                 verify_private_dir(&self.dir)
             }
             Err(source) => Err(IpcError::Io {
@@ -310,9 +378,9 @@ fn generate_approval_id() -> Result<String, IpcError> {
     Ok(out)
 }
 
-fn unix_now_secs() -> u64 {
+fn unix_now_secs() -> Result<u64, IpcError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_err(|_| IpcError::Approval("system clock precedes UNIX_EPOCH".to_owned()))
 }

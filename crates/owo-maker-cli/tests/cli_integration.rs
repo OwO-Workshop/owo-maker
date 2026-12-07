@@ -777,5 +777,14 @@ fn mcp_cli_exposes_owo_maker_tools_under_policy_and_serve_help_succeeds() -> Res
     assert_eq!(serve_help_code, 0);
     assert!(serve_help_out.contains("control.sock"));
 
+    let (conflict_code, _out, conflict_err) = run_mock(
+        &["mcp", "--socket", "control.sock", "--read-only"],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(conflict_code, 2);
+    assert!(conflict_err.contains("cannot be combined"));
+
     Ok(())
 }

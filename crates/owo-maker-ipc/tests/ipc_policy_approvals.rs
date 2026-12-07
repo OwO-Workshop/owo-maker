@@ -14,7 +14,7 @@ use owo_cad_fs::{StagedTempDir, resolve_staging_root};
 use owo_cad_mcp::{CadToolBackend, ServerConfig, ToolDomainError};
 use owo_maker_config::{MakerConfig, load_from_path};
 use owo_maker_ipc::{
-    ApprovalDecision, ApprovalStatus, ConnectionGate, ERROR_CODE_POLICY_DENIED,
+    ApprovalDecision, ApprovalStatus, ApprovalStore, ConnectionGate, ERROR_CODE_POLICY_DENIED,
     ERROR_CODE_POLICY_OFF, ERROR_CODE_READ_ONLY_MODE, IpcError, MakerService, MakerServiceConfig,
     PolicyTier, RpcClient, SERVICE_NAME, SERVICE_RPC_VERSION, UnixIpcListener, WIRE_PREFIX,
     load_maker_policy, parse_maker_policy_toml, run_maker_mcp_socket_bridge, run_maker_mcp_stdio,
@@ -584,6 +584,111 @@ maker = "read-only"
             .unwrap_or_default()
             .contains(ERROR_CODE_POLICY_DENIED)
     );
+
+    Ok(())
+}
+
+#[test]
+fn prompt_user_mode_expired_ttl_blender_baseline_and_ecad_export_guard() -> Result<(), String> {
+    let temp = new_staged_dir("rev4")?;
+
+    // 1. PromptUser mode stages cards on fresh non-baseline write outputs, and TTL=0 expires fail-closed.
+    let prompt_policy = write_private_policy(
+        temp.path(),
+        r#"
+schema_version = 1
+default_action = "off"
+[services.maker]
+mode = "prompt-user"
+"#,
+    )?;
+    let approvals_dir = temp.path().join("approvals");
+    let prompt_cfg = MakerServiceConfig::new(
+        temp.path().to_path_buf(),
+        prompt_policy,
+        temp.path().join("cfg").join("maker.toml"),
+        approvals_dir.clone(),
+    );
+    let expiring_store = ApprovalStore::with_ttl(approvals_dir.clone(), 0);
+    let prompt_service =
+        MakerService::with_approvals(MockBackend::new(), prompt_cfg, expiring_store);
+
+    let staged = prompt_service.invoke_tool(
+        "owo_maker_mcad_build",
+        &json!({ "target": "pad", "output_dir": "fresh-prompt-out" }),
+    );
+    assert!(!staged.is_error);
+    let staged_json: Value =
+        serde_json::from_str(&staged.content[0].text).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(staged_json["status"], "pending_approval");
+    let expired_id = staged_json["approval_id"]
+        .as_str()
+        .ok_or("missing approval_id")?;
+    assert!(
+        prompt_service
+            .resolve_approval(expired_id, ApprovalDecision::Approve)
+            .is_err(),
+        "expired approval card must fail closed on resolve"
+    );
+
+    // 2. Allow mode: ecad_export reading existing pcb_path into fresh output_dir executes directly (no false positive),
+    //    while blender_render targeting an existing baseline .step via renders[].output_path escalates to approval!
+    let allow_policy = write_private_policy(
+        temp.path(),
+        r#"
+schema_version = 1
+default_action = "off"
+[services.maker]
+mode = "allow"
+"#,
+    )?;
+    fs::write(temp.path().join("board.kicad_pcb"), "(kicad_pcb)")
+        .map_err(|e| format!("write pcb: {e}"))?;
+    fs::write(temp.path().join("frozen.step"), "ISO-10303-21;")
+        .map_err(|e| format!("write step: {e}"))?;
+
+    let allow_cfg = MakerServiceConfig::new(
+        temp.path().to_path_buf(),
+        allow_policy,
+        temp.path().join("cfg").join("maker.toml"),
+        temp.path().join("approvals2"),
+    );
+    let allow_service = MakerService::new(MockBackend::new(), allow_cfg);
+
+    let export_res = allow_service.invoke_tool(
+        "owo_maker_ecad_export",
+        &json!({
+            "pcb_path": "board.kicad_pcb",
+            "output_dir": "fresh-cam-out",
+            "formats": ["gerbers"]
+        }),
+    );
+    assert!(!export_res.is_error);
+    let export_json: Value =
+        serde_json::from_str(&export_res.content[0].text).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(export_json["tool"], "ecad_export");
+
+    let render_res = allow_service.invoke_tool(
+        "owo_maker_blender_render",
+        &json!({
+            "inputs": [{ "name": "shell", "path": "frozen.step" }],
+            "renders": [{
+                "name": "hero",
+                "output_path": "frozen.step",
+                "camera_location_mm": [100.0, -100.0, 80.0],
+                "camera_target_mm": [0.0, 0.0, 0.0],
+                "width": 640,
+                "height": 480,
+                "samples": 16,
+                "engine": "CYCLES",
+                "use_denoising": true
+            }]
+        }),
+    );
+    assert!(!render_res.is_error);
+    let render_json: Value =
+        serde_json::from_str(&render_res.content[0].text).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(render_json["status"], "pending_approval");
 
     Ok(())
 }

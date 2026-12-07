@@ -189,7 +189,7 @@ fn verify_dir_fd(dir_file: &File) -> Result<(), String> {
 fn open_file_nofollow_at(dir_file: &File, file_name: &OsStr) -> Result<File, String> {
     let c_name = CString::new(file_name.as_bytes())
         .map_err(|_| "policy filename contains interior NUL byte".to_owned())?;
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
     // SAFETY: `dir_file` is a valid open directory fd and `c_name` is a NUL-terminated C string.
     let raw_fd = unsafe { libc::openat(dir_file.as_raw_fd(), c_name.as_ptr(), flags) };
     if raw_fd < 0 {
@@ -353,28 +353,48 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
         None => parsed.default_action,
     };
 
+    // Validate every declared profile against mcp-policy.schema.json bounds fail-closed.
+    for (name, prof) in &parsed.profiles {
+        if !is_valid_profile_name(name) {
+            return Err(format!("invalid profile name '{name}' in mcp-policy.toml"));
+        }
+        if let Some(desc) = &prof.description
+            && desc.chars().count() > 256
+        {
+            return Err(format!(
+                "profile '{name}' description exceeds 256 characters"
+            ));
+        }
+        if let Some(allow) = &prof.tool_allowlist {
+            if allow.len() > 128 {
+                return Err(format!("profile '{name}' tool_allowlist exceeds 128 items"));
+            }
+            for tool in allow {
+                if !is_valid_wire_tool_name(tool) {
+                    return Err(format!(
+                        "invalid tool_allowlist entry '{tool}' in profile '{name}'"
+                    ));
+                }
+            }
+        }
+        if prof.tool_denylist.len() > 128 {
+            return Err(format!("profile '{name}' tool_denylist exceeds 128 items"));
+        }
+        for tool in &prof.tool_denylist {
+            if !is_valid_wire_tool_name(tool) {
+                return Err(format!(
+                    "invalid tool_denylist entry '{tool}' in profile '{name}'"
+                ));
+            }
+        }
+    }
+
     if let Some(profile_name) = profile {
         let Some(prof) = parsed.profiles.get(profile_name) else {
             return Err(format!(
                 "requested profile '{profile_name}' not found in mcp-policy.toml"
             ));
         };
-        if let Some(allow) = &prof.tool_allowlist {
-            for tool in allow {
-                if !is_valid_wire_tool_name(tool) {
-                    return Err(format!(
-                        "invalid tool_allowlist entry '{tool}' in profile '{profile_name}'"
-                    ));
-                }
-            }
-        }
-        for tool in &prof.tool_denylist {
-            if !is_valid_wire_tool_name(tool) {
-                return Err(format!(
-                    "invalid tool_denylist entry '{tool}' in profile '{profile_name}'"
-                ));
-            }
-        }
         let effective_tier = prof.services.maker.unwrap_or(base_tier);
         return Ok(LoadedPolicy {
             tier: effective_tier,
@@ -390,6 +410,21 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
         tool_denylist: Vec::new(),
         fail_closed_reason: None,
     })
+}
+
+/// Validates profile names against `^[a-z0-9][a-z0-9_-]{0,31}$` (`mcp-policy.schema.json`).
+fn is_valid_profile_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// Validates wire tool names against `^owo_[a-z0-9]+_[a-z0-9_]+$` (`mcp-policy.schema.json`).
