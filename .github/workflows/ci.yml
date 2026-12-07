@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    name: Verify (Apple Silicon macOS)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify verbatim Apache-2.0 LICENSE
+        run: |
+          set -euo pipefail
+          if grep -q "certain conditions" LICENSE; then
+            echo "ERROR: LICENSE contains mutated GPL wording" >&2
+            exit 1
+          fi
+          if [ "$(wc -l < LICENSE | tr -d ' ')" -ne 201 ]; then
+            echo "ERROR: LICENSE must be verbatim 201-line official Apache-2.0 text" >&2
+            exit 1
+          fi
+
+      - name: ADR-0002 privacy leak gate
+        run: |
+          set -euo pipefail
+          LEAK_PATTERN='(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|BEGIN .* PRIVAT[E] KEY|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9_-]{10,}|sk-proj-[A-Za-z0-9_-]{10,})'
+          leak_rc=0
+          git grep -nE "$LEAK_PATTERN" -- ':!.owo-spec/**' || leak_rc=$?
+          if [ "$leak_rc" -eq 0 ]; then
+            echo "ERROR: ADR-0002 privacy leak detected!" >&2
+            exit 1
+          elif [ "$leak_rc" -ne 1 ]; then
+            echo "ERROR: ADR-0002 privacy leak gate failed to execute (git grep exit $leak_rc)" >&2
+            exit "$leak_rc"
+          fi
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-apple-darwin
+
+      - name: Install cargo-deny (Apple Silicon native)
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Run Rust workspace checks (fmt, clippy, test, cargo-deny)
+        run: |
+          set -euo pipefail
+          cargo deny --version
+          if [ ! -f Cargo.toml ]; then
+            echo "Cargo.toml not present yet; skipping Cargo workspace checks until crate extraction lands."
+            exit 0
+          fi
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo deny --locked check
