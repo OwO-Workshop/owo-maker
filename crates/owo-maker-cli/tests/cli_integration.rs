@@ -863,8 +863,18 @@ fn dfm_check_cli_and_mcp_tool_emit_identical_json_across_profiles() -> Result<()
     let pass_ws = pass_dir.to_string_lossy().into_owned();
     let fail_ws = fail_dir.to_string_lossy().into_owned();
     let policy_str = policy_path.to_string_lossy().into_owned();
-    let missing_cfg = cfg_dir.join("maker.toml");
-    let missing_cfg_str = missing_cfg.to_string_lossy().into_owned();
+    let valid_cfg = cfg_dir.join("maker.toml");
+    fs::write(
+        &valid_cfg,
+        "schema_version = 1\nlocal_only = true\n[dfm]\nenabled = true\nallow_cloud_upload = false\n",
+    )
+    .map_err(|e| format!("write maker.toml: {e}"))?;
+    fs::set_permissions(
+        &valid_cfg,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .map_err(|e| format!("chmod maker.toml: {e}"))?;
+    let valid_cfg_str = valid_cfg.to_string_lossy().into_owned();
 
     // Verify all 4 profiles pass via CLI --json AND match owo_maker_dfm_check MCP output identically.
     for profile in ["pcbway", "jlcpcb", "oshpark", "generic"] {
@@ -876,6 +886,8 @@ fn dfm_check_cli_and_mcp_tool_emit_identical_json_across_profiles() -> Result<()
                 profile,
                 "--workspace",
                 &pass_ws,
+                "--config",
+                &valid_cfg_str,
                 "--json",
             ],
             &[],
@@ -901,7 +913,7 @@ fn dfm_check_cli_and_mcp_tool_emit_identical_json_across_profiles() -> Result<()
                 "--policy",
                 &policy_str,
                 "--config",
-                &missing_cfg_str,
+                &valid_cfg_str,
             ],
             mcp_req.as_bytes(),
             &backend,
@@ -932,6 +944,8 @@ fn dfm_check_cli_and_mcp_tool_emit_identical_json_across_profiles() -> Result<()
             "pcbway",
             "--workspace",
             &fail_ws,
+            "--config",
+            &valid_cfg_str,
             "--json",
         ],
         &[],
@@ -950,6 +964,8 @@ fn dfm_check_cli_and_mcp_tool_emit_identical_json_across_profiles() -> Result<()
             "pcbway",
             "--workspace",
             &fail_ws,
+            "--config",
+            &valid_cfg_str,
         ],
         &[],
         &backend,

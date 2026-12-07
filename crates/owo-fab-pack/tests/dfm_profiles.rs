@@ -327,3 +327,62 @@ fn enforces_allow_cloud_upload_false_symlink_rejection_and_path_hygiene() -> Res
 
     Ok(())
 }
+
+#[test]
+fn kicad_npth_zero_mask_default_excellon_m72_and_large_step_pass() -> Result<(), String> {
+    let temp = new_staged_dir("dfm-edge")?;
+    let gerbers = temp.path().join("gerbers");
+    // Dot-separated KiCad Gerber naming (.gbr)
+    write_file(&gerbers.join("board-F.Cu.gbr"), "G04 Top Copper*\nM02*\n")?;
+    write_file(&gerbers.join("board-F.Mask.gbr"), "G04 Top Mask*\nM02*\n")?;
+    write_file(&gerbers.join("board-Edge.Cuts.gbr"), "G04 Outline*\nM02*\n")?;
+    // Excellon M72 (inch) with feed/speed before C0.015 (= 0.381 mm >= 0.30 mm)
+    write_file(
+        &gerbers.join("board.drl"),
+        "M48\nM72\nT01F200S100C0.0150\n%\nT01\nX0100Y0100\nM30\n",
+    )?;
+
+    // Multi-hundred-KiB STEP file (> 300 KiB) where MANIFOLD_SOLID_BREP appears at the end.
+    let mut big_step = String::from("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n");
+    for i in 1..=6000 {
+        big_step.push_str(&format!("#{i} = CARTESIAN_POINT('',({i}.0,0.0,0.0));\n"));
+    }
+    big_step.push_str(
+        "#99999 = MANIFOLD_SOLID_BREP('enclosure',#99998);\nENDSEC;\nEND-ISO-10303-21;\n",
+    );
+    assert!(big_step.len() > 262_144);
+    write_file(&temp.path().join("enclosure.step"), &big_step)?;
+
+    // KiCad PCB with np_thru_hole mounting hole (size == drill) and default solder_mask_min_width 0.
+    let kicad_pcb = "\
+(kicad_pcb (version 20240108)
+  (setup (solder_mask_min_width 0))
+  (net_class \"Default\" \"\" (clearance 0.20) (trace_width 0.20))
+  (segment (start 0 0) (end 10 0) (width 0.20) (layer \"F.Cu\") (net 1))
+  (via (at 5 5) (size 0.70) (drill 0.35) (layers \"F.Cu\" \"B.Cu\") (net 1))
+  (footprint \"MountingHole\"
+    (pad \"\" np_thru_hole circle (at 0 0) (size 3.2 3.2) (drill 3.2) (layers \"*.Cu\" \"*.Mask\"))
+  )
+)
+";
+    write_file(&temp.path().join("board.kicad_pcb"), kicad_pcb)?;
+    write_file(
+        &temp.path().join("dfm-metrics.json"),
+        r#"{ "min_wall_thickness_mm": 1.2, "min_solder_mask_dam_mm": 0.15 }"#,
+    )?;
+
+    let report = run_dfm_check(&DfmCheckRequest::new(
+        DfmProfile::PcbWay,
+        temp.path().to_path_buf(),
+    ))
+    .map_err(|e| e.to_string())?;
+    assert!(
+        report.passed,
+        "expected edge fixture to pass: {:?}",
+        report.rules
+    );
+    assert!(report.artifacts.gerber_complete);
+    assert!(report.artifacts.excellon_complete);
+    assert!(report.artifacts.step_complete);
+    Ok(())
+}

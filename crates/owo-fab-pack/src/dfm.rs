@@ -31,8 +31,8 @@ const MAX_JSON_FILE_BYTES: u64 = 256 * 1024;
 const MAX_EXCELLON_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum byte size accepted for `.kicad_pcb` files (`16 MiB`).
 const MAX_KICAD_PCB_BYTES: u64 = 16 * 1024 * 1024;
-/// Maximum byte prefix inspected when verifying a STEP file header (`256 KiB`).
-const MAX_STEP_INSPECT_BYTES: u64 = 256 * 1024;
+/// Maximum bytes scanned when verifying a STEP file header and B-Rep shape marker (`64 MiB`).
+const MAX_STEP_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Supported offline fabrication DFM rule profiles (`ADR-0014`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -89,7 +89,6 @@ impl DfmProfile {
     pub const fn thresholds(self) -> DfmRuleThresholds {
         match self {
             Self::PcbWay => DfmRuleThresholds {
-                profile: Self::PcbWay,
                 min_wall_thickness_mm: 0.80,
                 min_trace_width_mm: 0.1524,
                 min_trace_space_mm: 0.1524,
@@ -98,7 +97,6 @@ impl DfmProfile {
                 min_solder_mask_dam_mm: 0.10,
             },
             Self::Jlcpcb => DfmRuleThresholds {
-                profile: Self::Jlcpcb,
                 min_wall_thickness_mm: 0.80,
                 min_trace_width_mm: 0.127,
                 min_trace_space_mm: 0.127,
@@ -107,7 +105,6 @@ impl DfmProfile {
                 min_solder_mask_dam_mm: 0.10,
             },
             Self::OshPark => DfmRuleThresholds {
-                profile: Self::OshPark,
                 min_wall_thickness_mm: 0.80,
                 min_trace_width_mm: 0.1524,
                 min_trace_space_mm: 0.1524,
@@ -116,7 +113,6 @@ impl DfmProfile {
                 min_solder_mask_dam_mm: 0.1016,
             },
             Self::Generic => DfmRuleThresholds {
-                profile: Self::Generic,
                 min_wall_thickness_mm: 1.00,
                 min_trace_width_mm: 0.1524,
                 min_trace_space_mm: 0.1524,
@@ -137,8 +133,6 @@ impl fmt::Display for DfmProfile {
 /// Deterministic minimum manufacturing thresholds (in millimeters) for a [`DfmProfile`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DfmRuleThresholds {
-    /// Active fabrication profile.
-    pub profile: DfmProfile,
     /// Minimum enclosure/mechanical wall thickness in millimeters.
     pub min_wall_thickness_mm: f64,
     /// Minimum PCB copper trace width in millimeters.
@@ -216,8 +210,6 @@ pub struct ArtifactCompleteness {
     pub gerber_mask_files: Vec<String>,
     /// Discovered non-empty Gerber board outline / edge-cuts files (relative to `target_dir`).
     pub gerber_outline_files: Vec<String>,
-    /// Other discovered non-empty Gerber files (silkscreen, paste, etc.).
-    pub gerber_other_files: Vec<String>,
     /// Discovered non-empty Excellon drill files (relative to `target_dir`).
     pub excellon_files: Vec<String>,
     /// Discovered non-empty valid `ISO-10303-21` STEP 3D model files (relative to `target_dir`).
@@ -389,7 +381,6 @@ pub fn run_dfm_check(request: &DfmCheckRequest) -> FabPackResult<DfmCheckReport>
     artifacts.gerber_copper_files.sort();
     artifacts.gerber_mask_files.sort();
     artifacts.gerber_outline_files.sort();
-    artifacts.gerber_other_files.sort();
     artifacts.excellon_files.sort();
     artifacts.step_files.sort();
     artifacts.gerber_complete = !artifacts.gerber_copper_files.is_empty()
@@ -399,7 +390,7 @@ pub fn run_dfm_check(request: &DfmCheckRequest) -> FabPackResult<DfmCheckReport>
     artifacts.step_complete = !artifacts.step_files.is_empty();
 
     let thresholds = request.profile.thresholds();
-    let rules = evaluate_rules(&thresholds, &measured, &artifacts);
+    let rules = evaluate_rules(request.profile, &thresholds, &measured, &artifacts);
     let passed_rules = rules
         .iter()
         .filter(|r| r.status == DfmRuleStatus::Pass)
@@ -424,6 +415,7 @@ pub fn run_dfm_check(request: &DfmCheckRequest) -> FabPackResult<DfmCheckReport>
 
 /// Evaluates all 9 deterministic DFM rules (6 dimensional + 3 artifact completeness).
 fn evaluate_rules(
+    profile: DfmProfile,
     thresholds: &DfmRuleThresholds,
     measured: &DfmMetrics,
     artifacts: &ArtifactCompleteness,
@@ -435,42 +427,42 @@ fn evaluate_rules(
         "minimum wall thickness",
         measured.min_wall_thickness_mm,
         thresholds.min_wall_thickness_mm,
-        thresholds.profile,
+        profile,
     ));
     rules.push(evaluate_min_threshold_rule(
         "pcb_trace_width",
         "PCB trace width",
         measured.min_trace_width_mm,
         thresholds.min_trace_width_mm,
-        thresholds.profile,
+        profile,
     ));
     rules.push(evaluate_min_threshold_rule(
         "pcb_trace_space",
         "PCB trace-to-trace spacing",
         measured.min_trace_space_mm,
         thresholds.min_trace_space_mm,
-        thresholds.profile,
+        profile,
     ));
     rules.push(evaluate_min_threshold_rule(
         "min_drill_diameter",
         "minimum drill diameter",
         measured.min_drill_diameter_mm,
         thresholds.min_drill_diameter_mm,
-        thresholds.profile,
+        profile,
     ));
     rules.push(evaluate_min_threshold_rule(
         "min_annular_ring",
         "minimum annular ring",
         measured.min_annular_ring_mm,
         thresholds.min_annular_ring_mm,
-        thresholds.profile,
+        profile,
     ));
     rules.push(evaluate_min_threshold_rule(
         "min_solder_mask_dam",
         "minimum solder mask dam",
         measured.min_solder_mask_dam_mm,
         thresholds.min_solder_mask_dam_mm,
-        thresholds.profile,
+        profile,
     ));
 
     let mut missing_gerber = Vec::new();
@@ -711,15 +703,9 @@ fn inspect_regular_file(
         return Ok(());
     }
 
-    if matches!(ext_lower.as_str(), "drl" | "xln" | "exc") {
-        artifacts.excellon_files.push(rel);
-        if let Some(min_drill) = parse_excellon_min_drill_mm(path)? {
-            merge_min_opt(&mut measured.min_drill_diameter_mm, Some(min_drill));
-        }
-        return Ok(());
-    }
-
-    if ext_lower == "txt" && is_excellon_txt_file(path)? {
+    if matches!(ext_lower.as_str(), "drl" | "xln" | "exc")
+        || (ext_lower == "txt" && is_excellon_txt_file(path)?)
+    {
         artifacts.excellon_files.push(rel);
         if let Some(min_drill) = parse_excellon_min_drill_mm(path)? {
             merge_min_opt(&mut measured.min_drill_diameter_mm, Some(min_drill));
@@ -731,7 +717,7 @@ fn inspect_regular_file(
     Ok(())
 }
 
-/// Classifies a non-empty file into Gerber copper/mask/outline/other buckets when its extension matches.
+/// Classifies a non-empty file into Gerber copper/mask/outline buckets when its extension matches.
 fn classify_gerber_file(
     ext_lower: &str,
     file_name_lower: &str,
@@ -742,9 +728,9 @@ fn classify_gerber_file(
         "gtl" | "gbl" | "g1" | "g2" | "g3" | "g4" => artifacts.gerber_copper_files.push(rel),
         "gts" | "gbs" => artifacts.gerber_mask_files.push(rel),
         "gm1" | "gm2" | "gko" => artifacts.gerber_outline_files.push(rel),
-        "gto" | "gbo" | "gtp" | "gbp" => artifacts.gerber_other_files.push(rel),
         "gbr" => {
             if file_name_lower.contains("edge_cuts")
+                || file_name_lower.contains("edge.cuts")
                 || file_name_lower.contains("outline")
                 || file_name_lower.contains("profile")
             {
@@ -753,21 +739,27 @@ fn classify_gerber_file(
                 artifacts.gerber_mask_files.push(rel);
             } else if file_name_lower.contains("_cu")
                 || file_name_lower.contains("-cu")
+                || file_name_lower.contains(".cu")
                 || file_name_lower.contains("copper")
             {
                 artifacts.gerber_copper_files.push(rel);
-            } else {
-                artifacts.gerber_other_files.push(rel);
             }
         }
         _ => {}
     }
 }
 
-/// Loads and validates a JSON [`DfmMetrics`] file fail-closed (symlink-safe, size-capped).
-pub fn load_metrics_file(path: &Path) -> FabPackResult<DfmMetrics> {
+/// Loads and validates a JSON [`DfmMetrics`] file fail-closed (symlink-safe, parent-checked, size-capped).
+pub(crate) fn load_metrics_file(path: &Path) -> FabPackResult<DfmMetrics> {
     validate_clean_path(path, "metrics_path")?;
     reject_forbidden_system_temp(path, "metrics_path")?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let canonical_parent = fs::canonicalize(parent).map_err(|source| FabPackError::Io {
+            context: "canonicalize DFM metrics parent directory",
+            source,
+        })?;
+        reject_forbidden_system_temp(&canonical_parent, "metrics_path parent")?;
+    }
     let bytes = read_bounded_regular_file(path, MAX_JSON_FILE_BYTES, "read DFM metrics JSON")?;
     let metrics: DfmMetrics =
         serde_json::from_slice(&bytes).map_err(|source| FabPackError::Serialization {
@@ -801,14 +793,45 @@ fn parse_printability_min_wall(path: &Path) -> FabPackResult<Option<f64>> {
     Ok(min_wall)
 }
 
-/// Checks whether a `.step`/`.stp` file begins with a valid `ISO-10303-21;` header and contains a B-Rep shape marker.
+/// Streams up to [`MAX_STEP_SCAN_BYTES`] of a `.step`/`.stp` file to verify an `ISO-10303-21;`
+/// header and at least one B-Rep shape marker (`MANIFOLD_SOLID_BREP`, `ADVANCED_BREP_SHAPE_REPRESENTATION`,
+/// or `CLOSED_SHELL`), supporting large multi-MB OpenCASCADE exports without full buffering.
 fn is_valid_step_file(path: &Path) -> FabPackResult<bool> {
-    let bytes = read_prefix_regular_file(path, MAX_STEP_INSPECT_BYTES, "inspect STEP file")?;
-    let text = String::from_utf8_lossy(&bytes);
-    let has_header = text.contains("ISO-10303-21;");
-    let has_shape = text.contains("MANIFOLD_SOLID_BREP")
-        || text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION")
-        || text.contains("CLOSED_SHELL");
+    use std::io::{BufRead, BufReader};
+
+    let file = open_verified_regular_file(path, "inspect STEP file")?;
+    let mut reader = BufReader::new(file.take(MAX_STEP_SCAN_BYTES));
+    let mut line = Vec::new();
+    let mut has_header = false;
+    let mut has_shape = false;
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|source| FabPackError::Io {
+                context: "scan STEP file",
+                source,
+            })?;
+        if n == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&line);
+        if !has_header && text.contains("ISO-10303-21;") {
+            has_header = true;
+        }
+        if !has_shape
+            && (text.contains("MANIFOLD_SOLID_BREP")
+                || text.contains("ADVANCED_BREP_SHAPE_REPRESENTATION")
+                || text.contains("CLOSED_SHELL"))
+        {
+            has_shape = true;
+        }
+        if has_header && has_shape {
+            return Ok(true);
+        }
+    }
+
     Ok(has_header && has_shape)
 }
 
@@ -833,18 +856,17 @@ fn parse_excellon_min_drill_mm(path: &Path) -> FabPackResult<Option<f64>> {
             continue;
         }
         let upper = line.to_ascii_uppercase();
-        if upper.starts_with("INCH") {
+        if upper.starts_with("INCH") || upper == "M72" {
             is_inch = true;
             continue;
         }
-        if upper.starts_with("METRIC") {
+        if upper.starts_with("METRIC") || upper == "M71" {
             is_inch = false;
             continue;
         }
         if let Some(rest) = upper.strip_prefix('T')
-            && let Some((tool_num, diam_part)) = rest.split_once('C')
-            && !tool_num.is_empty()
-            && tool_num.bytes().all(|b| b.is_ascii_digit())
+            && rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && let Some((_, diam_part)) = rest.split_once('C')
         {
             let diam_token: String = diam_part
                 .chars()
@@ -899,21 +921,19 @@ fn walk_kicad_pcb_sexpr(node: &Sexpr, metrics: &mut DfmMetrics) {
             }
         }
         Some("pad") => {
+            let is_npth = node.items().get(2).and_then(Sexpr::as_str) == Some("np_thru_hole");
             let drill = parse_pad_drill_mm(node);
             let size = parse_pad_min_size_mm(node);
             if let Some(d) = drill {
                 merge_min_opt(&mut metrics.min_drill_diameter_mm, Some(d));
-                if let Some(s) = size {
+                if !is_npth && let Some(s) = size {
                     let ring = ((s - d) * 0.5).max(0.0);
                     merge_min_opt(&mut metrics.min_annular_ring_mm, Some(ring));
                 }
             }
         }
         Some("setup") => {
-            if let Some(mask_dam) = node
-                .child_f64("solder_mask_min_width")
-                .filter(|v| *v >= 0.0)
-            {
+            if let Some(mask_dam) = node.child_f64("solder_mask_min_width").filter(|v| *v > 0.0) {
                 merge_min_opt(&mut metrics.min_solder_mask_dam_mm, Some(mask_dam));
             }
         }
@@ -969,12 +989,8 @@ fn parse_pad_min_size_mm(pad_node: &Sexpr) -> Option<f64> {
         .reduce(f64::min)
 }
 
-/// Reads a regular non-symlink file up to `max_bytes`, failing closed if oversized.
-fn read_bounded_regular_file(
-    path: &Path,
-    max_bytes: u64,
-    context: &'static str,
-) -> FabPackResult<Vec<u8>> {
+/// Opens a regular non-symlink file fail-closed.
+fn open_verified_regular_file(path: &Path, context: &'static str) -> FabPackResult<File> {
     let meta = fs::symlink_metadata(path).map_err(|source| FabPackError::Io { context, source })?;
     if meta.file_type().is_symlink() {
         return Err(FabPackError::PackageLayoutViolation {
@@ -986,7 +1002,16 @@ fn read_bounded_regular_file(
             reason: format!("expected regular file at `{}`", path.display()),
         });
     }
-    let file = File::open(path).map_err(|source| FabPackError::Io { context, source })?;
+    File::open(path).map_err(|source| FabPackError::Io { context, source })
+}
+
+/// Reads a regular non-symlink file up to `max_bytes`, failing closed if oversized.
+fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+    context: &'static str,
+) -> FabPackResult<Vec<u8>> {
+    let file = open_verified_regular_file(path, context)?;
     let mut bytes = Vec::new();
     // saturating_add - read one extra byte to detect files exceeding max_bytes without overflow.
     file.take(max_bytes.saturating_add(1))
@@ -1009,13 +1034,7 @@ fn read_prefix_regular_file(
     prefix_bytes: u64,
     context: &'static str,
 ) -> FabPackResult<Vec<u8>> {
-    let meta = fs::symlink_metadata(path).map_err(|source| FabPackError::Io { context, source })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(FabPackError::PackageLayoutViolation {
-            reason: format!("expected non-symlink regular file at `{}`", path.display()),
-        });
-    }
-    let file = File::open(path).map_err(|source| FabPackError::Io { context, source })?;
+    let file = open_verified_regular_file(path, context)?;
     let mut bytes = Vec::new();
     file.take(prefix_bytes)
         .read_to_end(&mut bytes)

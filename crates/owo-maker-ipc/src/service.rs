@@ -479,7 +479,6 @@ impl<B: CadToolBackend> MakerService<B> {
         let mut request = DfmCheckRequest::new(profile, target_dir);
         request.metrics_path = metrics_path;
         request.metrics = metrics;
-        request.allow_cloud_upload = maker_cfg.dfm.allow_cloud_upload;
 
         match run_dfm_check(&request) {
             Ok(report) => match serde_json::to_value(&report) {
@@ -900,6 +899,14 @@ fn resolve_dfm_path(
             workspace_root.display()
         )
     })?;
+    if canonical_ws.starts_with(Path::new("/tmp"))
+        || canonical_ws.starts_with(Path::new("/private/tmp"))
+    {
+        return Err(format!(
+            "workspace `{}` resolves inside forbidden shared temp root",
+            canonical_ws.display()
+        ));
+    }
     let Some(raw_str) = raw else {
         return Ok(canonical_ws);
     };
@@ -916,30 +923,36 @@ fn resolve_dfm_path(
     {
         return Err("DFM path must not contain '..' traversal segments".to_owned());
     }
-    let (candidate, confine) = if path.is_absolute() {
-        (path.to_path_buf(), false)
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        (canonical_ws.join(path), true)
+        canonical_ws.join(path)
     };
-    if confine {
-        let check_target = if is_dir {
-            candidate.as_path()
-        } else {
-            candidate.parent().unwrap_or(canonical_ws.as_path())
-        };
-        let canonical_target = fs::canonicalize(check_target).map_err(|err| {
-            format!(
-                "failed to resolve workspace DFM path `{}`: {err}",
-                candidate.display()
-            )
-        })?;
-        if !canonical_target.starts_with(&canonical_ws) {
-            return Err(format!(
-                "DFM path `{}` escapes workspace `{}` via symlink",
-                candidate.display(),
-                canonical_ws.display()
-            ));
-        }
+    let check_target = if is_dir {
+        candidate.as_path()
+    } else {
+        candidate.parent().unwrap_or(canonical_ws.as_path())
+    };
+    let canonical_target = fs::canonicalize(check_target).map_err(|err| {
+        format!(
+            "failed to resolve workspace DFM path `{}`: {err}",
+            candidate.display()
+        )
+    })?;
+    if canonical_target.starts_with(Path::new("/tmp"))
+        || canonical_target.starts_with(Path::new("/private/tmp"))
+    {
+        return Err(format!(
+            "DFM path `{}` resolves inside forbidden shared temp root",
+            canonical_target.display()
+        ));
+    }
+    if !canonical_target.starts_with(&canonical_ws) {
+        return Err(format!(
+            "DFM path `{}` escapes workspace `{}`",
+            candidate.display(),
+            canonical_ws.display()
+        ));
     }
     Ok(candidate)
 }

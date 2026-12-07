@@ -32,7 +32,7 @@ pub use checks::{
 pub use dfm::{
     ArtifactCompleteness, DEFAULT_DFM_METRICS_FILENAME, DFM_REPORT_SCHEMA_VERSION, DfmCheckReport,
     DfmCheckRequest, DfmMetrics, DfmProfile, DfmRuleResult, DfmRuleStatus, DfmRuleThresholds,
-    load_metrics_file, run_dfm_check,
+    run_dfm_check,
 };
 pub use error::{BannedMpnViolation, BlockingGateSummary, FabPackError, FabPackResult};
 pub use gates::{

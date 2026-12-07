@@ -1573,7 +1573,15 @@ fn run_dfm_check_cli<W: Write, E: Write>(
                     );
                 }
             },
-            Err(_) => MakerConfig::default(),
+            Err(err) => {
+                return emit_dfm_check_error(
+                    profile,
+                    &format!("failed resolving default maker.toml path fail-closed: {err}"),
+                    json_output,
+                    writer,
+                    err_writer,
+                );
+            }
         },
     };
 
@@ -1614,7 +1622,6 @@ fn run_dfm_check_cli<W: Write, E: Write>(
 
     let mut request = DfmCheckRequest::new(profile, resolved_dir);
     request.metrics_path = resolved_metrics;
-    request.allow_cloud_upload = maker_cfg.dfm.allow_cloud_upload;
 
     match run_dfm_check(&request) {
         Ok(report) => {
