@@ -60,18 +60,12 @@ jobs:
             echo "Cargo.toml not present yet; skipping Rust CodeQL analysis until crate extraction lands."
           fi
 
-      - name: Install Rust toolchain
-        if: steps.rust_check.outputs.present == 'true'
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
       - name: Initialize CodeQL (Rust)
         if: steps.rust_check.outputs.present == 'true'
         uses: github/codeql-action/init@v3
         with:
           languages: rust
-          build-mode: autobuild
+          build-mode: none
 
       - name: Perform CodeQL Analysis (Rust)
         if: steps.rust_check.outputs.present == 'true'

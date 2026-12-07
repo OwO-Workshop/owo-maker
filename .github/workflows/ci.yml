@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   verify:
@@ -35,9 +35,9 @@ jobs:
       - name: ADR-0002 privacy leak gate
         run: |
           set -euo pipefail
-          LEAK_PATTERN='(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|BEGIN .* PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9]{10,}|sk-proj-[A-Za-z0-9]{10,})'
+          LEAK_PATTERN='(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+|BEGIN .* PRIVAT[E] KEY|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|sk-ant-[A-Za-z0-9_-]{10,}|sk-proj-[A-Za-z0-9_-]{10,})'
           leak_rc=0
-          git grep -nE "$LEAK_PATTERN" -- ':!.github/workflows/ci.yml' ':!.owo-spec/**' || leak_rc=$?
+          git grep -nE "$LEAK_PATTERN" -- ':!.owo-spec/**' || leak_rc=$?
           if [ "$leak_rc" -eq 0 ]; then
             echo "ERROR: ADR-0002 privacy leak detected!" >&2
             exit 1
