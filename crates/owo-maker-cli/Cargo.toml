@@ -18,5 +18,7 @@ path = "src/main.rs"
 owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
 owo-cad-mcp = { version = "=0.1.0", path = "../owo-cad-mcp" }
 owo-fab-pack = { version = "=0.1.0", path = "../owo-fab-pack" }
+owo-maker-config = { version = "=0.1.0", path = "../owo-maker-config" }
+owo-maker-ipc = { version = "=0.1.0", path = "../owo-maker-ipc" }
 serde.workspace = true
 serde_json.workspace = true

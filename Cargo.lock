@@ -137,6 +137,8 @@ dependencies = [
  "owo-cad-fs",
  "owo-cad-mcp",
  "owo-fab-pack",
+ "owo-maker-config",
+ "owo-maker-ipc",
  "serde",
  "serde_json",
 ]
@@ -147,6 +149,21 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "owo-cad-fs",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "owo-maker-ipc"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "libc",
+ "owo-cad-fs",
+ "owo-cad-mcp",
+ "owo-maker-config",
  "serde",
  "serde_json",
  "thiserror",
