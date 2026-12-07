@@ -380,18 +380,18 @@ fn schema_parity_matches_owo_spec_maker_schema_json() -> TestResult {
 fn default_config_path_and_socket_resolution() -> TestResult {
     let from_override = default_config_path_with_env(|k| match k {
         ENV_CONFIG_DIR => Some(OsString::from("/opt/owo-cfg")),
-        "HOME" => Some(OsString::from("/Users/ignored")),
+        "HOME" => Some(OsString::from("/opt/owo-ignored")),
         _ => None,
     })?;
     assert_eq!(from_override, PathBuf::from("/opt/owo-cfg/maker.toml"));
 
     let from_home = default_config_path_with_env(|k| match k {
-        "HOME" => Some(OsString::from("/Users/maker")),
+        "HOME" => Some(OsString::from("/opt/owo-home")),
         _ => None,
     })?;
     assert_eq!(
         from_home,
-        PathBuf::from("/Users/maker/.config/owo/maker.toml")
+        PathBuf::from("/opt/owo-home/.config/owo/maker.toml")
     );
 
     assert!(matches!(
@@ -410,10 +410,10 @@ fn default_config_path_and_socket_resolution() -> TestResult {
     ));
 
     let cfg = MakerConfig::default();
-    let resolved = cfg.resolve_control_socket_path_with_home(Path::new("/Users/maker"))?;
+    let resolved = cfg.resolve_control_socket_path_with_home(Path::new("/opt/owo-home"))?;
     assert_eq!(
         resolved,
-        PathBuf::from("/Users/maker/Library/Application Support/owo/maker/control.sock")
+        PathBuf::from("/opt/owo-home/Library/Application Support/owo/maker/control.sock")
     );
     Ok(())
 }
