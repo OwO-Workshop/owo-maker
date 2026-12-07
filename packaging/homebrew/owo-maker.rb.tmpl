@@ -11,6 +11,7 @@ class OwoMaker < Formula
 
   def install
     bin.install "owo-maker"
+    pkgshare.install "uninstall.sh"
   end
 
   def caveats
@@ -25,12 +26,20 @@ class OwoMaker < Formula
         owo-maker doctor
         owo-maker mcp
         owo ui maker
+
+      Clean removal (policies/release-and-versioning.md §6):
+        Tier-1 (keep config & data): #{pkgshare}/uninstall.sh && brew uninstall owo-maker
+        Tier-2 (Crypto-Shred purge): #{pkgshare}/uninstall.sh --purge-data && brew uninstall owo-maker
     EOS
   end
 
   test do
     assert_path_exists bin/"owo-maker"
     assert_predicate bin/"owo-maker", :executable?
+    assert_path_exists pkgshare/"uninstall.sh"
+    assert_predicate pkgshare/"uninstall.sh", :executable?
+    system "/bin/bash", "-n", pkgshare/"uninstall.sh"
+    assert_match "Tier-1 dry-run complete", shell_output("HOME=\"#{pkgshare}\" OWO_UNINSTALL_HOME_ONLY=1 \"#{pkgshare}/uninstall.sh\" --dry-run")
     assert_match "arm64", shell_output("file \"#{bin}/owo-maker\"")
     assert_match version.to_s, shell_output("\"#{bin}/owo-maker\" --version")
     assert_match "doctor", shell_output("\"#{bin}/owo-maker\" --help")

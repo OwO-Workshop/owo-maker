@@ -121,6 +121,7 @@ jobs:
           cargo test --workspace --locked
           cargo deny --locked check
           ./scripts/lint-ui.sh
+          ./scripts/test-uninstall.sh
 
       - name: Build arm64 release binary
         env:
@@ -276,6 +277,11 @@ jobs:
 
           tar -C "$EXTRACT_DIR" -xzf "${VERIFY_DIR}/${ARTIFACT}"
           BIN="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin/owo-maker"
+          UNINSTALL="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin/uninstall.sh"
+          [ -x "$UNINSTALL" ]
+          /bin/bash -n "$UNINSTALL"
+          "$UNINSTALL" --dry-run >/dev/null
+          "$UNINSTALL" --purge-data --dry-run >/dev/null
           ./scripts/audit-zero-network.sh "$BIN"
           VER_OUT="$("$BIN" --version)"
           echo "Released binary version output: ${VER_OUT}"

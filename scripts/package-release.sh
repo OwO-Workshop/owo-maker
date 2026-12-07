@@ -161,6 +161,7 @@ trap 'exit 143' TERM
 STAGE_ROOT="${STAGE_WORK}/${ARCHIVE_STEM}"
 mkdir -p -- "$STAGE_ROOT"
 install -m 0755 -- "$BIN_PATH" "${STAGE_ROOT}/owo-maker"
+install -m 0755 -- "${REPO_ROOT}/scripts/uninstall.sh" "${STAGE_ROOT}/uninstall.sh"
 install -m 0644 -- "${REPO_ROOT}/LICENSE" "${STAGE_ROOT}/LICENSE"
 install -m 0644 -- "${REPO_ROOT}/README.md" "${STAGE_ROOT}/README.md"
 
@@ -168,7 +169,8 @@ TARBALL_TMP="${STAGE_WORK}/${TARBALL_NAME}"
 COPYFILE_DISABLE=1 tar -C "$STAGE_WORK" -czf "$TARBALL_TMP" \
   "${ARCHIVE_STEM}/LICENSE" \
   "${ARCHIVE_STEM}/README.md" \
-  "${ARCHIVE_STEM}/owo-maker"
+  "${ARCHIVE_STEM}/owo-maker" \
+  "${ARCHIVE_STEM}/uninstall.sh"
 
 chmod 0644 "$TARBALL_TMP"
 mv -f -- "$TARBALL_TMP" "${OUT_DIR_ABS}/${TARBALL_NAME}"
