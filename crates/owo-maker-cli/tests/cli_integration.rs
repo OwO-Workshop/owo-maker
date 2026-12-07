@@ -407,8 +407,8 @@ fn ecad_subcommands_dispatch_expected_tools() -> Result<(), String> {
             "board.kicad_pcb",
             "--output-dir",
             "out/cam",
-            "--format",
-            "gerbers",
+            "--json",
+            r#"{"formats":["gerbers"]}"#,
             "--format",
             "step",
         ],
@@ -476,14 +476,40 @@ fn blender_dfm_and_mcp_subcommands_dispatch_cleanly() -> Result<(), String> {
     assert!(stdout.contains("READ_ONLY_MODE"));
 
     let pcbway_json = r#"{"output_dir":"out/pcbway","scope":"pcb_only","release_mode":"prototype","mcad_step_dir":"cad"}"#;
-    let (code, _stdout, _stderr) = run_mock(
+    let (code, stdout, _stderr) = run_mock(
         &["dfm", "pcbway", "--json", pcbway_json, "--read-only"],
         &[],
         &backend,
         absent_freecad,
     )?;
-    // Schema or read-only rejection proves dispatch reached fab_pack_pcbway without spawning a shell.
-    assert_ne!(code, 0);
+    assert_eq!(code, 1, "expected READ_ONLY_MODE for dfm pcbway");
+    assert!(stdout.contains("READ_ONLY_MODE"), "stdout={stdout}");
+
+    let bambu_json = r#"{"output_dir":"out/bambu","mcad_step_dir":"cad"}"#;
+    let (code, stdout, _stderr) = run_mock(
+        &["dfm", "bambu", "--json", bambu_json, "--read-only"],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(code, 1, "expected READ_ONLY_MODE for dfm bambu");
+    assert!(stdout.contains("READ_ONLY_MODE"), "stdout={stdout}");
+
+    let (code, _stdout, stderr) = run_mock(
+        &[
+            "mcad",
+            "inspect",
+            "--step",
+            "cad/shell.step",
+            "--timeout-secs",
+            "3601",
+        ],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(code, 2, "timeout above MAX_TIMEOUT_SECS must fail closed");
+    assert!(stderr.contains("between 1 and 3600"), "stderr={stderr}");
 
     let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n";
     let (code, stdout, stderr) = run_mock(
@@ -569,6 +595,42 @@ hold_banner = "HOLD: Prototype spin only"
     let val: Value = serde_json::from_str(&stdout).map_err(|e| format!("json: {e}"))?;
     assert_eq!(val["passed"], false);
 
+    let missing_gates = temp.path().join("missing-gates.toml");
+    let missing_str = missing_gates.to_string_lossy().into_owned();
+    let (code, stdout, _stderr) = run_mock(
+        &["dfm", "gates", "--gates", &missing_str, "--json"],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(code, 1, "missing gates file must exit 1");
+    let val: Value = serde_json::from_str(&stdout)
+        .map_err(|e| format!("missing gates --json must still emit valid JSON: {e}"))?;
+    assert_eq!(val["passed"], false);
+    assert!(val["error"].is_string());
+
+    let symlink_dir = temp.path().join("escape_link");
+    std::os::unix::fs::symlink("/private/tmp", &symlink_dir)
+        .map_err(|e| format!("create symlink: {e}"))?;
+    let ws_str = temp.path().to_string_lossy().into_owned();
+    let (code, stdout, _stderr) = run_mock(
+        &[
+            "dfm",
+            "gates",
+            "--workspace",
+            &ws_str,
+            "--gates",
+            "escape_link/release-gates.toml",
+            "--json",
+        ],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(code, 1, "symlinked intermediate dir to /tmp must fail");
+    let val: Value = serde_json::from_str(&stdout).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(val["passed"], false);
+
     Ok(())
 }
 
@@ -605,6 +667,30 @@ fn path_hygiene_and_freecad_resolution_seams_fail_closed() -> Result<(), String>
     );
     assert!(bad_override.is_err());
 
+    let relative_override = resolve_freecad_binary_with_seams(
+        |k| {
+            if k == ENV_OWO_FREECAD_BIN {
+                Some(OsString::from("freecadcmd"))
+            } else {
+                None
+            }
+        },
+        |_| true,
+    );
+    assert!(relative_override.is_err());
+
+    let tmp_override = resolve_freecad_binary_with_seams(
+        |k| {
+            if k == ENV_OWO_FREECAD_BIN {
+                Some(OsString::from("/tmp/freecadcmd"))
+            } else {
+                None
+            }
+        },
+        |_| true,
+    );
+    assert!(tmp_override.is_err());
+
     let bundle_fallback =
         resolve_freecad_binary_with_seams(|_| None, |p| p == Path::new(DEFAULT_MACOS_FREECAD_BIN))?;
     assert_eq!(bundle_fallback, PathBuf::from(DEFAULT_MACOS_FREECAD_BIN));
@@ -612,12 +698,16 @@ fn path_hygiene_and_freecad_resolution_seams_fail_closed() -> Result<(), String>
     let path_fallback = resolve_freecad_binary_with_seams(
         |k| {
             if k == "PATH" {
-                Some(OsString::from("/opt/homebrew/bin:/usr/bin"))
+                Some(OsString::from(".:/tmp:/opt/homebrew/bin:/usr/bin"))
             } else {
                 None
             }
         },
-        |p| p == Path::new("/opt/homebrew/bin/freecadcmd"),
+        |p| {
+            p == Path::new("./freecadcmd")
+                || p == Path::new("/tmp/freecadcmd")
+                || p == Path::new("/opt/homebrew/bin/freecadcmd")
+        },
     )?;
     assert_eq!(path_fallback, PathBuf::from("/opt/homebrew/bin/freecadcmd"));
 

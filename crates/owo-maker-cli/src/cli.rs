@@ -1,5 +1,6 @@
 //! Zero-dependency CLI argument parser and dispatcher for `owo-maker`.
 
+use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -13,6 +14,9 @@ use crate::doctor::{
 
 /// Forbidden shared system temp roots rejected fail-closed (`ADR-0014` / `ADR-0015`).
 const FORBIDDEN_TEMP_ROOTS: [&str; 2] = ["/tmp", "/private/tmp"];
+
+/// Upper bound for `--timeout-secs` so subprocess timeouts stay strictly bounded (`security.md`).
+pub const MAX_TIMEOUT_SECS: u64 = 3_600;
 
 /// Help topics supported by `owo-maker [--help]` and `owo-maker <subcommand> --help`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,13 +131,21 @@ fn take_flag_value<'a>(
     Ok(val)
 }
 
-/// Parses a positive bounded timeout in seconds (`>= 1`).
+/// Consumes a required path flag value and validates it fail-closed.
+fn take_path_flag(args: &[String], idx: &mut usize, flag_name: &str) -> Result<String, String> {
+    let raw = take_flag_value(args, idx, flag_name, true)?;
+    validate_cli_path(raw, flag_name)
+}
+
+/// Parses a bounded positive timeout in seconds (`1..=MAX_TIMEOUT_SECS`).
 fn parse_timeout_secs(raw: &str) -> Result<u64, String> {
     let secs: u64 = raw
         .parse()
         .map_err(|_| format!("invalid --timeout-secs '{raw}' (expected positive integer)"))?;
-    if secs == 0 {
-        return Err("--timeout-secs must be >= 1".to_owned());
+    if secs == 0 || secs > MAX_TIMEOUT_SECS {
+        return Err(format!(
+            "--timeout-secs must be between 1 and {MAX_TIMEOUT_SECS}"
+        ));
     }
     Ok(secs)
 }
@@ -178,8 +190,7 @@ fn parse_doctor_args(args: &[String]) -> Result<CliCommand, String> {
     while idx < args.len() {
         match args[idx].as_str() {
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "--json" => json_output = true,
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Doctor)),
@@ -231,18 +242,14 @@ fn parse_mcad_build_args(args: &[String]) -> Result<CliCommand, String> {
                 }
                 target = Some(val.to_owned());
             }
-            "--output-dir" => {
-                let raw = take_flag_value(args, &mut idx, "--output-dir", true)?;
-                output_dir = Some(validate_cli_path(raw, "--output-dir")?);
-            }
+            "--output-dir" => output_dir = Some(take_path_flag(args, &mut idx, "--output-dir")?),
             "--offline" => offline = true,
             "--timeout-secs" => {
                 let raw = take_flag_value(args, &mut idx, "--timeout-secs", true)?;
                 timeout_secs = Some(parse_timeout_secs(raw)?);
             }
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "--read-only" => read_only = true,
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Mcad)),
@@ -282,17 +289,13 @@ fn parse_mcad_inspect_args(args: &[String]) -> Result<CliCommand, String> {
 
     while idx < args.len() {
         match args[idx].as_str() {
-            "--step" => {
-                let raw = take_flag_value(args, &mut idx, "--step", true)?;
-                step_path = Some(validate_cli_path(raw, "--step")?);
-            }
+            "--step" => step_path = Some(take_path_flag(args, &mut idx, "--step")?),
             "--timeout-secs" => {
                 let raw = take_flag_value(args, &mut idx, "--timeout-secs", true)?;
                 timeout_secs = Some(parse_timeout_secs(raw)?);
             }
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Mcad)),
             other => return Err(format!("unknown flag '{other}' for mcad inspect")),
@@ -325,10 +328,7 @@ fn parse_mcad_clash_args(args: &[String]) -> Result<CliCommand, String> {
 
     while idx < args.len() {
         match args[idx].as_str() {
-            "--step" => {
-                let raw = take_flag_value(args, &mut idx, "--step", true)?;
-                step_paths.push(Value::String(validate_cli_path(raw, "--step")?));
-            }
+            "--step" => step_paths.push(Value::String(take_path_flag(args, &mut idx, "--step")?)),
             "--tolerance-mm3" => {
                 let raw = take_flag_value(args, &mut idx, "--tolerance-mm3", true)?;
                 let parsed: f64 = raw.parse().map_err(|_| {
@@ -344,8 +344,7 @@ fn parse_mcad_clash_args(args: &[String]) -> Result<CliCommand, String> {
                 timeout_secs = Some(parse_timeout_secs(raw)?);
             }
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Mcad)),
             other => return Err(format!("unknown flag '{other}' for mcad clash")),
@@ -405,25 +404,22 @@ fn parse_ecad_inspect_args(args: &[String]) -> Result<CliCommand, String> {
                 payload.insert("target".to_owned(), Value::String(val.to_owned()));
             }
             "--schematic" | "--sch" => {
-                let raw = take_flag_value(args, &mut idx, "--schematic", true)?;
                 payload.insert(
                     "sch_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--schematic")?),
+                    Value::String(take_path_flag(args, &mut idx, "--schematic")?),
                 );
             }
             "--pcb" => {
-                let raw = take_flag_value(args, &mut idx, "--pcb", true)?;
                 payload.insert(
                     "pcb_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--pcb")?),
+                    Value::String(take_path_flag(args, &mut idx, "--pcb")?),
                 );
             }
             "--lint" => {
                 payload.insert("run_linter".to_owned(), Value::Bool(true));
             }
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
             other => return Err(format!("unknown flag '{other}' for ecad inspect")),
@@ -453,30 +449,26 @@ fn parse_ecad_erc_args(args: &[String]) -> Result<CliCommand, String> {
                 payload.insert("target".to_owned(), Value::String(val.to_owned()));
             }
             "--schematic" | "--sch" => {
-                let raw = take_flag_value(args, &mut idx, "--schematic", true)?;
                 payload.insert(
                     "sch_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--schematic")?),
+                    Value::String(take_path_flag(args, &mut idx, "--schematic")?),
                 );
             }
             "--pcb" => {
-                let raw = take_flag_value(args, &mut idx, "--pcb", true)?;
                 payload.insert(
                     "pcb_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--pcb")?),
+                    Value::String(take_path_flag(args, &mut idx, "--pcb")?),
                 );
             }
             "--suite" => {
-                let raw = take_flag_value(args, &mut idx, "--suite", true)?;
                 payload.insert(
                     "connectivity_tests_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--suite")?),
+                    Value::String(take_path_flag(args, &mut idx, "--suite")?),
                 );
             }
             "--no-erc" => run_erc = false,
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
             other => return Err(format!("unknown flag '{other}' for ecad erc")),
@@ -508,17 +500,15 @@ fn parse_ecad_drc_args(args: &[String]) -> Result<CliCommand, String> {
                 payload.insert("target".to_owned(), Value::String(val.to_owned()));
             }
             "--pcb" => {
-                let raw = take_flag_value(args, &mut idx, "--pcb", true)?;
                 payload.insert(
                     "pcb_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--pcb")?),
+                    Value::String(take_path_flag(args, &mut idx, "--pcb")?),
                 );
             }
             "--schematic" | "--sch" => {
-                let raw = take_flag_value(args, &mut idx, "--schematic", true)?;
                 payload.insert(
                     "sch_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--schematic")?),
+                    Value::String(take_path_flag(args, &mut idx, "--schematic")?),
                 );
             }
             "--save-board" => {
@@ -528,8 +518,7 @@ fn parse_ecad_drc_args(args: &[String]) -> Result<CliCommand, String> {
                 payload.insert("run_linter".to_owned(), Value::Bool(true));
             }
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "--read-only" => read_only = true,
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
@@ -563,24 +552,21 @@ fn parse_ecad_export_args(args: &[String]) -> Result<CliCommand, String> {
                 }
             }
             "--pcb" => {
-                let raw = take_flag_value(args, &mut idx, "--pcb", true)?;
                 payload.insert(
                     "pcb_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--pcb")?),
+                    Value::String(take_path_flag(args, &mut idx, "--pcb")?),
                 );
             }
             "--schematic" | "--sch" => {
-                let raw = take_flag_value(args, &mut idx, "--schematic", true)?;
                 payload.insert(
                     "sch_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--schematic")?),
+                    Value::String(take_path_flag(args, &mut idx, "--schematic")?),
                 );
             }
             "--output-dir" => {
-                let raw = take_flag_value(args, &mut idx, "--output-dir", true)?;
                 payload.insert(
                     "output_dir".to_owned(),
-                    Value::String(validate_cli_path(raw, "--output-dir")?),
+                    Value::String(take_path_flag(args, &mut idx, "--output-dir")?),
                 );
             }
             "--prefix" => {
@@ -592,8 +578,7 @@ fn parse_ecad_export_args(args: &[String]) -> Result<CliCommand, String> {
                 formats.push(Value::String(val.to_owned()));
             }
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "--read-only" => read_only = true,
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
@@ -603,7 +588,18 @@ fn parse_ecad_export_args(args: &[String]) -> Result<CliCommand, String> {
     }
 
     if !formats.is_empty() {
-        payload.insert("formats".to_owned(), Value::Array(formats));
+        match payload.get_mut("formats") {
+            Some(Value::Array(existing)) => existing.extend(formats),
+            Some(_) => {
+                return Err(
+                    "ecad export --json 'formats' field must be a JSON array when combined with --format"
+                        .to_owned(),
+                );
+            }
+            None => {
+                payload.insert("formats".to_owned(), Value::Array(formats));
+            }
+        }
     }
 
     Ok(CliCommand::ToolCall {
@@ -624,29 +620,25 @@ fn parse_ecad_route_args(args: &[String]) -> Result<CliCommand, String> {
     while idx < args.len() {
         match args[idx].as_str() {
             "--layout" => {
-                let raw = take_flag_value(args, &mut idx, "--layout", true)?;
                 payload.insert(
                     "layout_toml_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--layout")?),
+                    Value::String(take_path_flag(args, &mut idx, "--layout")?),
                 );
             }
             "--output-dir" => {
-                let raw = take_flag_value(args, &mut idx, "--output-dir", true)?;
                 payload.insert(
                     "output_dir".to_owned(),
-                    Value::String(validate_cli_path(raw, "--output-dir")?),
+                    Value::String(take_path_flag(args, &mut idx, "--output-dir")?),
                 );
             }
             "--existing-lock" => {
-                let raw = take_flag_value(args, &mut idx, "--existing-lock", true)?;
                 payload.insert(
                     "existing_lock_path".to_owned(),
-                    Value::String(validate_cli_path(raw, "--existing-lock")?),
+                    Value::String(take_path_flag(args, &mut idx, "--existing-lock")?),
                 );
             }
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "--read-only" => read_only = true,
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
@@ -712,8 +704,7 @@ fn parse_dfm_gates_args(args: &[String]) -> Result<CliCommand, String> {
     while idx < args.len() {
         match args[idx].as_str() {
             "--gates" => {
-                let raw = take_flag_value(args, &mut idx, "--gates", true)?;
-                gates_path = Some(PathBuf::from(validate_cli_path(raw, "--gates")?));
+                gates_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--gates")?));
             }
             "--mode" => {
                 let val = take_flag_value(args, &mut idx, "--mode", true)?;
@@ -728,8 +719,7 @@ fn parse_dfm_gates_args(args: &[String]) -> Result<CliCommand, String> {
                 };
             }
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "--json" => json_output = true,
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Dfm)),
@@ -774,8 +764,7 @@ fn parse_json_tool_args(
                 timeout_secs = Some(parse_timeout_secs(raw)?);
             }
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "--read-only" => read_only = true,
             "-h" | "--help" => return Ok(CliCommand::Help(help_topic)),
@@ -808,8 +797,7 @@ fn parse_mcp_args(args: &[String]) -> Result<CliCommand, String> {
     while idx < args.len() {
         match args[idx].as_str() {
             "--workspace" => {
-                let raw = take_flag_value(args, &mut idx, "--workspace", true)?;
-                workspace = PathBuf::from(validate_cli_path(raw, "--workspace")?);
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
             }
             "--read-only" => read_only = true,
             "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Mcp)),
@@ -861,12 +849,20 @@ where
 
     match command {
         CliCommand::Help(topic) => {
-            let _ = write!(writer, "{}", usage_text(topic));
-            0
+            if write!(writer, "{}", usage_text(topic)).is_ok() && writer.flush().is_ok() {
+                0
+            } else {
+                1
+            }
         }
         CliCommand::Version => {
-            let _ = writeln!(writer, "{BINARY_NAME} {}", env!("CARGO_PKG_VERSION"));
-            0
+            if writeln!(writer, "{BINARY_NAME} {}", env!("CARGO_PKG_VERSION")).is_ok()
+                && writer.flush().is_ok()
+            {
+                0
+            } else {
+                1
+            }
         }
         CliCommand::Doctor {
             workspace,
@@ -879,9 +875,10 @@ where
                     let payload = build_doctor_payload(cad_status, &freecad);
                     if json_output {
                         write_pretty_json(&mut writer, &payload)
-                    } else {
-                        write_human_doctor(&mut writer, &payload);
+                    } else if write_human_doctor(&mut writer, &payload).is_ok() {
                         0
+                    } else {
+                        1
                     }
                 }
                 other => emit_dispatch_outcome(other, &mut writer, &mut err_writer),
@@ -915,12 +912,107 @@ where
             read_only,
         } => {
             let config = ServerConfig::new(workspace, read_only);
-            match run_mcp_io(reader, writer, err_writer, backend, &config) {
+            match run_mcp_io(reader, writer, &mut err_writer, backend, &config) {
                 Ok(()) => 0,
-                Err(_) => 1,
+                Err(err) => {
+                    let _ = writeln!(err_writer, "error: mcp stdio bridge failed: {err}");
+                    1
+                }
             }
         }
     }
+}
+
+/// Checks whether a canonicalized path targets a forbidden shared system temp root.
+fn is_forbidden_temp_path(path: &Path) -> bool {
+    FORBIDDEN_TEMP_ROOTS
+        .iter()
+        .any(|forbidden| path.starts_with(Path::new(forbidden)))
+}
+
+/// Resolves and confines the `release-gates.toml` path fail-closed against symlink escapes and `/tmp`.
+fn resolve_confined_gates_path(
+    workspace: &Path,
+    explicit_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let canonical_workspace = fs::canonicalize(workspace).map_err(|err| {
+        format!(
+            "failed to canonicalize workspace `{}`: {err}",
+            workspace.display()
+        )
+    })?;
+    if is_forbidden_temp_path(&canonical_workspace) {
+        return Err(format!(
+            "workspace `{}` resolves inside forbidden shared temp root",
+            canonical_workspace.display()
+        ));
+    }
+
+    let (candidate, confine_to_workspace) = match explicit_path {
+        Some(p) if p.is_absolute() => (p.to_path_buf(), false),
+        Some(p) => (canonical_workspace.join(p), true),
+        None => (default_gates_path(&canonical_workspace), true),
+    };
+
+    let Some(parent) = candidate.parent() else {
+        return Err(format!(
+            "release gates path `{}` has no parent directory",
+            candidate.display()
+        ));
+    };
+    let Some(file_name) = candidate.file_name() else {
+        return Err(format!(
+            "release gates path `{}` has no file name",
+            candidate.display()
+        ));
+    };
+
+    let canonical_parent = fs::canonicalize(parent).map_err(|err| {
+        format!(
+            "failed to canonicalize release gates directory `{}`: {err}",
+            parent.display()
+        )
+    })?;
+    if is_forbidden_temp_path(&canonical_parent) {
+        return Err(format!(
+            "release gates path `{}` resolves inside forbidden shared temp root",
+            canonical_parent.display()
+        ));
+    }
+    if confine_to_workspace && !canonical_parent.starts_with(&canonical_workspace) {
+        return Err(format!(
+            "release gates path `{}` escapes workspace `{}` via symlink",
+            candidate.display(),
+            canonical_workspace.display()
+        ));
+    }
+
+    Ok(canonical_parent.join(file_name))
+}
+
+/// Emits a `dfm gates` failure in either JSON or plain stderr form.
+fn emit_dfm_gates_error<W: Write, E: Write>(
+    gates_path: &Path,
+    mode_label: &str,
+    err_msg: &str,
+    json_output: bool,
+    writer: &mut W,
+    err_writer: &mut E,
+) -> i32 {
+    if json_output {
+        let payload = json!({
+            "local_only": true,
+            "allow_cloud_upload": false,
+            "gates_path": gates_path.display().to_string(),
+            "mode": mode_label,
+            "passed": false,
+            "error": err_msg,
+        });
+        let _ = write_pretty_json(writer, &payload);
+    } else {
+        let _ = writeln!(err_writer, "error: {err_msg}");
+    }
+    1
 }
 
 /// Evaluates `release-gates.toml` offline via `owo-fab-pack`.
@@ -932,23 +1024,41 @@ fn run_dfm_gates<W: Write, E: Write>(
     writer: &mut W,
     err_writer: &mut E,
 ) -> i32 {
-    let resolved = match explicit_path {
-        Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => workspace.join(p),
-        None => default_gates_path(workspace),
+    let mode_label = match mode {
+        ReleaseMode::Prototype => "prototype",
+        ReleaseMode::Production => "production",
+    };
+
+    let fallback_path = explicit_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_gates_path(workspace));
+
+    let resolved = match resolve_confined_gates_path(workspace, explicit_path) {
+        Ok(path) => path,
+        Err(err) => {
+            return emit_dfm_gates_error(
+                &fallback_path,
+                mode_label,
+                &err,
+                json_output,
+                writer,
+                err_writer,
+            );
+        }
     };
 
     let cfg = match load_release_gates(&resolved) {
         Ok(cfg) => cfg,
         Err(err) => {
-            let _ = writeln!(err_writer, "error: failed to load release gates: {err}");
-            return 1;
+            return emit_dfm_gates_error(
+                &resolved,
+                mode_label,
+                &format!("failed to load release gates: {err}"),
+                json_output,
+                writer,
+                err_writer,
+            );
         }
-    };
-
-    let mode_label = match mode {
-        ReleaseMode::Prototype => "prototype",
-        ReleaseMode::Production => "production",
     };
 
     match evaluate_release_gates(&cfg, mode, resolved.display().to_string()) {
@@ -973,32 +1083,29 @@ fn run_dfm_gates<W: Write, E: Write>(
                 } else {
                     "PROTOTYPE-HOLD"
                 };
-                let _ = writeln!(
+                if writeln!(
                     writer,
                     "dfm gates [{status}] mode={mode_label} path={} open_blocking={}",
                     resolved.display(),
                     eval.snapshot.open_blocking_gate_ids.len()
-                );
-                let _ = writer.flush();
-                0
+                )
+                .is_ok()
+                    && writer.flush().is_ok()
+                {
+                    0
+                } else {
+                    1
+                }
             }
         }
-        Err(err) => {
-            if json_output {
-                let payload = json!({
-                    "local_only": true,
-                    "allow_cloud_upload": false,
-                    "gates_path": resolved.display().to_string(),
-                    "mode": mode_label,
-                    "passed": false,
-                    "error": err.to_string(),
-                });
-                let _ = write_pretty_json(writer, &payload);
-            } else {
-                let _ = writeln!(err_writer, "error: {err}");
-            }
-            1
-        }
+        Err(err) => emit_dfm_gates_error(
+            &resolved,
+            mode_label,
+            &err.to_string(),
+            json_output,
+            writer,
+            err_writer,
+        ),
     }
 }
 

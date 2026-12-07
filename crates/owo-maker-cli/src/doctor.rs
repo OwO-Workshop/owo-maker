@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,6 +10,8 @@ use std::time::Duration;
 use owo_cad_fs::{ProcessSpec, run_isolated_process};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+
+use crate::cli::validate_cli_path;
 
 /// Canonical CLI binary name advertised in `owo-maker doctor` and `--version`.
 pub const BINARY_NAME: &str = "owo-maker";
@@ -88,8 +90,14 @@ where
     if let Some(override_val) = get_env(ENV_OWO_FREECAD_BIN) {
         let trimmed = override_val.to_string_lossy().trim().to_owned();
         if !trimmed.is_empty() {
+            validate_cli_path(&trimmed, ENV_OWO_FREECAD_BIN)?;
             let candidate = PathBuf::from(&trimmed);
-            searched.push(format!("{ENV_OWO_FREECAD_BIN}={}", candidate.display()));
+            if !candidate.is_absolute() {
+                return Err(format!(
+                    "configured {ENV_OWO_FREECAD_BIN} at `{}` must be an absolute path",
+                    candidate.display()
+                ));
+            }
             if check_executable(&candidate) {
                 return Ok(candidate);
             }
@@ -110,7 +118,10 @@ where
 
     if let Some(path_var) = get_env("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            if dir.as_os_str().is_empty() {
+            if !dir.is_absolute()
+                || dir.starts_with(Path::new("/tmp"))
+                || dir.starts_with(Path::new("/private/tmp"))
+            {
                 continue;
             }
             for name in FREECAD_PATH_NAMES {
@@ -147,13 +158,11 @@ pub fn probe_freecad() -> FreecadStatus {
     let path_str = bin.display().to_string();
     match run_isolated_process(&spec) {
         Ok(out) if out.success() => {
-            let combined = if out.stdout.is_empty() {
-                String::from_utf8_lossy(&out.stderr).into_owned()
-            } else {
-                String::from_utf8_lossy(&out.stdout).into_owned()
-            };
-            let version_line = combined
+            let stdout_text = String::from_utf8_lossy(&out.stdout);
+            let stderr_text = String::from_utf8_lossy(&out.stderr);
+            let version_line = stdout_text
                 .lines()
+                .chain(stderr_text.lines())
                 .map(str::trim)
                 .find(|line| !line.is_empty())
                 .unwrap_or("FreeCAD (version output empty)")
@@ -223,7 +232,7 @@ pub fn build_doctor_payload(mut cad_status: Value, freecad: &FreecadStatus) -> V
 }
 
 /// Writes a concise human-readable `owo-maker doctor` report to `writer`.
-pub fn write_human_doctor<W: Write>(writer: &mut W, payload: &Value) {
+pub fn write_human_doctor<W: Write>(writer: &mut W, payload: &Value) -> io::Result<()> {
     let binary = payload
         .get("binary")
         .and_then(Value::as_str)
@@ -241,9 +250,9 @@ pub fn write_human_doctor<W: Write>(writer: &mut W, payload: &Value) {
         .and_then(Value::as_str)
         .unwrap_or("(unavailable)");
 
-    let _ = writeln!(writer, "{binary} v{version} (local-only / ADR-0014)");
-    let _ = writeln!(writer, "workspace: {workspace}");
-    let _ = writeln!(writer, "staging:   {staging}");
+    writeln!(writer, "{binary} v{version} (local-only / ADR-0014)")?;
+    writeln!(writer, "workspace: {workspace}")?;
+    writeln!(writer, "staging:   {staging}")?;
 
     if let Some(toolchains) = payload.get("toolchains").and_then(Value::as_object) {
         let ordered = [
@@ -257,20 +266,20 @@ pub fn write_human_doctor<W: Write>(writer: &mut W, payload: &Value) {
         ];
         for name in ordered {
             if let Some(info) = toolchains.get(name) {
-                write_toolchain_line(writer, name, info);
+                write_toolchain_line(writer, name, info)?;
             }
         }
         for (name, info) in toolchains {
             if !ordered.contains(&name.as_str()) {
-                write_toolchain_line(writer, name, info);
+                write_toolchain_line(writer, name, info)?;
             }
         }
     }
-    let _ = writer.flush();
+    writer.flush()
 }
 
 /// Formats a single toolchain status line for human-readable `doctor` output.
-fn write_toolchain_line<W: Write>(writer: &mut W, name: &str, info: &Value) {
+fn write_toolchain_line<W: Write>(writer: &mut W, name: &str, info: &Value) -> io::Result<()> {
     let available = info
         .get("available")
         .and_then(Value::as_bool)
@@ -296,7 +305,7 @@ fn write_toolchain_line<W: Write>(writer: &mut W, name: &str, info: &Value) {
     } else {
         "ABSENT"
     };
-    let _ = writeln!(writer, "  {name:<14} [{status:<6}] {detail}");
+    writeln!(writer, "  {name:<14} [{status:<6}] {detail}")
 }
 
 /// Returns `true` when `path` resolves to an existing regular file with at least one execute bit.
