@@ -131,6 +131,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-maker-config"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "owo-cad-fs",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "owo-mcad-bridge"
 version = "0.1.0"
 dependencies = [
