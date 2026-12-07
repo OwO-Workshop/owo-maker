@@ -7,8 +7,11 @@ use std::path::{Component, Path, PathBuf};
 use owo_cad_mcp::{
     CadToolBackend, DispatchOutcome, ServerConfig, ToolDomainError, dispatch_tool_call,
 };
-use owo_fab_pack::{ReleaseMode, default_gates_path, evaluate_release_gates, load_release_gates};
-use owo_maker_config::default_config_path;
+use owo_fab_pack::{
+    DfmCheckRequest, DfmProfile, DfmRuleStatus, ReleaseMode, default_gates_path,
+    evaluate_release_gates, load_release_gates, run_dfm_check,
+};
+use owo_maker_config::{MakerConfig, MakerConfigError, default_config_path, load_from_path};
 use owo_maker_ipc::{
     ConnectionGate, DEFAULT_CONNECTION_IO_TIMEOUT, MAX_CONNECTIONS, MakerService,
     MakerServiceConfig, UnixIpcListener, default_approvals_dir, default_control_socket_path,
@@ -77,6 +80,21 @@ pub enum CliCommand {
         /// Evaluation mode (`prototype` or `production`).
         mode: ReleaseMode,
         /// Emit machine-readable JSON instead of human-readable text.
+        json_output: bool,
+    },
+    /// Run deterministic offline DFM rule profile checks (`pcbway`, `jlcpcb`, `oshpark`, `generic`).
+    DfmCheck {
+        /// Selected fabrication rule profile (`--profile <pcbway|jlcpcb|oshpark|generic>`).
+        profile: DfmProfile,
+        /// Workspace root directory (`--workspace <dir>`, defaults to `.`).
+        workspace: PathBuf,
+        /// Optional target fabrication directory (`--dir <path>`, defaults to workspace).
+        dir: Option<PathBuf>,
+        /// Optional explicit path to a JSON `DfmMetrics` file (`--metrics <path>`).
+        metrics_path: Option<PathBuf>,
+        /// Optional explicit `maker.toml` path (`--config <path>`).
+        config_path: Option<PathBuf>,
+        /// Emit machine-readable JSON identical to `owo_maker_dfm_check`.
         json_output: bool,
     },
     /// Run the zero-network Pillar 5 JSON-RPC 2.0 stdio MCP bridge (`owo_maker_*`).
@@ -715,20 +733,69 @@ fn parse_blender_args(args: &[String]) -> Result<CliCommand, String> {
     }
 }
 
-/// Parses `owo-maker dfm <pcbway|bambu|gates> ...`.
+/// Parses `owo-maker dfm <check|pcbway|bambu|gates> ...`.
 fn parse_dfm_args(args: &[String]) -> Result<CliCommand, String> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Ok(CliCommand::Help(HelpTopic::Dfm));
     };
     match sub {
         "-h" | "--help" | "help" => Ok(CliCommand::Help(HelpTopic::Dfm)),
+        "check" => parse_dfm_check_args(&args[1..]),
         "pcbway" => parse_json_tool_args(&args[1..], "fab_pack_pcbway", HelpTopic::Dfm, false),
         "bambu" => parse_json_tool_args(&args[1..], "fab_pack_bambu", HelpTopic::Dfm, false),
         "gates" => parse_dfm_gates_args(&args[1..]),
         other => Err(format!(
-            "unknown dfm action '{other}'. Expected 'pcbway', 'bambu', or 'gates'"
+            "unknown dfm action '{other}'. Expected 'check', 'pcbway', 'bambu', or 'gates'"
         )),
     }
+}
+
+/// Parses `owo-maker dfm check --profile <pcbway|jlcpcb|oshpark|generic> [--dir <path>] [--metrics <path>] [--workspace <dir>] [--config <path>] [--json]`.
+fn parse_dfm_check_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut profile: Option<DfmProfile> = None;
+    let mut workspace = PathBuf::from(".");
+    let mut dir: Option<PathBuf> = None;
+    let mut metrics_path: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut json_output = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--profile" => {
+                let val = take_flag_value(args, &mut idx, "--profile", true)?;
+                profile = Some(DfmProfile::from_profile_str(val).map_err(|e| e.to_string())?);
+            }
+            "--dir" => {
+                dir = Some(PathBuf::from(take_path_flag(args, &mut idx, "--dir")?));
+            }
+            "--metrics" => {
+                metrics_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--metrics")?));
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?);
+            }
+            "--config" => {
+                config_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--config")?));
+            }
+            "--json" => json_output = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Dfm)),
+            other => return Err(format!("unknown flag '{other}' for dfm check")),
+        }
+        idx += 1;
+    }
+
+    let profile = profile
+        .ok_or_else(|| "dfm check requires --profile <pcbway|jlcpcb|oshpark|generic>".to_owned())?;
+
+    Ok(CliCommand::DfmCheck {
+        profile,
+        workspace,
+        dir,
+        metrics_path,
+        config_path,
+        json_output,
+    })
 }
 
 /// Parses `owo-maker dfm gates [--gates <path>] [--mode <prototype|production>] [--workspace <dir>] [--json]`.
@@ -1031,6 +1098,23 @@ where
             &mut writer,
             &mut err_writer,
         ),
+        CliCommand::DfmCheck {
+            profile,
+            workspace,
+            dir,
+            metrics_path,
+            config_path,
+            json_output,
+        } => run_dfm_check_cli(
+            profile,
+            &workspace,
+            dir.as_deref(),
+            metrics_path.as_deref(),
+            config_path.as_deref(),
+            json_output,
+            &mut writer,
+            &mut err_writer,
+        ),
         CliCommand::Mcp {
             workspace,
             policy_path,
@@ -1329,6 +1413,270 @@ fn run_dfm_gates<W: Write, E: Write>(
     }
 }
 
+/// Emits a `dfm check` runtime/config error in either JSON or plain stderr form.
+fn emit_dfm_check_error<W: Write, E: Write>(
+    profile: DfmProfile,
+    err_msg: &str,
+    json_output: bool,
+    writer: &mut W,
+    err_writer: &mut E,
+) -> i32 {
+    if json_output {
+        let payload = json!({
+            "local_only": true,
+            "allow_cloud_upload": false,
+            "profile": profile.as_str(),
+            "passed": false,
+            "error": err_msg,
+        });
+        let _ = write_pretty_json(writer, &payload);
+    } else {
+        let _ = writeln!(err_writer, "error: {err_msg}");
+    }
+    1
+}
+
+/// Resolves and confines a `dfm check` directory or metrics path against `workspace` and `/tmp`.
+fn resolve_confined_dfm_path(
+    workspace: &Path,
+    explicit_path: Option<&Path>,
+    is_dir: bool,
+) -> Result<PathBuf, String> {
+    let canonical_workspace = fs::canonicalize(workspace).map_err(|err| {
+        format!(
+            "failed to canonicalize workspace `{}`: {err}",
+            workspace.display()
+        )
+    })?;
+    if is_forbidden_temp_path(&canonical_workspace) {
+        return Err(format!(
+            "workspace `{}` resolves inside forbidden shared temp root",
+            canonical_workspace.display()
+        ));
+    }
+
+    let Some(path) = explicit_path else {
+        return Ok(canonical_workspace);
+    };
+
+    let (candidate, confine_to_workspace) = if path.is_absolute() {
+        (path.to_path_buf(), false)
+    } else {
+        (canonical_workspace.join(path), true)
+    };
+
+    if is_dir {
+        let meta = fs::symlink_metadata(&candidate).map_err(|err| {
+            format!(
+                "failed to inspect target directory `{}`: {err}",
+                candidate.display()
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "target directory `{}` must not be a symlink",
+                candidate.display()
+            ));
+        }
+        let canonical = fs::canonicalize(&candidate).map_err(|err| {
+            format!(
+                "failed to canonicalize target directory `{}`: {err}",
+                candidate.display()
+            )
+        })?;
+        if is_forbidden_temp_path(&canonical) {
+            return Err(format!(
+                "target directory `{}` resolves inside forbidden shared temp root",
+                canonical.display()
+            ));
+        }
+        if confine_to_workspace && !canonical.starts_with(&canonical_workspace) {
+            return Err(format!(
+                "target directory `{}` escapes workspace `{}` via symlink",
+                candidate.display(),
+                canonical_workspace.display()
+            ));
+        }
+        return Ok(canonical);
+    }
+
+    let Some(parent) = candidate.parent() else {
+        return Err(format!(
+            "metrics path `{}` has no parent directory",
+            candidate.display()
+        ));
+    };
+    let Some(file_name) = candidate.file_name() else {
+        return Err(format!(
+            "metrics path `{}` has no file name",
+            candidate.display()
+        ));
+    };
+    let canonical_parent = fs::canonicalize(parent).map_err(|err| {
+        format!(
+            "failed to canonicalize metrics directory `{}`: {err}",
+            parent.display()
+        )
+    })?;
+    if is_forbidden_temp_path(&canonical_parent) {
+        return Err(format!(
+            "metrics path `{}` resolves inside forbidden shared temp root",
+            canonical_parent.display()
+        ));
+    }
+    if confine_to_workspace && !canonical_parent.starts_with(&canonical_workspace) {
+        return Err(format!(
+            "metrics path `{}` escapes workspace `{}` via symlink",
+            candidate.display(),
+            canonical_workspace.display()
+        ));
+    }
+    Ok(canonical_parent.join(file_name))
+}
+
+/// Runs deterministic offline DFM rule profile verification via `owo-fab-pack`.
+#[allow(clippy::too_many_arguments)]
+fn run_dfm_check_cli<W: Write, E: Write>(
+    profile: DfmProfile,
+    workspace: &Path,
+    dir: Option<&Path>,
+    metrics_path: Option<&Path>,
+    config_path: Option<&Path>,
+    json_output: bool,
+    writer: &mut W,
+    err_writer: &mut E,
+) -> i32 {
+    let maker_cfg = match config_path {
+        Some(explicit) => match load_from_path(explicit) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                return emit_dfm_check_error(
+                    profile,
+                    &format!("failed loading maker.toml fail-closed: {err}"),
+                    json_output,
+                    writer,
+                    err_writer,
+                );
+            }
+        },
+        None => match default_config_path() {
+            Ok(default_path) => match load_from_path(&default_path) {
+                Ok(cfg) => cfg,
+                Err(MakerConfigError::NotFound { .. }) => MakerConfig::default(),
+                Err(err) => {
+                    return emit_dfm_check_error(
+                        profile,
+                        &format!("failed loading maker.toml fail-closed: {err}"),
+                        json_output,
+                        writer,
+                        err_writer,
+                    );
+                }
+            },
+            Err(err) => {
+                return emit_dfm_check_error(
+                    profile,
+                    &format!("failed resolving default maker.toml path fail-closed: {err}"),
+                    json_output,
+                    writer,
+                    err_writer,
+                );
+            }
+        },
+    };
+
+    if !maker_cfg.local_only || maker_cfg.dfm.allow_cloud_upload {
+        return emit_dfm_check_error(
+            profile,
+            "ADR-0014 invariant requires local_only = true and dfm.allow_cloud_upload = false",
+            json_output,
+            writer,
+            err_writer,
+        );
+    }
+    if !maker_cfg.dfm.enabled {
+        return emit_dfm_check_error(
+            profile,
+            "offline DFM checks are disabled in maker.toml (dfm.enabled = false)",
+            json_output,
+            writer,
+            err_writer,
+        );
+    }
+
+    let resolved_dir = match resolve_confined_dfm_path(workspace, dir, true) {
+        Ok(path) => path,
+        Err(err) => {
+            return emit_dfm_check_error(profile, &err, json_output, writer, err_writer);
+        }
+    };
+    let resolved_metrics = match metrics_path {
+        Some(path) => match resolve_confined_dfm_path(workspace, Some(path), false) {
+            Ok(p) => Some(p),
+            Err(err) => {
+                return emit_dfm_check_error(profile, &err, json_output, writer, err_writer);
+            }
+        },
+        None => None,
+    };
+
+    let mut request = DfmCheckRequest::new(profile, resolved_dir);
+    request.metrics_path = resolved_metrics;
+
+    match run_dfm_check(&request) {
+        Ok(report) => {
+            if json_output {
+                let payload = match serde_json::to_value(&report) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return emit_dfm_check_error(
+                            profile,
+                            &format!("failed serializing DFM report: {err}"),
+                            json_output,
+                            writer,
+                            err_writer,
+                        );
+                    }
+                };
+                let write_code = write_pretty_json(writer, &payload);
+                if write_code != 0 {
+                    1
+                } else if report.passed {
+                    0
+                } else {
+                    1
+                }
+            } else {
+                let status = if report.passed { "PASS" } else { "FAIL" };
+                let total = report.passed_rules + report.failed_rules;
+                if writeln!(
+                    writer,
+                    "dfm check [{status}] profile={} passed={}/{total} dir={}",
+                    report.profile, report.passed_rules, report.target_dir
+                )
+                .is_err()
+                {
+                    return 1;
+                }
+                for rule in &report.rules {
+                    if rule.status == DfmRuleStatus::Fail
+                        && writeln!(writer, "  FAIL {}: {}", rule.id, rule.detail).is_err()
+                    {
+                        return 1;
+                    }
+                }
+                if writer.flush().is_err() {
+                    return 1;
+                }
+                if report.passed { 0 } else { 1 }
+            }
+        }
+        Err(err) => {
+            emit_dfm_check_error(profile, &err.to_string(), json_output, writer, err_writer)
+        }
+    }
+}
+
 /// Emits a [`DispatchOutcome`] as pretty-printed JSON or stderr error and returns a POSIX exit code.
 fn emit_dispatch_outcome<W: Write, E: Write>(
     outcome: DispatchOutcome,
@@ -1376,7 +1724,7 @@ USAGE:\n  \
   owo-maker mcad <build|inspect|clash> [options]\n  \
   owo-maker ecad <inspect|erc|drc|export|route> [options]\n  \
   owo-maker blender <verify|render> [options]\n  \
-  owo-maker dfm <pcbway|bambu|gates> [options]\n  \
+  owo-maker dfm <check|pcbway|bambu|gates> [options]\n  \
   owo-maker mcp [--workspace <dir>] [--policy <path>] [--profile <name>] [--socket <path>] [--read-only]\n  \
   owo-maker serve [--workspace <dir>] [--socket <path>] [--policy <path>] [--profile <name>] [--read-only]\n  \
   owo-maker --help | --version\n"
@@ -1411,6 +1759,7 @@ USAGE:\n  \
         HelpTopic::Dfm => {
             "owo-maker dfm — Offline DFM verification and fabrication bundle packaging (zero cloud uploads)\n\n\
 USAGE:\n  \
+  owo-maker dfm check --profile <pcbway|jlcpcb|oshpark|generic> [--dir <path>] [--metrics <path>] [--workspace <dir>] [--config <path>] [--json]\n  \
   owo-maker dfm pcbway --json '{...}' [--workspace <dir>] [--read-only]\n  \
   owo-maker dfm bambu --json '{...}' [--workspace <dir>] [--read-only]\n  \
   owo-maker dfm gates [--gates <path>] [--mode <prototype|production>] [--workspace <dir>] [--json]\n"

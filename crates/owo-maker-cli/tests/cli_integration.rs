@@ -788,3 +788,239 @@ fn mcp_cli_exposes_owo_maker_tools_under_policy_and_serve_help_succeeds() -> Res
 
     Ok(())
 }
+
+fn write_dfm_cli_fixture(root: &Path, wall_mm: f64, trace_mm: f64) -> Result<(), String> {
+    let gerbers = root.join("gerbers");
+    fs::create_dir_all(&gerbers).map_err(|e| format!("mkdir gerbers: {e}"))?;
+    fs::write(gerbers.join("board-F_Cu.gtl"), "G04 Top Copper*\nM02*\n")
+        .map_err(|e| format!("write gtl: {e}"))?;
+    fs::write(gerbers.join("board-F_Mask.gts"), "G04 Top Mask*\nM02*\n")
+        .map_err(|e| format!("write gts: {e}"))?;
+    fs::write(gerbers.join("board-Edge_Cuts.gm1"), "G04 Outline*\nM02*\n")
+        .map_err(|e| format!("write gm1: {e}"))?;
+    fs::write(
+        gerbers.join("board.drl"),
+        "M48\nMETRIC,TZ\nT1C0.3500\n%\nT1\nX10Y10\nM30\n",
+    )
+    .map_err(|e| format!("write drl: {e}"))?;
+    fs::write(
+        root.join("enclosure.step"),
+        "ISO-10303-21;\nDATA;\n#1 = MANIFOLD_SOLID_BREP('case',#2);\nENDSEC;\nEND-ISO-10303-21;\n",
+    )
+    .map_err(|e| format!("write step: {e}"))?;
+    fs::write(
+        root.join("dfm-metrics.json"),
+        serde_json::to_string_pretty(&json!({
+            "min_wall_thickness_mm": wall_mm,
+            "min_trace_width_mm": trace_mm,
+            "min_trace_space_mm": trace_mm,
+            "min_drill_diameter_mm": 0.35,
+            "min_annular_ring_mm": 0.20,
+            "min_solder_mask_dam_mm": 0.15
+        }))
+        .map_err(|e| format!("serialize metrics: {e}"))?,
+    )
+    .map_err(|e| format!("write dfm-metrics.json: {e}"))?;
+    Ok(())
+}
+
+#[test]
+fn dfm_check_cli_and_mcp_tool_emit_identical_json_across_profiles() -> Result<(), String> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing workspace root")?;
+    let staging_root =
+        resolve_staging_root(workspace_root).map_err(|e| format!("resolve_staging_root: {e}"))?;
+    let temp =
+        StagedTempDir::create(&staging_root, "cli-dfm-check").map_err(|e| format!("temp: {e}"))?;
+    let pass_dir = temp.path().join("pass");
+    let fail_dir = temp.path().join("fail");
+    write_dfm_cli_fixture(&pass_dir, 1.20, 0.20)?;
+    write_dfm_cli_fixture(&fail_dir, 0.50, 0.08)?;
+
+    let cfg_dir = temp.path().join("cfg");
+    fs::create_dir_all(&cfg_dir).map_err(|e| format!("mkdir cfg: {e}"))?;
+    fs::set_permissions(
+        &cfg_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .map_err(|e| format!("chmod cfg: {e}"))?;
+    let policy_path = cfg_dir.join("mcp-policy.toml");
+    fs::write(
+        &policy_path,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.maker]\nmode = \"read-only\"\n",
+    )
+    .map_err(|e| format!("write policy: {e}"))?;
+    fs::set_permissions(
+        &policy_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .map_err(|e| format!("chmod policy: {e}"))?;
+
+    let backend = MockBackend::new();
+    let pass_ws = pass_dir.to_string_lossy().into_owned();
+    let fail_ws = fail_dir.to_string_lossy().into_owned();
+    let policy_str = policy_path.to_string_lossy().into_owned();
+    let valid_cfg = cfg_dir.join("maker.toml");
+    fs::write(
+        &valid_cfg,
+        "schema_version = 1\nlocal_only = true\n[dfm]\nenabled = true\nallow_cloud_upload = false\n",
+    )
+    .map_err(|e| format!("write maker.toml: {e}"))?;
+    fs::set_permissions(
+        &valid_cfg,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .map_err(|e| format!("chmod maker.toml: {e}"))?;
+    let valid_cfg_str = valid_cfg.to_string_lossy().into_owned();
+
+    // Verify all 4 profiles pass via CLI --json AND match owo_maker_dfm_check MCP output identically.
+    for profile in ["pcbway", "jlcpcb", "oshpark", "generic"] {
+        let (code, cli_stdout, stderr) = run_mock(
+            &[
+                "dfm",
+                "check",
+                "--profile",
+                profile,
+                "--workspace",
+                &pass_ws,
+                "--config",
+                &valid_cfg_str,
+                "--json",
+            ],
+            &[],
+            &backend,
+            absent_freecad,
+        )?;
+        assert_eq!(code, 0, "profile {profile} stderr={stderr}");
+        let cli_json: Value =
+            serde_json::from_str(&cli_stdout).map_err(|e| format!("cli json: {e}"))?;
+        assert_eq!(cli_json["passed"], true);
+        assert_eq!(cli_json["local_only"], true);
+        assert_eq!(cli_json["allow_cloud_upload"], false);
+        assert_eq!(cli_json["profile"], profile);
+
+        let mcp_req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"owo_maker_dfm_check\",\"arguments\":{{\"profile\":\"{profile}\"}}}}}}\n"
+        );
+        let (mcp_code, mcp_stdout, mcp_err) = run_mock(
+            &[
+                "mcp",
+                "--workspace",
+                &pass_ws,
+                "--policy",
+                &policy_str,
+                "--config",
+                &valid_cfg_str,
+            ],
+            mcp_req.as_bytes(),
+            &backend,
+            absent_freecad,
+        )?;
+        assert_eq!(mcp_code, 0, "mcp stderr={mcp_err}");
+        let rpc_resp: Value =
+            serde_json::from_str(mcp_stdout.trim()).map_err(|e| format!("mcp json: {e}"))?;
+        assert_eq!(rpc_resp["result"]["isError"], false);
+        let mcp_text = rpc_resp["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("missing mcp text content")?;
+        let mcp_json: Value =
+            serde_json::from_str(mcp_text).map_err(|e| format!("mcp payload json: {e}"))?;
+
+        assert_eq!(
+            cli_json, mcp_json,
+            "CLI --json and owo_maker_dfm_check MCP payload must be identical for {profile}"
+        );
+    }
+
+    // Failing fixture exits 1 in both JSON and human-readable modes.
+    let (fail_code, fail_out, _err) = run_mock(
+        &[
+            "dfm",
+            "check",
+            "--profile",
+            "pcbway",
+            "--workspace",
+            &fail_ws,
+            "--config",
+            &valid_cfg_str,
+            "--json",
+        ],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(fail_code, 1);
+    let fail_json: Value = serde_json::from_str(&fail_out).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(fail_json["passed"], false);
+
+    let (human_code, human_out, _err) = run_mock(
+        &[
+            "dfm",
+            "check",
+            "--profile",
+            "pcbway",
+            "--workspace",
+            &fail_ws,
+            "--config",
+            &valid_cfg_str,
+        ],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(human_code, 1);
+    assert!(human_out.contains("dfm check [FAIL]"));
+    assert!(human_out.contains("min_wall_thickness"));
+
+    // Missing or unknown --profile returns exit code 2.
+    let (missing_prof_code, _out, _err) =
+        run_mock(&["dfm", "check"], &[], &backend, absent_freecad)?;
+    assert_eq!(missing_prof_code, 2);
+
+    let (bad_prof_code, _out, _err) = run_mock(
+        &["dfm", "check", "--profile", "fusion360"],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(bad_prof_code, 2);
+
+    // Explicit maker.toml with dfm.enabled = false fails closed with exit 1.
+    let disabled_cfg = cfg_dir.join("disabled-maker.toml");
+    fs::write(
+        &disabled_cfg,
+        "schema_version = 1\nlocal_only = true\n[dfm]\nenabled = false\nallow_cloud_upload = false\n",
+    )
+    .map_err(|e| format!("write disabled cfg: {e}"))?;
+    fs::set_permissions(
+        &disabled_cfg,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .map_err(|e| format!("chmod disabled cfg: {e}"))?;
+    let disabled_cfg_str = disabled_cfg.to_string_lossy().into_owned();
+    let (disabled_code, disabled_out, _err) = run_mock(
+        &[
+            "dfm",
+            "check",
+            "--profile",
+            "pcbway",
+            "--workspace",
+            &pass_ws,
+            "--config",
+            &disabled_cfg_str,
+            "--json",
+        ],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(disabled_code, 1);
+    let disabled_json: Value =
+        serde_json::from_str(&disabled_out).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(disabled_json["passed"], false);
+
+    Ok(())
+}
