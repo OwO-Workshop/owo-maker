@@ -31,15 +31,43 @@ Options:
 EOF
 }
 
+reject_forbidden_dir() {
+  local raw="$1"
+  local probe="$raw"
+  if printf '%s\n' "$raw" | grep -qE '(^|/)\.\.(/|$)'; then
+    echo "ERROR: --out-dir must not contain '..' path components: ${raw}" >&2
+    exit 1
+  fi
+  # Walk up to nearest existing ancestor and resolve symlinks before any mkdir.
+  while [ ! -e "$probe" ]; do
+    local parent
+    parent="$(dirname -- "$probe")"
+    [ "$parent" = "$probe" ] && break
+    probe="$parent"
+  done
+  local resolved=""
+  if [ -d "$probe" ]; then
+    resolved="$(cd -- "$probe" && pwd -P)"
+  else
+    resolved="$probe"
+  fi
+  case "$resolved" in
+    /tmp|/tmp/*|/private/tmp|/private/tmp/*)
+      echo "ERROR: --out-dir must not reside under /tmp or /private/tmp: ${raw} (resolved: ${resolved})" >&2
+      exit 1
+      ;;
+  esac
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --out-dir)
-      [ "$#" -ge 2 ] || { echo "ERROR: --out-dir requires a value" >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "ERROR: --out-dir requires a non-empty value" >&2; exit 2; }
       OUT_DIR="$2"
       shift 2
       ;;
     --version)
-      [ "$#" -ge 2 ] || { echo "ERROR: --version requires a value" >&2; exit 2; }
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "ERROR: --version requires a non-empty value" >&2; exit 2; }
       EXPECTED_VERSION="$2"
       shift 2
       ;;
@@ -59,16 +87,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-case "$OUT_DIR" in
-  /tmp|/tmp/*|/private/tmp|/private/tmp/*)
-    echo "ERROR: --out-dir must not use /tmp or /private/tmp: ${OUT_DIR}" >&2
-    exit 1
-    ;;
-  *".."*)
-    echo "ERROR: --out-dir must not contain '..' path traversal: ${OUT_DIR}" >&2
-    exit 1
-    ;;
-esac
+reject_forbidden_dir "$OUT_DIR"
 
 WORKSPACE_VERSION="$(awk '/^\[workspace\.package\]/{in_wp=1; next} /^\[/{in_wp=0} in_wp && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/, ""); print; exit}' "${REPO_ROOT}/Cargo.toml")"
 if [ -z "$WORKSPACE_VERSION" ]; then
@@ -95,15 +114,15 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
   echo "==> Building owo-maker ${VERSION} (${TARGET_TRIPLE}, -C target-cpu=apple-m1, --locked)"
   (
     cd -- "$REPO_ROOT"
-    RUSTFLAGS="-C target-cpu=apple-m1" \
+    RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C target-cpu=apple-m1" \
       cargo build --release --locked --target "$TARGET_TRIPLE" -p owo-maker-cli --bin owo-maker
   )
 fi
 
 TARGET_DIR=""
-if command -v python3 >/dev/null 2>&1; then
-  TARGET_DIR="$(cd -- "$REPO_ROOT" && cargo metadata --format-version 1 --no-deps \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')"
+if command -v cargo >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  TARGET_DIR="$(cd -- "$REPO_ROOT" && cargo metadata --format-version 1 --no-deps 2>/dev/null \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])' 2>/dev/null || true)"
 fi
 if [ -z "$TARGET_DIR" ]; then
   TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
@@ -129,20 +148,21 @@ esac
 
 umask 077
 STAGE_WORK="$(mktemp -d "${OUT_DIR_ABS}/.stage-owo-maker.XXXXXX")"
-chmod 700 "$STAGE_WORK"
 
 cleanup() {
   if [ -n "${STAGE_WORK:-}" ] && [ -e "$STAGE_WORK" ]; then
     rm -rf -- "$STAGE_WORK"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 STAGE_ROOT="${STAGE_WORK}/${ARCHIVE_STEM}"
 mkdir -p -- "$STAGE_ROOT"
-install -m 0755 "$BIN_PATH" "${STAGE_ROOT}/owo-maker"
-install -m 0644 "${REPO_ROOT}/LICENSE" "${STAGE_ROOT}/LICENSE"
-install -m 0644 "${REPO_ROOT}/README.md" "${STAGE_ROOT}/README.md"
+install -m 0755 -- "$BIN_PATH" "${STAGE_ROOT}/owo-maker"
+install -m 0644 -- "${REPO_ROOT}/LICENSE" "${STAGE_ROOT}/LICENSE"
+install -m 0644 -- "${REPO_ROOT}/README.md" "${STAGE_ROOT}/README.md"
 
 TARBALL_TMP="${STAGE_WORK}/${TARBALL_NAME}"
 COPYFILE_DISABLE=1 tar -C "$STAGE_WORK" -czf "$TARBALL_TMP" \
@@ -151,7 +171,7 @@ COPYFILE_DISABLE=1 tar -C "$STAGE_WORK" -czf "$TARBALL_TMP" \
   "${ARCHIVE_STEM}/owo-maker"
 
 chmod 0644 "$TARBALL_TMP"
-mv -f "$TARBALL_TMP" "${OUT_DIR_ABS}/${TARBALL_NAME}"
+mv -f -- "$TARBALL_TMP" "${OUT_DIR_ABS}/${TARBALL_NAME}"
 
 SUMS_TMP="${STAGE_WORK}/SHA256SUMS.txt"
 (
@@ -159,7 +179,7 @@ SUMS_TMP="${STAGE_WORK}/SHA256SUMS.txt"
   shasum -a 256 "$TARBALL_NAME" > "$SUMS_TMP"
 )
 chmod 0644 "$SUMS_TMP"
-mv -f "$SUMS_TMP" "${OUT_DIR_ABS}/SHA256SUMS.txt"
+mv -f -- "$SUMS_TMP" "${OUT_DIR_ABS}/SHA256SUMS.txt"
 
 (
   cd -- "$OUT_DIR_ABS"

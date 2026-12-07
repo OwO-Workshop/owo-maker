@@ -7,7 +7,7 @@ class OwoMaker < Formula
 
   depends_on arch: :arm64
   depends_on :macos
-  depends_on "owo"
+  depends_on "owo-workshop/owo/owo"
 
   def install
     bin.install "owo-maker"
@@ -31,8 +31,8 @@ class OwoMaker < Formula
   test do
     assert_path_exists bin/"owo-maker"
     assert_predicate bin/"owo-maker", :executable?
-    assert_match "arm64", shell_output("file #{bin}/owo-maker")
-    assert_match version.to_s, shell_output("#{bin}/owo-maker --version")
-    assert_match "doctor", shell_output("#{bin}/owo-maker --help")
+    assert_match "arm64", shell_output("file \"#{bin}/owo-maker\"")
+    assert_match version.to_s, shell_output("\"#{bin}/owo-maker\" --version")
+    assert_match "doctor", shell_output("\"#{bin}/owo-maker\" --help")
   end
 end

@@ -7,7 +7,14 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 
 TMP_BASE="${OWO_PACKAGING_TEST_TMPDIR:-${RUNNER_TEMP:-${REPO_ROOT}/.packaging-test-tmp}}"
-case "$TMP_BASE" in
+PROBE="$TMP_BASE"
+while [ ! -e "$PROBE" ]; do
+  PARENT="$(dirname -- "$PROBE")"
+  [ "$PARENT" = "$PROBE" ] && break
+  PROBE="$PARENT"
+done
+RESOLVED_PROBE="$(cd -- "$PROBE" && pwd -P)"
+case "$RESOLVED_PROBE" in
   /tmp|/tmp/*|/private/tmp|/private/tmp/*)
     echo "ERROR: OWO_PACKAGING_TEST_TMPDIR must not use /tmp or /private/tmp: ${TMP_BASE}" >&2
     exit 1
@@ -17,7 +24,6 @@ esac
 mkdir -p -- "$TMP_BASE"
 umask 077
 WORK_DIR="$(mktemp -d "${TMP_BASE%/}/packaging-test.XXXXXX")"
-chmod 700 "$WORK_DIR"
 
 cleanup() {
   if [ -n "${WORK_DIR:-}" ] && [ -e "$WORK_DIR" ]; then
@@ -27,7 +33,9 @@ cleanup() {
     rmdir "${REPO_ROOT}/.packaging-test-tmp" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 fail() {
   printf 'FAIL: %s\n' "$1" >&2
@@ -70,7 +78,19 @@ cc -arch arm64 -o "${WORK_DIR}/bad_dns" "${WORK_DIR}/bad_dns.c"
 expect_fail "binary importing getaddrinfo" \
   "${REPO_ROOT}/scripts/audit-zero-network.sh" "${WORK_DIR}/bad_dns"
 
-# Fixture B: binary linking forbidden CFNetwork framework
+# Fixture B: binary importing libSystem DNSServiceBrowse (<dns_sd.h>)
+cat > "${WORK_DIR}/bad_mdns.c" <<'EOF'
+#include <dns_sd.h>
+int main(void) {
+  DNSServiceRef ref = 0;
+  return (int)DNSServiceBrowse(&ref, 0, 0, "_http._tcp", 0, 0, 0);
+}
+EOF
+cc -arch arm64 -o "${WORK_DIR}/bad_mdns" "${WORK_DIR}/bad_mdns.c"
+expect_fail "binary importing DNSServiceBrowse (<dns_sd.h>)" \
+  "${REPO_ROOT}/scripts/audit-zero-network.sh" "${WORK_DIR}/bad_mdns"
+
+# Fixture C: binary linking forbidden CFNetwork framework
 cat > "${WORK_DIR}/bad_cfnet.c" <<'EOF'
 int main(void) { return 0; }
 EOF
@@ -78,7 +98,7 @@ cc -arch arm64 -framework CFNetwork -o "${WORK_DIR}/bad_cfnet" "${WORK_DIR}/bad_
 expect_fail "binary linking CFNetwork.framework" \
   "${REPO_ROOT}/scripts/audit-zero-network.sh" "${WORK_DIR}/bad_cfnet"
 
-# Fixture C: binary signed with forbidden com.apple.security.network.client entitlement
+# Fixture D: binary signed with forbidden com.apple.security.network.client entitlement
 cat > "${WORK_DIR}/bad_ent.c" <<'EOF'
 int main(void) { return 0; }
 EOF
@@ -100,6 +120,8 @@ expect_fail "binary carrying com.apple.security.network.client entitlement" \
 echo "==> 3. Testing package-release.sh fail-closed input validation"
 expect_fail "package-release.sh rejects /tmp output directory" \
   "${REPO_ROOT}/scripts/package-release.sh" --out-dir "/tmp/owo-maker-forbidden"
+expect_fail "package-release.sh rejects empty --version" \
+  "${REPO_ROOT}/scripts/package-release.sh" --version "" --out-dir "${WORK_DIR}/dist-empty-ver"
 expect_fail "package-release.sh rejects mismatched --version" \
   "${REPO_ROOT}/scripts/package-release.sh" --version "9.9.9" --out-dir "${WORK_DIR}/dist-bad-ver"
 
@@ -168,8 +190,8 @@ grep -qE '^[[:space:]]*depends_on[[:space:]]+arch:[[:space:]]*:arm64([[:space:]]
   || fail "formula missing 'depends_on arch: :arm64'"
 grep -qE '^[[:space:]]*depends_on[[:space:]]+:macos([[:space:]]|$)' "$RENDERED_FORMULA" \
   || fail "formula missing 'depends_on :macos'"
-grep -qE '^[[:space:]]*depends_on[[:space:]]+"owo"[[:space:]]*$' "$RENDERED_FORMULA" \
-  || fail "formula missing 'depends_on \"owo\"'"
+grep -qE '^[[:space:]]*depends_on[[:space:]]+"(owo-workshop/owo/)?owo"[[:space:]]*$' "$RENDERED_FORMULA" \
+  || fail "formula missing shared runtime core dependency ('owo-workshop/owo/owo')"
 grep -qE '^[[:space:]]*license[[:space:]]+"Apache-2\.0"[[:space:]]*$' "$RENDERED_FORMULA" \
   || fail "formula missing 'license \"Apache-2.0\"'"
 grep -Fq "https://github.com/OwO-Workshop/owo-maker/releases/download/v${VERSION}/${TARBALL_NAME}" "$RENDERED_FORMULA" \
