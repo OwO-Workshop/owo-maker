@@ -712,5 +712,79 @@ fn path_hygiene_and_freecad_resolution_seams_fail_closed() -> Result<(), String>
     assert_eq!(path_fallback, PathBuf::from("/opt/homebrew/bin/freecadcmd"));
 
     assert!(usage_text(HelpTopic::Root).contains("owo-maker"));
+    assert!(usage_text(HelpTopic::Serve).contains("control.sock"));
+    Ok(())
+}
+
+#[test]
+fn mcp_cli_exposes_owo_maker_tools_under_policy_and_serve_help_succeeds() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing workspace root")?;
+    let staging_root =
+        resolve_staging_root(workspace_root).map_err(|e| format!("resolve_staging_root: {e}"))?;
+    let temp = StagedTempDir::create(&staging_root, "cli-mcp")
+        .map_err(|e| format!("StagedTempDir: {e}"))?;
+
+    let cfg_dir = temp.path().join("cfg");
+    fs::create_dir_all(&cfg_dir).map_err(|e| format!("mkdir cfg: {e}"))?;
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("chmod cfg: {e}"))?;
+    let policy_path = cfg_dir.join("mcp-policy.toml");
+    fs::write(
+        &policy_path,
+        "schema_version = 1\ndefault_action = \"off\"\n[services.maker]\nmode = \"read-only\"\n",
+    )
+    .map_err(|e| format!("write policy: {e}"))?;
+    fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod policy: {e}"))?;
+
+    let backend = MockBackend::new();
+    let policy_str = policy_path.display().to_string();
+    let reqs = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"owo_maker_status\",\"arguments\":{}}}\n"
+    );
+    let (code, stdout, stderr) = run_mock(
+        &["mcp", "--policy", &policy_str],
+        reqs.as_bytes(),
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(code, 0, "stderr={stderr}");
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).map_err(|e| format!("json: {e}")))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(lines.len(), 2);
+    let tools = lines[0]["result"]["tools"]
+        .as_array()
+        .ok_or("tools array missing")?;
+    assert!(!tools.is_empty());
+    assert!(tools.iter().all(|t| {
+        t["name"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("owo_maker_"))
+    }));
+    assert_eq!(lines[1]["result"]["isError"], false);
+
+    let (serve_help_code, serve_help_out, _err) =
+        run_mock(&["serve", "--help"], &[], &backend, absent_freecad)?;
+    assert_eq!(serve_help_code, 0);
+    assert!(serve_help_out.contains("control.sock"));
+
+    let (conflict_code, _out, conflict_err) = run_mock(
+        &["mcp", "--socket", "control.sock", "--read-only"],
+        &[],
+        &backend,
+        absent_freecad,
+    )?;
+    assert_eq!(conflict_code, 2);
+    assert!(conflict_err.contains("cannot be combined"));
+
     Ok(())
 }

@@ -1,0 +1,22 @@
+[package]
+name = "owo-maker-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Pillar 5 owo_maker_* Service RPC v1 (0600 AF_UNIX control.sock), fail-closed mcp-policy.toml loader, and Micro-Approval Card staging."
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom.workspace = true
+libc.workspace = true
+owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
+owo-cad-mcp = { version = "=0.1.0", path = "../owo-cad-mcp" }
+owo-maker-config = { version = "=0.1.0", path = "../owo-maker-config" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
