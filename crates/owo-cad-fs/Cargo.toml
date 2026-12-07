@@ -1,0 +1,16 @@
+[package]
+name = "owo-cad-fs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Fail-closed atomic staging, path hygiene, and isolated subprocess primitives for OwO CAD MCP."
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom.workspace = true
+libc.workspace = true
+thiserror.workspace = true

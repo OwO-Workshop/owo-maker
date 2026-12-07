@@ -1,0 +1,27 @@
+[package]
+name = "owo-cad-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Hand-rolled zero-network JSON-RPC 2.0 stdio MCP server and single-binary CLI for OwO CAD MCP."
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "owo-cad-mcp"
+path = "src/main.rs"
+
+[dependencies]
+owo-blender-bridge = { version = "=0.1.0", path = "../owo-blender-bridge" }
+owo-cad-core = { version = "=0.1.0", path = "../owo-cad-core" }
+owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
+owo-fab-pack = { version = "=0.1.0", path = "../owo-fab-pack" }
+owo-kicad-compiler = { version = "=0.1.0", path = "../owo-kicad-compiler" }
+owo-mcad-bridge = { version = "=0.1.0", path = "../owo-mcad-bridge" }
+owo-route = { version = "=0.1.0", path = "../owo-route" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

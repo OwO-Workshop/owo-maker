@@ -1,0 +1,22 @@
+[package]
+name = "owo-route"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Deterministic pure-Rust 3-stage octilinear PCB router, layout.lock.json generator, and KiCad 10 emitter for OwO CAD MCP."
+
+[lints]
+workspace = true
+
+[dependencies]
+owo-cad-core = { version = "=0.1.0", path = "../owo-cad-core" }
+owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+owo-kicad-compiler = { version = "=0.1.0", path = "../owo-kicad-compiler" }

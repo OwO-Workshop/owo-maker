@@ -1,0 +1,12 @@
+{
+  "keyboard_name": "OwO Pad Synthetic",
+  "processor": "RP2040",
+  "matrix_pins": {
+    "direct": [
+      ["GP2", "GP3", "GP4"]
+    ]
+  },
+  "ws2812": {
+    "pin": "GP16"
+  }
+}
