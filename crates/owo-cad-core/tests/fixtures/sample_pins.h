@@ -1,0 +1,6 @@
+#pragma once
+
+#define OWO_PIN_DISPLAY_QSPI_CLK 12
+#define OWO_PIN_DISPLAY_QSPI_CS  10
+#define OWO_PIN_AUDIO_AMP_EN     42
+#define OWO_PIN_POGO_DOCK_ID_ADC 4

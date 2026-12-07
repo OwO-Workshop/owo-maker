@@ -1,0 +1,22 @@
+[package]
+name = "owo-fab-pack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Turnkey PCBWay (01-05) and Bambu Lab 3D print release packager with Gate 1 hold enforcement, MPN/finish/CPL parity gates, and deterministic SHA-256 manifests for OwO CAD MCP."
+
+[lints]
+workspace = true
+
+[dependencies]
+owo-blender-bridge = { version = "=0.1.0", path = "../owo-blender-bridge" }
+owo-cad-core = { version = "=0.1.0", path = "../owo-cad-core" }
+owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
+owo-kicad-compiler = { version = "=0.1.0", path = "../owo-kicad-compiler" }
+owo-mcad-bridge = { version = "=0.1.0", path = "../owo-mcad-bridge" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
