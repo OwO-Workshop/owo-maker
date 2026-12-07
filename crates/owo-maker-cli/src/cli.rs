@@ -1,0 +1,1203 @@
+//! Zero-dependency CLI argument parser and dispatcher for `owo-maker`.
+
+use std::fs;
+use std::io::{BufRead, Write};
+use std::path::{Component, Path, PathBuf};
+
+use owo_cad_mcp::{CadToolBackend, DispatchOutcome, ServerConfig, dispatch_tool_call, run_mcp_io};
+use owo_fab_pack::{ReleaseMode, default_gates_path, evaluate_release_gates, load_release_gates};
+use serde_json::{Map, Value, json};
+
+use crate::doctor::{
+    BINARY_NAME, FreecadStatus, build_doctor_payload, probe_freecad, write_human_doctor,
+};
+
+/// Forbidden shared system temp roots rejected fail-closed (`ADR-0014` / `ADR-0015`).
+const FORBIDDEN_TEMP_ROOTS: [&str; 2] = ["/tmp", "/private/tmp"];
+
+/// Upper bound for `--timeout-secs` so subprocess timeouts stay strictly bounded (`security.md`).
+pub const MAX_TIMEOUT_SECS: u64 = 3_600;
+
+/// Help topics supported by `owo-maker [--help]` and `owo-maker <subcommand> --help`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpTopic {
+    /// Top-level `owo-maker` usage.
+    Root,
+    /// `owo-maker doctor` usage.
+    Doctor,
+    /// `owo-maker mcad` usage.
+    Mcad,
+    /// `owo-maker ecad` usage.
+    Ecad,
+    /// `owo-maker blender` usage.
+    Blender,
+    /// `owo-maker dfm` usage.
+    Dfm,
+    /// `owo-maker mcp` usage.
+    Mcp,
+}
+
+/// Parsed CLI command for `owo-maker`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CliCommand {
+    /// Verify local Apple Silicon installs of `uv`/`build123d`, `kicad-cli`, `blender`, and optional `freecad`.
+    Doctor {
+        /// Workspace root directory (`--workspace <dir>`, defaults to `.`).
+        workspace: PathBuf,
+        /// Emit machine-readable JSON instead of human-readable text.
+        json_output: bool,
+    },
+    /// Invoke a single workspace tool via `owo-cad-mcp`'s validated dispatcher (`mcad`, `ecad`, `blender`, `dfm`).
+    ToolCall {
+        /// Underlying MCP tool name (e.g. `mcad_build`, `ecad_check_drc`, `blender_verify`, `fab_pack_pcbway`).
+        tool_name: &'static str,
+        /// Structured JSON object arguments validated against the tool's schema.
+        arguments: Value,
+        /// Workspace root directory (`--workspace <dir>`, defaults to `.`).
+        workspace: PathBuf,
+        /// Enforce `--read-only` write blocking.
+        read_only: bool,
+    },
+    /// Evaluate declarative offline `release-gates.toml` via `owo-fab-pack`.
+    DfmGates {
+        /// Workspace root directory (`--workspace <dir>`, defaults to `.`).
+        workspace: PathBuf,
+        /// Optional explicit path to `release-gates.toml`.
+        gates_path: Option<PathBuf>,
+        /// Evaluation mode (`prototype` or `production`).
+        mode: ReleaseMode,
+        /// Emit machine-readable JSON instead of human-readable text.
+        json_output: bool,
+    },
+    /// Run the zero-network JSON-RPC 2.0 stdio MCP bridge (wired to Pillar 5 `owo_maker_*` service in #5).
+    Mcp {
+        /// Workspace root directory (`--workspace <dir>`, defaults to `.`).
+        workspace: PathBuf,
+        /// Enforce `--read-only` write blocking.
+        read_only: bool,
+    },
+    /// Print CLI usage help for the requested topic.
+    Help(HelpTopic),
+    /// Print version string.
+    Version,
+}
+
+/// Validates a CLI path argument fail-closed, rejecting empty strings, NUL/control characters,
+/// `..` parent traversal, and forbidden shared `/tmp` or `/private/tmp` roots.
+pub fn validate_cli_path(raw: &str, label: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if raw.bytes().any(|b| b == 0) || raw.chars().any(char::is_control) {
+        return Err(format!(
+            "{label} contains forbidden control or NUL characters"
+        ));
+    }
+    let path = Path::new(raw);
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(format!(
+                "{label} must not contain parent directory traversal '..'"
+            ));
+        }
+    }
+    for forbidden in FORBIDDEN_TEMP_ROOTS {
+        if path.starts_with(Path::new(forbidden)) {
+            return Err(format!(
+                "{label} targets forbidden shared system temp root '{forbidden}'"
+            ));
+        }
+    }
+    Ok(raw.to_owned())
+}
+
+/// Consumes a required argument following `flag_name`, rejecting missing values and (optionally)
+/// dash-prefixed sibling flags so `--workspace --json` fails closed.
+fn take_flag_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag_name: &str,
+    reject_dash_prefix: bool,
+) -> Result<&'a str, String> {
+    *idx += 1;
+    let Some(val) = args.get(*idx).map(String::as_str) else {
+        return Err(format!("missing value after {flag_name}"));
+    };
+    if val.is_empty() || (reject_dash_prefix && val.starts_with('-')) {
+        return Err(format!(
+            "invalid value '{val}' after {flag_name} (expected non-flag argument)"
+        ));
+    }
+    Ok(val)
+}
+
+/// Consumes a required path flag value and validates it fail-closed.
+fn take_path_flag(args: &[String], idx: &mut usize, flag_name: &str) -> Result<String, String> {
+    let raw = take_flag_value(args, idx, flag_name, true)?;
+    validate_cli_path(raw, flag_name)
+}
+
+/// Parses a bounded positive timeout in seconds (`1..=MAX_TIMEOUT_SECS`).
+fn parse_timeout_secs(raw: &str) -> Result<u64, String> {
+    let secs: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --timeout-secs '{raw}' (expected positive integer)"))?;
+    if secs == 0 || secs > MAX_TIMEOUT_SECS {
+        return Err(format!(
+            "--timeout-secs must be between 1 and {MAX_TIMEOUT_SECS}"
+        ));
+    }
+    Ok(secs)
+}
+
+/// Parses a JSON object string into a `serde_json::Map`.
+fn parse_json_object(raw: &str, label: &str) -> Result<Map<String, Value>, String> {
+    let parsed: Value =
+        serde_json::from_str(raw).map_err(|err| format!("invalid {label} JSON payload: {err}"))?;
+    match parsed {
+        Value::Object(map) => Ok(map),
+        _ => Err(format!("{label} payload must be a JSON object")),
+    }
+}
+
+/// Parses CLI arguments (excluding `argv[0]`) without any external argument-parsing crate.
+pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(first) = args.first().map(String::as_str) else {
+        return Ok(CliCommand::Help(HelpTopic::Root));
+    };
+
+    match first {
+        "-h" | "--help" | "help" => Ok(CliCommand::Help(HelpTopic::Root)),
+        "-V" | "--version" => Ok(CliCommand::Version),
+        "doctor" => parse_doctor_args(&args[1..]),
+        "mcad" => parse_mcad_args(&args[1..]),
+        "ecad" => parse_ecad_args(&args[1..]),
+        "blender" => parse_blender_args(&args[1..]),
+        "dfm" => parse_dfm_args(&args[1..]),
+        "mcp" => parse_mcp_args(&args[1..]),
+        other => Err(format!(
+            "unknown subcommand '{other}'. Expected 'doctor', 'mcad', 'ecad', 'blender', 'dfm', or 'mcp'"
+        )),
+    }
+}
+
+/// Parses `owo-maker doctor [--workspace <dir>] [--json]`.
+fn parse_doctor_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut workspace = PathBuf::from(".");
+    let mut json_output = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "--json" => json_output = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Doctor)),
+            other => return Err(format!("unknown flag '{other}' for doctor")),
+        }
+        idx += 1;
+    }
+
+    Ok(CliCommand::Doctor {
+        workspace,
+        json_output,
+    })
+}
+
+/// Parses `owo-maker mcad <build|inspect|clash> ...`.
+fn parse_mcad_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Ok(CliCommand::Help(HelpTopic::Mcad));
+    };
+    match sub {
+        "-h" | "--help" | "help" => Ok(CliCommand::Help(HelpTopic::Mcad)),
+        "build" => parse_mcad_build_args(&args[1..]),
+        "inspect" => parse_mcad_inspect_args(&args[1..]),
+        "clash" => parse_mcad_clash_args(&args[1..]),
+        other => Err(format!(
+            "unknown mcad action '{other}'. Expected 'build', 'inspect', or 'clash'"
+        )),
+    }
+}
+
+/// Parses `owo-maker mcad build --target <terminal|pad> --output-dir <dir> [--offline] [--timeout-secs <n>] [--workspace <dir>] [--read-only]`.
+fn parse_mcad_build_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut target: Option<String> = None;
+    let mut output_dir: Option<String> = None;
+    let mut offline = false;
+    let mut timeout_secs: Option<u64> = None;
+    let mut workspace = PathBuf::from(".");
+    let mut read_only = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--target" => {
+                let val = take_flag_value(args, &mut idx, "--target", true)?;
+                if !matches!(val, "terminal" | "pad") {
+                    return Err(format!(
+                        "invalid --target '{val}' (expected 'terminal' or 'pad')"
+                    ));
+                }
+                target = Some(val.to_owned());
+            }
+            "--output-dir" => output_dir = Some(take_path_flag(args, &mut idx, "--output-dir")?),
+            "--offline" => offline = true,
+            "--timeout-secs" => {
+                let raw = take_flag_value(args, &mut idx, "--timeout-secs", true)?;
+                timeout_secs = Some(parse_timeout_secs(raw)?);
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "--read-only" => read_only = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Mcad)),
+            other => return Err(format!("unknown flag '{other}' for mcad build")),
+        }
+        idx += 1;
+    }
+
+    let target = target.ok_or_else(|| "mcad build requires --target <terminal|pad>".to_owned())?;
+    let output_dir =
+        output_dir.ok_or_else(|| "mcad build requires --output-dir <dir>".to_owned())?;
+
+    let mut payload = Map::new();
+    payload.insert("target".to_owned(), Value::String(target));
+    payload.insert("output_dir".to_owned(), Value::String(output_dir));
+    if offline {
+        payload.insert("offline".to_owned(), Value::Bool(true));
+    }
+    if let Some(secs) = timeout_secs {
+        payload.insert("timeout_secs".to_owned(), Value::from(secs));
+    }
+
+    Ok(CliCommand::ToolCall {
+        tool_name: "mcad_build",
+        arguments: Value::Object(payload),
+        workspace,
+        read_only,
+    })
+}
+
+/// Parses `owo-maker mcad inspect --step <path> [--timeout-secs <n>] [--workspace <dir>]`.
+fn parse_mcad_inspect_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut step_path: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut workspace = PathBuf::from(".");
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--step" => step_path = Some(take_path_flag(args, &mut idx, "--step")?),
+            "--timeout-secs" => {
+                let raw = take_flag_value(args, &mut idx, "--timeout-secs", true)?;
+                timeout_secs = Some(parse_timeout_secs(raw)?);
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Mcad)),
+            other => return Err(format!("unknown flag '{other}' for mcad inspect")),
+        }
+        idx += 1;
+    }
+
+    let step_path = step_path.ok_or_else(|| "mcad inspect requires --step <path>".to_owned())?;
+    let mut payload = Map::new();
+    payload.insert("step_path".to_owned(), Value::String(step_path));
+    if let Some(secs) = timeout_secs {
+        payload.insert("timeout_secs".to_owned(), Value::from(secs));
+    }
+
+    Ok(CliCommand::ToolCall {
+        tool_name: "mcad_inspect",
+        arguments: Value::Object(payload),
+        workspace,
+        read_only: true,
+    })
+}
+
+/// Parses `owo-maker mcad clash --step <path> --step <path>... [--tolerance-mm3 <f>] [--timeout-secs <n>] [--workspace <dir>]`.
+fn parse_mcad_clash_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut step_paths: Vec<Value> = Vec::new();
+    let mut tolerance_mm3: Option<f64> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut workspace = PathBuf::from(".");
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--step" => step_paths.push(Value::String(take_path_flag(args, &mut idx, "--step")?)),
+            "--tolerance-mm3" => {
+                let raw = take_flag_value(args, &mut idx, "--tolerance-mm3", true)?;
+                let parsed: f64 = raw.parse().map_err(|_| {
+                    format!("invalid --tolerance-mm3 '{raw}' (expected non-negative number)")
+                })?;
+                if !parsed.is_finite() || parsed < 0.0 {
+                    return Err("--tolerance-mm3 must be a finite number >= 0.0".to_owned());
+                }
+                tolerance_mm3 = Some(parsed);
+            }
+            "--timeout-secs" => {
+                let raw = take_flag_value(args, &mut idx, "--timeout-secs", true)?;
+                timeout_secs = Some(parse_timeout_secs(raw)?);
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Mcad)),
+            other => return Err(format!("unknown flag '{other}' for mcad clash")),
+        }
+        idx += 1;
+    }
+
+    if step_paths.len() < 2 {
+        return Err("mcad clash requires at least two --step <path> arguments".to_owned());
+    }
+
+    let mut payload = Map::new();
+    payload.insert("clash_step_paths".to_owned(), Value::Array(step_paths));
+    if let Some(tol) = tolerance_mm3 {
+        payload.insert("tolerance_mm3".to_owned(), json!(tol));
+    }
+    if let Some(secs) = timeout_secs {
+        payload.insert("timeout_secs".to_owned(), Value::from(secs));
+    }
+
+    Ok(CliCommand::ToolCall {
+        tool_name: "mcad_inspect",
+        arguments: Value::Object(payload),
+        workspace,
+        read_only: true,
+    })
+}
+
+/// Parses `owo-maker ecad <inspect|erc|drc|export|route> ...`.
+fn parse_ecad_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Ok(CliCommand::Help(HelpTopic::Ecad));
+    };
+    match sub {
+        "-h" | "--help" | "help" => Ok(CliCommand::Help(HelpTopic::Ecad)),
+        "inspect" => parse_ecad_inspect_args(&args[1..]),
+        "erc" => parse_ecad_erc_args(&args[1..]),
+        "drc" => parse_ecad_drc_args(&args[1..]),
+        "export" => parse_ecad_export_args(&args[1..]),
+        "route" => parse_ecad_route_args(&args[1..]),
+        other => Err(format!(
+            "unknown ecad action '{other}'. Expected 'inspect', 'erc', 'drc', 'export', or 'route'"
+        )),
+    }
+}
+
+/// Parses `owo-maker ecad inspect [--target <name>] [--schematic <path>] [--pcb <path>] [--lint] [--workspace <dir>]`.
+fn parse_ecad_inspect_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut payload = Map::new();
+    let mut workspace = PathBuf::from(".");
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--target" => {
+                let val = take_flag_value(args, &mut idx, "--target", true)?;
+                payload.insert("target".to_owned(), Value::String(val.to_owned()));
+            }
+            "--schematic" | "--sch" => {
+                payload.insert(
+                    "sch_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--schematic")?),
+                );
+            }
+            "--pcb" => {
+                payload.insert(
+                    "pcb_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--pcb")?),
+                );
+            }
+            "--lint" => {
+                payload.insert("run_linter".to_owned(), Value::Bool(true));
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
+            other => return Err(format!("unknown flag '{other}' for ecad inspect")),
+        }
+        idx += 1;
+    }
+
+    Ok(CliCommand::ToolCall {
+        tool_name: "ecad_inspect",
+        arguments: Value::Object(payload),
+        workspace,
+        read_only: true,
+    })
+}
+
+/// Parses `owo-maker ecad erc [--target <name>] [--schematic <path>] [--pcb <path>] [--suite <path>] [--no-erc] [--workspace <dir>]`.
+fn parse_ecad_erc_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut payload = Map::new();
+    let mut run_erc = true;
+    let mut workspace = PathBuf::from(".");
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--target" => {
+                let val = take_flag_value(args, &mut idx, "--target", true)?;
+                payload.insert("target".to_owned(), Value::String(val.to_owned()));
+            }
+            "--schematic" | "--sch" => {
+                payload.insert(
+                    "sch_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--schematic")?),
+                );
+            }
+            "--pcb" => {
+                payload.insert(
+                    "pcb_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--pcb")?),
+                );
+            }
+            "--suite" => {
+                payload.insert(
+                    "connectivity_tests_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--suite")?),
+                );
+            }
+            "--no-erc" => run_erc = false,
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
+            other => return Err(format!("unknown flag '{other}' for ecad erc")),
+        }
+        idx += 1;
+    }
+
+    payload.insert("run_erc".to_owned(), Value::Bool(run_erc));
+
+    Ok(CliCommand::ToolCall {
+        tool_name: "ecad_test_connections",
+        arguments: Value::Object(payload),
+        workspace,
+        read_only: true,
+    })
+}
+
+/// Parses `owo-maker ecad drc [--target <name>] [--pcb <path>] [--schematic <path>] [--save-board] [--lint] [--workspace <dir>] [--read-only]`.
+fn parse_ecad_drc_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut payload = Map::new();
+    let mut workspace = PathBuf::from(".");
+    let mut read_only = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--target" => {
+                let val = take_flag_value(args, &mut idx, "--target", true)?;
+                payload.insert("target".to_owned(), Value::String(val.to_owned()));
+            }
+            "--pcb" => {
+                payload.insert(
+                    "pcb_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--pcb")?),
+                );
+            }
+            "--schematic" | "--sch" => {
+                payload.insert(
+                    "sch_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--schematic")?),
+                );
+            }
+            "--save-board" => {
+                payload.insert("save_board".to_owned(), Value::Bool(true));
+            }
+            "--lint" => {
+                payload.insert("run_linter".to_owned(), Value::Bool(true));
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "--read-only" => read_only = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
+            other => return Err(format!("unknown flag '{other}' for ecad drc")),
+        }
+        idx += 1;
+    }
+
+    Ok(CliCommand::ToolCall {
+        tool_name: "ecad_check_drc",
+        arguments: Value::Object(payload),
+        workspace,
+        read_only,
+    })
+}
+
+/// Parses `owo-maker ecad export --pcb <path> --output-dir <dir> --format <kind>... [--schematic <path>] [--prefix <name>] [--json '{...}'] [--workspace <dir>] [--read-only]`.
+fn parse_ecad_export_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut payload = Map::new();
+    let mut formats: Vec<Value> = Vec::new();
+    let mut workspace = PathBuf::from(".");
+    let mut read_only = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--json" => {
+                let raw = take_flag_value(args, &mut idx, "--json", false)?;
+                for (k, v) in parse_json_object(raw, "--json")? {
+                    payload.insert(k, v);
+                }
+            }
+            "--pcb" => {
+                payload.insert(
+                    "pcb_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--pcb")?),
+                );
+            }
+            "--schematic" | "--sch" => {
+                payload.insert(
+                    "sch_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--schematic")?),
+                );
+            }
+            "--output-dir" => {
+                payload.insert(
+                    "output_dir".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--output-dir")?),
+                );
+            }
+            "--prefix" => {
+                let val = take_flag_value(args, &mut idx, "--prefix", true)?;
+                payload.insert("prefix".to_owned(), Value::String(val.to_owned()));
+            }
+            "--format" | "--deliverable" => {
+                let val = take_flag_value(args, &mut idx, "--format", true)?;
+                formats.push(Value::String(val.to_owned()));
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "--read-only" => read_only = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
+            other => return Err(format!("unknown flag '{other}' for ecad export")),
+        }
+        idx += 1;
+    }
+
+    if !formats.is_empty() {
+        match payload.get_mut("formats") {
+            Some(Value::Array(existing)) => existing.extend(formats),
+            Some(_) => {
+                return Err(
+                    "ecad export --json 'formats' field must be a JSON array when combined with --format"
+                        .to_owned(),
+                );
+            }
+            None => {
+                payload.insert("formats".to_owned(), Value::Array(formats));
+            }
+        }
+    }
+
+    Ok(CliCommand::ToolCall {
+        tool_name: "ecad_export",
+        arguments: Value::Object(payload),
+        workspace,
+        read_only,
+    })
+}
+
+/// Parses `owo-maker ecad route --layout <path> --output-dir <dir> [--existing-lock <path>] [--workspace <dir>] [--read-only]`.
+fn parse_ecad_route_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut payload = Map::new();
+    let mut workspace = PathBuf::from(".");
+    let mut read_only = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--layout" => {
+                payload.insert(
+                    "layout_toml_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--layout")?),
+                );
+            }
+            "--output-dir" => {
+                payload.insert(
+                    "output_dir".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--output-dir")?),
+                );
+            }
+            "--existing-lock" => {
+                payload.insert(
+                    "existing_lock_path".to_owned(),
+                    Value::String(take_path_flag(args, &mut idx, "--existing-lock")?),
+                );
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "--read-only" => read_only = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ecad)),
+            other => return Err(format!("unknown flag '{other}' for ecad route")),
+        }
+        idx += 1;
+    }
+
+    if !payload.contains_key("layout_toml_path") {
+        return Err("ecad route requires --layout <path>".to_owned());
+    }
+    if !payload.contains_key("output_dir") {
+        return Err("ecad route requires --output-dir <dir>".to_owned());
+    }
+
+    Ok(CliCommand::ToolCall {
+        tool_name: "ecad_route",
+        arguments: Value::Object(payload),
+        workspace,
+        read_only,
+    })
+}
+
+/// Parses `owo-maker blender <verify|render> ...`.
+fn parse_blender_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Ok(CliCommand::Help(HelpTopic::Blender));
+    };
+    match sub {
+        "-h" | "--help" | "help" => Ok(CliCommand::Help(HelpTopic::Blender)),
+        "verify" => parse_json_tool_args(&args[1..], "blender_verify", HelpTopic::Blender, true),
+        "render" => parse_json_tool_args(&args[1..], "blender_render", HelpTopic::Blender, false),
+        other => Err(format!(
+            "unknown blender action '{other}'. Expected 'verify' or 'render'"
+        )),
+    }
+}
+
+/// Parses `owo-maker dfm <pcbway|bambu|gates> ...`.
+fn parse_dfm_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Ok(CliCommand::Help(HelpTopic::Dfm));
+    };
+    match sub {
+        "-h" | "--help" | "help" => Ok(CliCommand::Help(HelpTopic::Dfm)),
+        "pcbway" => parse_json_tool_args(&args[1..], "fab_pack_pcbway", HelpTopic::Dfm, false),
+        "bambu" => parse_json_tool_args(&args[1..], "fab_pack_bambu", HelpTopic::Dfm, false),
+        "gates" => parse_dfm_gates_args(&args[1..]),
+        other => Err(format!(
+            "unknown dfm action '{other}'. Expected 'pcbway', 'bambu', or 'gates'"
+        )),
+    }
+}
+
+/// Parses `owo-maker dfm gates [--gates <path>] [--mode <prototype|production>] [--workspace <dir>] [--json]`.
+fn parse_dfm_gates_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut workspace = PathBuf::from(".");
+    let mut gates_path: Option<PathBuf> = None;
+    let mut mode = ReleaseMode::Prototype;
+    let mut json_output = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--gates" => {
+                gates_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--gates")?));
+            }
+            "--mode" => {
+                let val = take_flag_value(args, &mut idx, "--mode", true)?;
+                mode = match val {
+                    "prototype" => ReleaseMode::Prototype,
+                    "production" => ReleaseMode::Production,
+                    other => {
+                        return Err(format!(
+                            "invalid --mode '{other}' (expected 'prototype' or 'production')"
+                        ));
+                    }
+                };
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "--json" => json_output = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Dfm)),
+            other => return Err(format!("unknown flag '{other}' for dfm gates")),
+        }
+        idx += 1;
+    }
+
+    Ok(CliCommand::DfmGates {
+        workspace,
+        gates_path,
+        mode,
+        json_output,
+    })
+}
+
+/// Shared parser for JSON-payload subcommands (`blender verify|render`, `dfm pcbway|bambu`).
+fn parse_json_tool_args(
+    args: &[String],
+    tool_name: &'static str,
+    help_topic: HelpTopic,
+    force_read_only: bool,
+) -> Result<CliCommand, String> {
+    let mut payload = Map::new();
+    let mut saw_json = false;
+    let mut timeout_secs: Option<u64> = None;
+    let mut workspace = PathBuf::from(".");
+    let mut read_only = force_read_only;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--json" => {
+                let raw = take_flag_value(args, &mut idx, "--json", false)?;
+                for (k, v) in parse_json_object(raw, "--json")? {
+                    payload.insert(k, v);
+                }
+                saw_json = true;
+            }
+            "--timeout-secs" if matches!(help_topic, HelpTopic::Blender) => {
+                let raw = take_flag_value(args, &mut idx, "--timeout-secs", true)?;
+                timeout_secs = Some(parse_timeout_secs(raw)?);
+            }
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "--read-only" => read_only = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(help_topic)),
+            other => return Err(format!("unknown flag '{other}' for {tool_name}")),
+        }
+        idx += 1;
+    }
+
+    if !saw_json {
+        return Err(format!("{tool_name} requires --json '{{...}}'"));
+    }
+    if let Some(secs) = timeout_secs {
+        payload.insert("timeout_secs".to_owned(), Value::from(secs));
+    }
+
+    Ok(CliCommand::ToolCall {
+        tool_name,
+        arguments: Value::Object(payload),
+        workspace,
+        read_only,
+    })
+}
+
+/// Parses `owo-maker mcp [--workspace <dir>] [--read-only]`.
+fn parse_mcp_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut workspace = PathBuf::from(".");
+    let mut read_only = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "--read-only" => read_only = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Mcp)),
+            other => return Err(format!("unknown flag '{other}' for mcp")),
+        }
+        idx += 1;
+    }
+
+    Ok(CliCommand::Mcp {
+        workspace,
+        read_only,
+    })
+}
+
+/// Executes the parsed CLI command using live FreeCAD probing and returns a POSIX exit code.
+pub fn run_cli<R: BufRead, W: Write, E: Write, B: CadToolBackend>(
+    args: &[String],
+    reader: R,
+    writer: W,
+    err_writer: E,
+    backend: &B,
+) -> i32 {
+    run_cli_with_probes(args, reader, writer, err_writer, backend, probe_freecad)
+}
+
+/// Executes the parsed CLI command with an injectable FreeCAD probe seam for deterministic testing.
+pub fn run_cli_with_probes<R, W, E, B, F>(
+    args: &[String],
+    reader: R,
+    mut writer: W,
+    mut err_writer: E,
+    backend: &B,
+    freecad_probe: F,
+) -> i32
+where
+    R: BufRead,
+    W: Write,
+    E: Write,
+    B: CadToolBackend,
+    F: FnOnce() -> FreecadStatus,
+{
+    let command = match parse_cli_args(args) {
+        Ok(cmd) => cmd,
+        Err(msg) => {
+            let _ = writeln!(err_writer, "error: {msg}");
+            return 2;
+        }
+    };
+
+    match command {
+        CliCommand::Help(topic) => {
+            if write!(writer, "{}", usage_text(topic)).is_ok() && writer.flush().is_ok() {
+                0
+            } else {
+                1
+            }
+        }
+        CliCommand::Version => {
+            if writeln!(writer, "{BINARY_NAME} {}", env!("CARGO_PKG_VERSION")).is_ok()
+                && writer.flush().is_ok()
+            {
+                0
+            } else {
+                1
+            }
+        }
+        CliCommand::Doctor {
+            workspace,
+            json_output,
+        } => {
+            let config = ServerConfig::new(workspace, true);
+            match dispatch_tool_call(backend, &config, "cad_status", &json!({})) {
+                DispatchOutcome::Success(cad_status) => {
+                    let freecad = freecad_probe();
+                    let payload = build_doctor_payload(cad_status, &freecad);
+                    if json_output {
+                        write_pretty_json(&mut writer, &payload)
+                    } else if write_human_doctor(&mut writer, &payload).is_ok() {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                other => emit_dispatch_outcome(other, &mut writer, &mut err_writer),
+            }
+        }
+        CliCommand::ToolCall {
+            tool_name,
+            arguments,
+            workspace,
+            read_only,
+        } => {
+            let config = ServerConfig::new(workspace, read_only);
+            let outcome = dispatch_tool_call(backend, &config, tool_name, &arguments);
+            emit_dispatch_outcome(outcome, &mut writer, &mut err_writer)
+        }
+        CliCommand::DfmGates {
+            workspace,
+            gates_path,
+            mode,
+            json_output,
+        } => run_dfm_gates(
+            &workspace,
+            gates_path.as_deref(),
+            mode,
+            json_output,
+            &mut writer,
+            &mut err_writer,
+        ),
+        CliCommand::Mcp {
+            workspace,
+            read_only,
+        } => {
+            let config = ServerConfig::new(workspace, read_only);
+            match run_mcp_io(reader, writer, &mut err_writer, backend, &config) {
+                Ok(()) => 0,
+                Err(err) => {
+                    let _ = writeln!(err_writer, "error: mcp stdio bridge failed: {err}");
+                    1
+                }
+            }
+        }
+    }
+}
+
+/// Checks whether a canonicalized path targets a forbidden shared system temp root.
+fn is_forbidden_temp_path(path: &Path) -> bool {
+    FORBIDDEN_TEMP_ROOTS
+        .iter()
+        .any(|forbidden| path.starts_with(Path::new(forbidden)))
+}
+
+/// Resolves and confines the `release-gates.toml` path fail-closed against symlink escapes and `/tmp`.
+fn resolve_confined_gates_path(
+    workspace: &Path,
+    explicit_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let canonical_workspace = fs::canonicalize(workspace).map_err(|err| {
+        format!(
+            "failed to canonicalize workspace `{}`: {err}",
+            workspace.display()
+        )
+    })?;
+    if is_forbidden_temp_path(&canonical_workspace) {
+        return Err(format!(
+            "workspace `{}` resolves inside forbidden shared temp root",
+            canonical_workspace.display()
+        ));
+    }
+
+    let (candidate, confine_to_workspace) = match explicit_path {
+        Some(p) if p.is_absolute() => (p.to_path_buf(), false),
+        Some(p) => (canonical_workspace.join(p), true),
+        None => (default_gates_path(&canonical_workspace), true),
+    };
+
+    let Some(parent) = candidate.parent() else {
+        return Err(format!(
+            "release gates path `{}` has no parent directory",
+            candidate.display()
+        ));
+    };
+    let Some(file_name) = candidate.file_name() else {
+        return Err(format!(
+            "release gates path `{}` has no file name",
+            candidate.display()
+        ));
+    };
+
+    let canonical_parent = fs::canonicalize(parent).map_err(|err| {
+        format!(
+            "failed to canonicalize release gates directory `{}`: {err}",
+            parent.display()
+        )
+    })?;
+    if is_forbidden_temp_path(&canonical_parent) {
+        return Err(format!(
+            "release gates path `{}` resolves inside forbidden shared temp root",
+            canonical_parent.display()
+        ));
+    }
+    if confine_to_workspace && !canonical_parent.starts_with(&canonical_workspace) {
+        return Err(format!(
+            "release gates path `{}` escapes workspace `{}` via symlink",
+            candidate.display(),
+            canonical_workspace.display()
+        ));
+    }
+
+    Ok(canonical_parent.join(file_name))
+}
+
+/// Emits a `dfm gates` failure in either JSON or plain stderr form.
+fn emit_dfm_gates_error<W: Write, E: Write>(
+    gates_path: &Path,
+    mode_label: &str,
+    err_msg: &str,
+    json_output: bool,
+    writer: &mut W,
+    err_writer: &mut E,
+) -> i32 {
+    if json_output {
+        let payload = json!({
+            "local_only": true,
+            "allow_cloud_upload": false,
+            "gates_path": gates_path.display().to_string(),
+            "mode": mode_label,
+            "passed": false,
+            "error": err_msg,
+        });
+        let _ = write_pretty_json(writer, &payload);
+    } else {
+        let _ = writeln!(err_writer, "error: {err_msg}");
+    }
+    1
+}
+
+/// Evaluates `release-gates.toml` offline via `owo-fab-pack`.
+fn run_dfm_gates<W: Write, E: Write>(
+    workspace: &Path,
+    explicit_path: Option<&Path>,
+    mode: ReleaseMode,
+    json_output: bool,
+    writer: &mut W,
+    err_writer: &mut E,
+) -> i32 {
+    let mode_label = match mode {
+        ReleaseMode::Prototype => "prototype",
+        ReleaseMode::Production => "production",
+    };
+
+    let fallback_path = explicit_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_gates_path(workspace));
+
+    let resolved = match resolve_confined_gates_path(workspace, explicit_path) {
+        Ok(path) => path,
+        Err(err) => {
+            return emit_dfm_gates_error(
+                &fallback_path,
+                mode_label,
+                &err,
+                json_output,
+                writer,
+                err_writer,
+            );
+        }
+    };
+
+    let cfg = match load_release_gates(&resolved) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return emit_dfm_gates_error(
+                &resolved,
+                mode_label,
+                &format!("failed to load release gates: {err}"),
+                json_output,
+                writer,
+                err_writer,
+            );
+        }
+    };
+
+    match evaluate_release_gates(&cfg, mode, resolved.display().to_string()) {
+        Ok(eval) => {
+            let payload = json!({
+                "local_only": true,
+                "allow_cloud_upload": false,
+                "gates_path": resolved.display().to_string(),
+                "mode": mode_label,
+                "passed": true,
+                "hold_banner": eval.hold_banner,
+                "open_blocking_count": eval.snapshot.open_blocking_gate_ids.len(),
+                "open_blocking_ids": eval.snapshot.open_blocking_gate_ids,
+                "gates": eval.snapshot.gates,
+            });
+
+            if json_output {
+                write_pretty_json(writer, &payload)
+            } else {
+                let status = if eval.snapshot.all_blocking_gates_closed {
+                    "PASS"
+                } else {
+                    "PROTOTYPE-HOLD"
+                };
+                if writeln!(
+                    writer,
+                    "dfm gates [{status}] mode={mode_label} path={} open_blocking={}",
+                    resolved.display(),
+                    eval.snapshot.open_blocking_gate_ids.len()
+                )
+                .is_ok()
+                    && writer.flush().is_ok()
+                {
+                    0
+                } else {
+                    1
+                }
+            }
+        }
+        Err(err) => emit_dfm_gates_error(
+            &resolved,
+            mode_label,
+            &err.to_string(),
+            json_output,
+            writer,
+            err_writer,
+        ),
+    }
+}
+
+/// Emits a [`DispatchOutcome`] as pretty-printed JSON or stderr error and returns a POSIX exit code.
+fn emit_dispatch_outcome<W: Write, E: Write>(
+    outcome: DispatchOutcome,
+    writer: &mut W,
+    err_writer: &mut E,
+) -> i32 {
+    match outcome {
+        DispatchOutcome::Success(payload) => write_pretty_json(writer, &payload),
+        DispatchOutcome::DomainError(err) => {
+            let payload = serde_json::to_value(&err).unwrap_or_else(
+                |_| json!({ "error_code": err.error_code, "message": err.message }),
+            );
+            let _ = write_pretty_json(writer, &payload);
+            1
+        }
+        DispatchOutcome::InvalidParams(msg) => {
+            let _ = writeln!(err_writer, "error: {msg}");
+            2
+        }
+    }
+}
+
+/// Serializes `payload` as pretty-printed JSON to `writer`, returning exit code `0` or `1`.
+fn write_pretty_json<W: Write>(writer: &mut W, payload: &Value) -> i32 {
+    match serde_json::to_string_pretty(payload) {
+        Ok(rendered) => {
+            if writeln!(writer, "{rendered}").is_ok() && writer.flush().is_ok() {
+                0
+            } else {
+                1
+            }
+        }
+        Err(_) => 1,
+    }
+}
+
+/// Returns concise usage help text for `topic`.
+#[must_use]
+pub fn usage_text(topic: HelpTopic) -> &'static str {
+    match topic {
+        HelpTopic::Root => {
+            "owo-maker — Apple Silicon zero-network CAD, ECAD, Blender, and offline DFM CLI (ADR-0014)\n\n\
+USAGE:\n  \
+  owo-maker doctor [--workspace <dir>] [--json]\n  \
+  owo-maker mcad <build|inspect|clash> [options]\n  \
+  owo-maker ecad <inspect|erc|drc|export|route> [options]\n  \
+  owo-maker blender <verify|render> [options]\n  \
+  owo-maker dfm <pcbway|bambu|gates> [options]\n  \
+  owo-maker mcp [--workspace <dir>] [--read-only]\n  \
+  owo-maker --help | --version\n"
+        }
+        HelpTopic::Doctor => {
+            "owo-maker doctor — Verify local Apple Silicon FOSS toolchains without network calls\n\n\
+USAGE:\n  \
+  owo-maker doctor [--workspace <dir>] [--json]\n"
+        }
+        HelpTopic::Mcad => {
+            "owo-maker mcad — Offline build123d / OpenCASCADE B-Rep builds, STEP inspection, and interference checks\n\n\
+USAGE:\n  \
+  owo-maker mcad build --target <terminal|pad> --output-dir <dir> [--offline] [--timeout-secs <n>] [--workspace <dir>] [--read-only]\n  \
+  owo-maker mcad inspect --step <path> [--timeout-secs <n>] [--workspace <dir>]\n  \
+  owo-maker mcad clash --step <path> --step <path>... [--tolerance-mm3 <f>] [--timeout-secs <n>] [--workspace <dir>]\n"
+        }
+        HelpTopic::Ecad => {
+            "owo-maker ecad — Offline KiCad 10 ERC/DRC, schematic/PCB inspection, routing, and CAM exports\n\n\
+USAGE:\n  \
+  owo-maker ecad inspect [--target <name>] [--schematic <path>] [--pcb <path>] [--lint] [--workspace <dir>]\n  \
+  owo-maker ecad erc [--target <name>] [--schematic <path>] [--pcb <path>] [--suite <path>] [--no-erc] [--workspace <dir>]\n  \
+  owo-maker ecad drc [--target <name>] [--pcb <path>] [--schematic <path>] [--save-board] [--lint] [--workspace <dir>] [--read-only]\n  \
+  owo-maker ecad export --pcb <path> --output-dir <dir> --format <kind>... [--schematic <path>] [--prefix <name>] [--json '{...}'] [--workspace <dir>] [--read-only]\n  \
+  owo-maker ecad route --layout <path> --output-dir <dir> [--existing-lock <path>] [--workspace <dir>] [--read-only]\n"
+        }
+        HelpTopic::Blender => {
+            "owo-maker blender — Headless Blender 5.2 LTS Metal GPU BVH audits, 4K renders, and .glb Digital Twins\n\n\
+USAGE:\n  \
+  owo-maker blender verify --json '{...}' [--timeout-secs <n>] [--workspace <dir>]\n  \
+  owo-maker blender render --json '{...}' [--timeout-secs <n>] [--workspace <dir>] [--read-only]\n"
+        }
+        HelpTopic::Dfm => {
+            "owo-maker dfm — Offline DFM verification and fabrication bundle packaging (zero cloud uploads)\n\n\
+USAGE:\n  \
+  owo-maker dfm pcbway --json '{...}' [--workspace <dir>] [--read-only]\n  \
+  owo-maker dfm bambu --json '{...}' [--workspace <dir>] [--read-only]\n  \
+  owo-maker dfm gates [--gates <path>] [--mode <prototype|production>] [--workspace <dir>] [--json]\n"
+        }
+        HelpTopic::Mcp => {
+            "owo-maker mcp — Zero-network JSON-RPC 2.0 stdio MCP bridge\n\n\
+USAGE:\n  \
+  owo-maker mcp [--workspace <dir>] [--read-only]\n"
+        }
+    }
+}

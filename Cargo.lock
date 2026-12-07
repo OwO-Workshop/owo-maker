@@ -131,6 +131,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-maker-cli"
+version = "0.1.0"
+dependencies = [
+ "owo-cad-fs",
+ "owo-cad-mcp",
+ "owo-fab-pack",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "owo-maker-config"
 version = "0.1.0"
 dependencies = [
