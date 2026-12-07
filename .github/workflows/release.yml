@@ -34,15 +34,15 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          if ! printf '%s\n' "$TAG_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: tag '${TAG_NAME}' is not valid SemVer vX.Y.Z" >&2
+            exit 1
+          fi
           # actions/checkout peels tag refs to commit SHAs; fetch the raw tag ref to verify annotation.
           git fetch --force origin "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
           OBJ_TYPE="$(git cat-file -t "refs/tags/${TAG_NAME}")"
           if [ "$OBJ_TYPE" != "tag" ]; then
             echo "ERROR: ${TAG_NAME} is a lightweight tag (${OBJ_TYPE}); annotated tags are required." >&2
-            exit 1
-          fi
-          if ! printf '%s\n' "$TAG_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "ERROR: tag '${TAG_NAME}' is not valid SemVer vX.Y.Z" >&2
             exit 1
           fi
           VERSION="${TAG_NAME#v}"
@@ -150,6 +150,7 @@ jobs:
           P12_PATH="${RUNNER_TEMP}/dev-id.p12"
           trap 'rm -f "$P12_PATH"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
 
+          umask 077
           printf '%s' "$CERT_P12_B64" | base64 --decode > "$P12_PATH"
           security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -203,13 +204,19 @@ jobs:
           cp "$TARBALL_BUNDLE" "dist/${ARTIFACT}.sigstore.json"
           cp "$SUMS_BUNDLE" "dist/SHA256SUMS.txt.sigstore.json"
 
+          PRERELEASE_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_ARGS=(--prerelease)
+          fi
+
           gh release create "$TAG" \
             "dist/${ARTIFACT}" \
             "dist/SHA256SUMS.txt" \
             "dist/${ARTIFACT}.sigstore.json" \
             "dist/SHA256SUMS.txt.sigstore.json" \
             --title "$TAG" \
-            --generate-notes
+            --generate-notes \
+            ${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}
 
   verify-release:
     name: Fail-Closed Release Self-Verification
@@ -277,6 +284,7 @@ jobs:
   dispatch-homebrew-tap:
     name: Dispatch Verified Homebrew Tap Bump
     needs: [verify-version-sync, build-and-release, verify-release]
+    if: ${{ !contains(needs.verify-version-sync.outputs.tag, '-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -292,9 +300,14 @@ jobs:
             echo "::notice::HOMEBREW_TAP_DISPATCH_TOKEN not configured; skipping automated homebrew-owo tap bump dispatch."
             exit 0
           fi
-          if ! GH_TOKEN="$TAP_TOKEN" gh api repos/OwO-Workshop/homebrew-owo/contents/Formula/owo-maker.rb >/dev/null 2>&1; then
+          HTTP_STATUS="$(GH_TOKEN="$TAP_TOKEN" gh api -i repos/OwO-Workshop/homebrew-owo/contents/Formula/owo-maker.rb 2>&1 | awk 'NR==1{print $2}' || true)"
+          if [ "$HTTP_STATUS" = "404" ]; then
             echo "::notice::Formula/owo-maker.rb not yet present in OwO-Workshop/homebrew-owo; skipping tap bump dispatch."
             exit 0
+          fi
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "ERROR: failed to query OwO-Workshop/homebrew-owo Formula/owo-maker.rb (HTTP ${HTTP_STATUS:-unknown})" >&2
+            exit 1
           fi
           GH_TOKEN="$TAP_TOKEN" gh api \
             --method POST \
