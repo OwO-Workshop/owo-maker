@@ -9,8 +9,8 @@ mod cli;
 mod doctor;
 
 pub use cli::{
-    CliCommand, HelpTopic, parse_cli_args, run_cli, run_cli_with_probes, usage_text,
-    validate_cli_path,
+    CliCommand, HelpTopic, build_owo_ui_argv, parse_cli_args, run_cli, run_cli_with_probes,
+    usage_text, validate_cli_path,
 };
 pub use doctor::{
     BINARY_NAME, DEFAULT_MACOS_FREECAD_BIN, DEFAULT_MACOS_FREECAD_CMD, ENV_OWO_FREECAD_BIN,

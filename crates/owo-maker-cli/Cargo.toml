@@ -20,5 +20,6 @@ owo-cad-mcp = { version = "=0.1.0", path = "../owo-cad-mcp" }
 owo-fab-pack = { version = "=0.1.0", path = "../owo-fab-pack" }
 owo-maker-config = { version = "=0.1.0", path = "../owo-maker-config" }
 owo-maker-ipc = { version = "=0.1.0", path = "../owo-maker-ipc" }
+owo-maker-ui = { version = "=0.1.0", path = "../owo-maker-ui" }
 serde.workspace = true
 serde_json.workspace = true

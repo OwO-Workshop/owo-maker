@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en" data-owo-theme="owo_brass" data-owo-surface="maker" data-owo-subpath="health">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'">
+  <meta name="color-scheme" content="dark">
+  <meta name="owo-token" content="">
+  <title>OwO Maker — Local CAD / ECAD / Blender / DFM</title>
+  <link rel="stylesheet" href="./tokens/tokens.css">
+  <link rel="stylesheet" href="./themes/themes.css">
+  <link rel="stylesheet" href="./ui-kit/owo-ui.css">
+  <link rel="stylesheet" href="./maker.css">
+  <script src="./ui-kit/owo-ui.js" defer></script>
+  <script src="./maker.js" defer></script>
+</head>
+<body>
+  <div class="owo-shell">
+    <header class="owo-topbar">
+      <div class="owo-topbar-title">
+        <img class="owo-brand-icon" src="./icons/owo-line.svg" alt="OwO Maker" width="24" height="24">
+        <div>
+          <h1>OwO Maker</h1>
+          <p class="owo-muted owo-topbar-subtitle">Local-Only Apple Silicon CAD, ECAD, Blender &amp; Offline DFM</p>
+        </div>
+      </div>
+      <div class="owo-topbar-actions">
+        <span id="maker-transport-pill" class="owo-pill owo-pill--idle">offline</span>
+        <span id="maker-local-pill" class="owo-pill owo-pill--happy">local_only = true</span>
+        <label class="owo-sr-only" for="maker-theme-select">Theme</label>
+        <select id="maker-theme-select" class="owo-select owo-theme-select" aria-label="Theme preset">
+          <option value="owo_brass">OwO Brass</option>
+          <option value="midnight">Midnight</option>
+          <option value="nord">Nord</option>
+          <option value="gruvbox">Gruvbox</option>
+          <option value="catppuccin">Catppuccin</option>
+          <option value="tokyo_night">Tokyo Night</option>
+          <option value="monochrome_dark">Monochrome Dark</option>
+          <option value="slate_light">Slate Light</option>
+          <option value="monochrome_light">Monochrome Light</option>
+        </select>
+        <button id="maker-refresh-btn" type="button" class="owo-btn">Refresh</button>
+      </div>
+    </header>
+
+    <nav class="owo-sidebar" aria-label="OwO Maker sections">
+      <div class="owo-nav-heading">Workspace</div>
+      <button type="button" class="owo-nav-item is-active" data-section="health" aria-current="page">
+        <span>Toolchain Health</span>
+      </button>
+      <button type="button" class="owo-nav-item" data-section="runs">
+        <span>Recent Runs</span>
+        <span id="nav-runs-count" class="owo-pill owo-pill--idle">0</span>
+      </button>
+      <button type="button" class="owo-nav-item" data-section="config">
+        <span>maker.toml</span>
+      </button>
+      <button type="button" class="owo-nav-item" data-section="approvals">
+        <span>Approvals</span>
+        <span id="nav-approvals-count" class="owo-pill owo-pill--idle">0</span>
+      </button>
+    </nav>
+
+    <main id="maker-main" class="owo-main" aria-live="polite"></main>
+  </div>
+</body>
+</html>

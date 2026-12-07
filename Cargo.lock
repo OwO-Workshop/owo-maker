@@ -139,6 +139,7 @@ dependencies = [
  "owo-fab-pack",
  "owo-maker-config",
  "owo-maker-ipc",
+ "owo-maker-ui",
  "serde",
  "serde_json",
 ]
@@ -170,6 +171,10 @@ dependencies = [
  "thiserror",
  "toml",
 ]
+
+[[package]]
+name = "owo-maker-ui"
+version = "0.1.0"
 
 [[package]]
 name = "owo-mcad-bridge"
