@@ -24,7 +24,8 @@ if grep -rnE 'https?://|wss?://|//cdn\.|fonts\.googleapis|unpkg\.com|jsdelivr' u
 fi
 
 echo "==> Checking zero inline scripts, inline styles, inline event handlers, or unsafe DOM sinks in ui/"
-if grep -rnE '<style([[:space:]]|>)|<script[^>]*>[^<[:space:]]|[[:space:]]style=|[[:space:]]on[a-z]+=' ui/index.html; then
+if grep -rniE '<style([[:space:]]|>)|<script(?![^>]*[[:space:]]src=)|<script[^>]*>[^<[:space:]]|[[:space:]]style=|[[:space:]]on[a-z]+=' ui/index.html 2>/dev/null || \
+   grep -rniE '<style([[:space:]]|>)|<script[[:space:]]*>|<script[^>]*>[^<[:space:]]|[[:space:]]style=|[[:space:]]on[a-z]+=' ui/index.html; then
   echo "ERROR: Inline script, inline style, or inline event handler detected in ui/index.html!" >&2
   exit 1
 fi
@@ -62,6 +63,10 @@ if [ "$FONT_TOTAL" -gt 30720 ]; then
 fi
 
 echo "==> Running mock Service RPC WebView rendering tests"
+if ! command -v node >/dev/null 2>&1; then
+  echo "ERROR: node is required to run ui/tests/maker.test.mjs" >&2
+  exit 1
+fi
 node --test ui/tests/maker.test.mjs
 
 echo "==> UI asset & CSP lint passed (fonts=${FONT_TOTAL} B)"

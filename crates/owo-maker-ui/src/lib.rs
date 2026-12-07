@@ -193,10 +193,17 @@ pub fn render_index_html(
     let active_subpath = match subpath {
         Some(raw) => {
             let valid = validate_subpath(raw)?;
-            if CANONICAL_SUBPATHS.contains(&valid) {
-                valid
-            } else {
-                "health"
+            let lowered = valid.to_ascii_lowercase();
+            match lowered.as_str() {
+                "health" => "health",
+                "runs" => "runs",
+                "config" => "config",
+                "approvals" => "approvals",
+                _ => {
+                    return Err(format!(
+                        "unknown maker ui subpath '{raw}' (expected one of: health, runs, config, approvals)"
+                    ));
+                }
             }
         }
         None => "health",

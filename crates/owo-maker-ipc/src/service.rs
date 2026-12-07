@@ -311,19 +311,36 @@ impl<B: CadToolBackend> MakerService<B> {
                 }
                 let server_cfg = ServerConfig::new(self.config.workspace_root.clone(), false);
                 match dispatch_tool_call(&self.backend, &server_cfg, internal_tool, arguments) {
-                    DispatchOutcome::Success(payload) => Ok(json!({
-                        "status": "approved_and_applied",
-                        "approval_id": card.approval_id,
-                        "result": payload,
-                        "card": card,
-                    })),
-                    DispatchOutcome::DomainError(err) => Err(IpcError::Approval(format!(
-                        "approved tool '{internal_tool}' failed ({}): {}",
-                        err.error_code, err.message
-                    ))),
-                    DispatchOutcome::InvalidParams(msg) => Err(IpcError::Approval(format!(
-                        "approved tool '{internal_tool}' invalid params: {msg}"
-                    ))),
+                    DispatchOutcome::Success(payload) => {
+                        self.record_run(
+                            wire_tool,
+                            "ok",
+                            format!("{wire_tool} approved and applied"),
+                        );
+                        Ok(json!({
+                            "status": "approved_and_applied",
+                            "approval_id": card.approval_id,
+                            "result": payload,
+                            "card": card,
+                        }))
+                    }
+                    DispatchOutcome::DomainError(err) => {
+                        self.record_run(
+                            wire_tool,
+                            "error",
+                            format!("{}: {}", err.error_code, err.message),
+                        );
+                        Err(IpcError::Approval(format!(
+                            "approved tool '{internal_tool}' failed ({}): {}",
+                            err.error_code, err.message
+                        )))
+                    }
+                    DispatchOutcome::InvalidParams(msg) => {
+                        self.record_run(wire_tool, "error", format!("invalid params: {msg}"));
+                        Err(IpcError::Approval(format!(
+                            "approved tool '{internal_tool}' invalid params: {msg}"
+                        )))
+                    }
                 }
             }
         }
@@ -518,11 +535,13 @@ impl<B: CadToolBackend> MakerService<B> {
         if let Err(err) = validate_against_schema(arguments, &empty_object_schema()) {
             return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
         }
-        let runs: Vec<RunRecord> = self
+        // shortcut: in-memory per-process ring buffer; persist run history on disk once cross-CLI history is needed.
+        let guard = self
             .recent_runs
             .lock()
-            .map(|guard| guard.iter().cloned().collect())
-            .unwrap_or_default();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let runs: Vec<RunRecord> = guard.iter().cloned().collect();
+        drop(guard);
         ok_json_result(json!({
             "count": runs.len(),
             "runs": runs,
@@ -537,18 +556,20 @@ impl<B: CadToolBackend> MakerService<B> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if let Ok(mut guard) = self.recent_runs.lock() {
-            while guard.len() >= MAX_RECENT_RUNS {
-                guard.pop_back();
-            }
-            guard.push_front(RunRecord {
-                wire_tool: wire_name.to_owned(),
-                category: category.to_owned(),
-                status: status.to_owned(),
-                summary,
-                timestamp_unix,
-            });
+        let mut guard = self
+            .recent_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard.len() >= MAX_RECENT_RUNS {
+            guard.pop_back();
         }
+        guard.push_front(RunRecord {
+            wire_tool: wire_name.to_owned(),
+            category: category.to_owned(),
+            status: status.to_owned(),
+            summary,
+            timestamp_unix,
+        });
     }
 
     fn handle_cad_tool(
@@ -734,8 +755,8 @@ impl<B: CadToolBackend> ServiceHandler for MakerService<B> {
         let recent_runs_count = self
             .recent_runs
             .lock()
-            .map(|guard| guard.len())
-            .unwrap_or(0);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
         let status = if policy.tier == PolicyTier::Off {
             HealthStatus::Degraded
         } else {

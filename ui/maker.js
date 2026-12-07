@@ -47,13 +47,16 @@
     }
 
     if (!token) {
-      try {
-        const stored = win.sessionStorage ? win.sessionStorage.getItem(STORAGE_TOKEN_KEY) : null;
-        if (stored && TOKEN_RE.test(stored)) {
-          token = stored;
+      const existingToken = typeof ui.getToken === 'function' ? ui.getToken() : null;
+      if (!existingToken) {
+        try {
+          const stored = win.sessionStorage ? win.sessionStorage.getItem(STORAGE_TOKEN_KEY) : null;
+          if (stored && TOKEN_RE.test(stored)) {
+            token = stored;
+          }
+        } catch (_err) {
+          // Ignore restricted storage contexts.
         }
-      } catch (_err) {
-        // Ignore restricted storage contexts.
       }
     }
 
@@ -123,8 +126,20 @@
     }
   }
 
+  function unwrapToolResponse(raw, label) {
+    const payload = parseToolPayload(raw);
+    if (raw && raw.isError) {
+      const code = payload && payload.error_code ? `${payload.error_code}: ` : '';
+      const msg = (payload && payload.message) || `${label} failed`;
+      throw new Error(`${code}${msg}`);
+    }
+    return payload;
+  }
+
   function renderMakerToml(form) {
-    const socketPath = String(form.control_socket_path || '~/Library/Application Support/owo/maker/control.sock')
+    const rawPath = String(form.control_socket_path || '~/Library/Application Support/owo/maker/control.sock');
+    const socketPath = rawPath
+      .replace(/[\u0000-\u001f\u007f]/g, '')
       .replace(/\\/g, '\\\\')
       .replace(/"/g, '\\"');
     return [
@@ -163,6 +178,7 @@
       runs: [],
       configEnvelope: null,
       approvals: [],
+      activeApprovalId: null,
       lastError: null,
     };
 
@@ -238,13 +254,13 @@
 
       const body = el('div', 'owo-card-body');
       const status = state.status || {};
-      const tools = status.tools || status.toolchains || {};
+      const tools = status.toolchains || status.tools || {};
 
       const list = el('div', 'maker-list');
-      const build123d = tools.build123d || tools.mcad || status.build123d || {};
-      const kicad = tools.kicad || tools.kicad_cli || tools.ecad || status.kicad || {};
+      const build123d = tools.build123d || tools.mcad_uv || tools.mcad || status.build123d || {};
+      const kicad = tools.kicad_cli || tools.kicad || tools.ecad || status.kicad || {};
       const blender = tools.blender || status.blender || {};
-      const freecad = tools.freecad || status.freecad || {};
+      const bambu = tools.bambu_studio || status.bambu_studio || {};
 
       list.appendChild(
         buildToolchainCard(
@@ -269,10 +285,10 @@
       );
       list.appendChild(
         buildToolchainCard(
-          'FreeCAD 1.1.4 (Optional GUI / TechDraw)',
-          freecad.version || freecad.path || 'Optional local install',
-          Boolean(freecad.available || freecad.ok || freecad.installed),
-          freecad.available || freecad.ok || freecad.installed ? 'ready' : 'optional'
+          'BambuStudio CLI (Optional Slicer)',
+          bambu.version || bambu.path || 'Optional local slicer',
+          Boolean(bambu.available || bambu.ok || bambu.installed),
+          bambu.available || bambu.ok || bambu.installed ? 'ready' : 'optional'
         )
       );
       body.appendChild(list);
@@ -330,7 +346,8 @@
           const row = el('div', 'maker-row-item');
           const meta = el('div', 'maker-row-meta');
           meta.appendChild(el('strong', 'owo-mono', run.wire_tool || run.tool || 'owo_maker_run'));
-          meta.appendChild(el('span', 'owo-muted', run.summary || `${run.category || 'run'} completed`));
+          const when = typeof run.timestamp_unix === 'number' && run.timestamp_unix > 0 ? ` · @${run.timestamp_unix}` : '';
+          meta.appendChild(el('span', 'owo-muted', `${run.summary || `${run.category || 'run'} completed`}${when}`));
           row.appendChild(meta);
           row.appendChild(el('span', statusPillClass(run.status), run.status || 'ok'));
           list.appendChild(row);
@@ -448,7 +465,7 @@
           toml: tomlText,
           reason: reason || 'Update maker.toml from owo ui maker',
         });
-        const payload = parseToolPayload(res);
+        const payload = unwrapToolResponse(res, 'owo_maker_config_propose');
         if (ui && typeof ui.toast === 'function') {
           ui.toast(payload.message || 'Staged Micro-Approval Card for maker.toml', 'ok');
         }
@@ -463,19 +480,25 @@
     }
 
     async function reviewApprovalCard(card, hostEl) {
-      if (!ui || typeof ui.confirmApproval !== 'function') {
+      if (!ui || typeof ui.confirmApproval !== 'function' || state.activeApprovalId) {
         return false;
       }
+      state.activeApprovalId = card.approval_id;
       const diffLines = String(card.diff_preview || '').split('\n');
-      const approved = await ui.confirmApproval({
-        title: `Approve ${card.wire_tool || 'OwO Maker action'}`,
-        badge: card.status || 'pending',
-        summary: card.summary || 'Confirm trust-boundary write',
-        scope: Array.isArray(card.target_paths) ? card.target_paths.join(', ') : '',
-        diffLines,
-        danger: true,
-        container: hostEl,
-      });
+      let approved = false;
+      try {
+        approved = await ui.confirmApproval({
+          title: `Approve ${card.wire_tool || 'OwO Maker action'}`,
+          badge: card.status || 'pending',
+          summary: card.summary || 'Confirm trust-boundary write',
+          scope: Array.isArray(card.target_paths) ? card.target_paths.join(', ') : '',
+          diffLines,
+          danger: true,
+          container: hostEl,
+        });
+      } finally {
+        state.activeApprovalId = null;
+      }
 
       try {
         await ui.call('/api/approve/confirm', {
@@ -587,16 +610,18 @@
           ui.call('/api/svc/maker/owo_maker_config_get', {}),
           ui.call('/api/svc/maker/owo_maker_approvals_list', {}),
         ]);
-        state.status = parseToolPayload(statusRes);
-        const runsPayload = parseToolPayload(runsRes);
+        state.status = unwrapToolResponse(statusRes, 'owo_maker_status');
+        const runsPayload = unwrapToolResponse(runsRes, 'owo_maker_runs_list');
         state.runs = Array.isArray(runsPayload.runs) ? runsPayload.runs : [];
-        state.configEnvelope = parseToolPayload(configRes);
-        const approvalsPayload = parseToolPayload(approvalsRes);
+        state.configEnvelope = unwrapToolResponse(configRes, 'owo_maker_config_get');
+        const approvalsPayload = unwrapToolResponse(approvalsRes, 'owo_maker_approvals_list');
         state.approvals = Array.isArray(approvalsPayload.approvals) ? approvalsPayload.approvals : [];
       } catch (err) {
         state.lastError = err && err.message ? err.message : 'Unable to reach owo-maker Service RPC';
       }
-      render();
+      if (!state.activeApprovalId) {
+        render();
+      }
     }
 
     async function applyThemePreset(preset) {
@@ -621,6 +646,9 @@
       const navItems = doc.querySelectorAll('.owo-nav-item[data-section]');
       for (const item of navItems) {
         item.addEventListener('click', () => {
+          if (state.activeApprovalId) {
+            return;
+          }
           const target = item.getAttribute('data-section');
           if (target && VALID_SECTIONS.includes(target)) {
             state.section = target;
@@ -632,7 +660,9 @@
       const refreshBtn = doc.getElementById('maker-refresh-btn');
       if (refreshBtn) {
         refreshBtn.addEventListener('click', () => {
-          refresh();
+          if (!state.activeApprovalId) {
+            refresh();
+          }
         });
       }
 

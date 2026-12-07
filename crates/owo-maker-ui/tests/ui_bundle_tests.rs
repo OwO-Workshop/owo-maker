@@ -105,5 +105,6 @@ fn render_index_html_injects_theme_subpath_and_loopback_token_safely() {
     }
 
     assert!(render_index_html("owo_brass", Some("../escape"), None).is_err());
+    assert!(render_index_html("owo_brass", Some("unknown-tab"), None).is_err());
     assert!(render_index_html("owo_brass", None, Some("not-hex!")).is_err());
 }

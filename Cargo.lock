@@ -139,7 +139,6 @@ dependencies = [
  "owo-fab-pack",
  "owo-maker-config",
  "owo-maker-ipc",
- "owo-maker-ui",
  "serde",
  "serde_json",
 ]

@@ -145,9 +145,9 @@ test('maker.js renders toolchain health, runs, config, and approvals over owo-ui
               {
                 type: 'text',
                 text: JSON.stringify({
-                  tools: {
+                  toolchains: {
                     build123d: { available: true, version: '0.9.1' },
-                    kicad: { available: true, version: '10.0.8' },
+                    kicad_cli: { available: true, version: '10.0.8' },
                     blender: { available: true, version: '5.2.1 LTS' },
                   },
                 }),
@@ -297,4 +297,57 @@ test('renderMakerToml enforces hard ADR-0014 local_only and allow_cloud_upload i
   assert.match(toml, /allow_cloud_upload = false/);
   assert.match(toml, /engine = "build123d"/);
   assert.match(toml, /engine = "kicad"/);
+});
+
+test('maker.js surfaces MCP isError responses as errors instead of silent ok', async () => {
+  const OwOMakerUI = loadMakerModule();
+  const doc = createFakeDocument('config');
+  const toasts = [];
+  const controller = OwOMakerUI.createController({
+    document: doc,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      toast: (msg, kind) => toasts.push({ msg, kind }),
+      call: async () => ({
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              error_code: 'READ_ONLY_MODE',
+              message: 'blocked in read-only mode',
+            }),
+          },
+        ],
+      }),
+    },
+  });
+
+  await controller.proposeConfig('schema_version = 1\n', 'test');
+  assert.equal(controller.state.section, 'health');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].kind, 'error');
+  assert.match(toasts[0].msg, /READ_ONLY_MODE/);
+});
+
+test('hydrateFragmentToken does not shadow existing meta owo-token with stale sessionStorage', () => {
+  const OwOMakerUI = loadMakerModule();
+  let setCalled = false;
+  OwOMakerUI.hydrateFragmentToken(
+    {
+      location: { hash: '', pathname: '/maker' },
+      sessionStorage: {
+        getItem: () => 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      },
+    },
+    {
+      getToken: () => 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+      setToken: () => {
+        setCalled = true;
+      },
+    }
+  );
+  assert.equal(setCalled, false);
 });

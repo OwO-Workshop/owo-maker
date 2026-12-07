@@ -18,8 +18,12 @@ use owo_maker_ipc::{
     MakerServiceConfig, UnixIpcListener, default_approvals_dir, default_control_socket_path,
     default_policy_path, run_maker_mcp_socket_bridge, run_maker_mcp_stdio, serve_rpc_connection,
 };
-use owo_maker_ui::{SURFACE_ID, validate_subpath};
 use serde_json::{Map, Value, json};
+
+/// Canonical `owo ui` surface identifier for OwO Maker.
+const UI_SURFACE_ID: &str = "maker";
+/// Canonical client-side subpaths accepted by `owo-maker ui --path`.
+const UI_CANONICAL_SUBPATHS: [&str; 4] = ["health", "runs", "config", "approvals"];
 
 use crate::doctor::{
     BINARY_NAME, FreecadStatus, build_doctor_payload, probe_freecad, write_human_doctor,
@@ -1034,8 +1038,12 @@ fn parse_ui_args(args: &[String]) -> Result<CliCommand, String> {
         match args[idx].as_str() {
             "--path" => {
                 let raw = take_flag_value(args, &mut idx, "--path", true)?;
-                let valid = validate_subpath(raw)?;
-                subpath = Some(valid.to_owned());
+                if !UI_CANONICAL_SUBPATHS.contains(&raw) {
+                    return Err(format!(
+                        "invalid --path '{raw}' (expected one of 'health', 'runs', 'config', 'approvals')"
+                    ));
+                }
+                subpath = Some(raw.to_owned());
             }
             "--browser" => browser = true,
             "--detach" => detach = true,
@@ -1066,8 +1074,8 @@ pub fn build_owo_ui_argv(
     no_open: bool,
 ) -> Vec<String> {
     let target = match subpath {
-        Some(path) if !path.is_empty() => format!("{SURFACE_ID}/{path}"),
-        _ => SURFACE_ID.to_owned(),
+        Some(path) if !path.is_empty() => format!("{UI_SURFACE_ID}/{path}"),
+        _ => UI_SURFACE_ID.to_owned(),
     };
     let mut argv = vec!["ui".to_owned(), target];
     if browser {
