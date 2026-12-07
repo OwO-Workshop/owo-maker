@@ -10,6 +10,7 @@ compile_error!("owo-fab-pack only supports Apple Silicon macOS (aarch64-apple-da
 
 pub mod bambu;
 pub mod checks;
+pub mod dfm;
 pub mod error;
 pub mod gates;
 pub mod manifest;
@@ -27,6 +28,11 @@ pub use checks::{
     EcadPreflightSummary, PartPrintabilityRecord, check_banned_mpn_str, check_banned_mpns,
     validate_black_and_gold_finish, verify_bambu_blender_preflight, verify_ecad_preflight,
     verify_strict_cpl_parity,
+};
+pub use dfm::{
+    ArtifactCompleteness, DEFAULT_DFM_METRICS_FILENAME, DFM_REPORT_SCHEMA_VERSION, DfmCheckReport,
+    DfmCheckRequest, DfmMetrics, DfmProfile, DfmRuleResult, DfmRuleStatus, DfmRuleThresholds,
+    load_metrics_file, run_dfm_check,
 };
 pub use error::{BannedMpnViolation, BlockingGateSummary, FabPackError, FabPackResult};
 pub use gates::{

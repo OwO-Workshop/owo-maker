@@ -9,6 +9,7 @@ use owo_cad_mcp::{
     CadToolBackend, DispatchOutcome, ServerConfig, dispatch_tool_call, tool_definitions_json,
     validate_against_schema,
 };
+use owo_fab_pack::{DfmCheckRequest, DfmMetrics, DfmProfile, run_dfm_check};
 use owo_maker_config::{MakerConfig, MakerConfigError, load_from_path, save_to_path};
 use serde_json::{Value, json};
 
@@ -215,6 +216,7 @@ impl<B: CadToolBackend> MakerService<B> {
             "owo_maker_config_get" => self.handle_config_get(arguments),
             "owo_maker_config_propose" => self.handle_config_propose(arguments, policy.tier),
             "owo_maker_approvals_list" => self.handle_approvals_list(arguments),
+            "owo_maker_dfm_check" => self.handle_dfm_check(arguments),
             _ => self.handle_cad_tool(wire_name, arguments, policy.tier),
         }
     }
@@ -402,6 +404,89 @@ impl<B: CadToolBackend> MakerService<B> {
                 }))
             }
             Err(err) => domain_error_result("APPROVAL_LIST_FAILED", err.to_string()),
+        }
+    }
+
+    fn handle_dfm_check(&self, arguments: &Value) -> ToolCallResult {
+        if let Err(err) = validate_against_schema(arguments, &dfm_check_schema()) {
+            return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
+        }
+
+        let maker_cfg = match load_from_path(&self.config.maker_config_path) {
+            Ok(cfg) => cfg,
+            Err(MakerConfigError::NotFound { .. }) => MakerConfig::default(),
+            Err(err) => {
+                return domain_error_result(
+                    "CONFIG_INVALID",
+                    format!("failed loading maker.toml fail-closed: {err}"),
+                );
+            }
+        };
+        if !maker_cfg.local_only || maker_cfg.dfm.allow_cloud_upload {
+            return domain_error_result(
+                "DFM_POLICY_VIOLATION",
+                "ADR-0014 invariant requires local_only = true and dfm.allow_cloud_upload = false",
+            );
+        }
+        if !maker_cfg.dfm.enabled {
+            return domain_error_result(
+                "DFM_DISABLED",
+                "offline DFM checks are disabled in ~/.config/owo/maker.toml (dfm.enabled = false)",
+            );
+        }
+
+        let Some(profile_str) = arguments.get("profile").and_then(Value::as_str) else {
+            return domain_error_result(
+                ERROR_CODE_INVALID_PARAMS,
+                "owo_maker_dfm_check requires string field 'profile'",
+            );
+        };
+        let profile = match DfmProfile::from_profile_str(profile_str) {
+            Ok(p) => p,
+            Err(err) => return domain_error_result(ERROR_CODE_INVALID_PARAMS, err.to_string()),
+        };
+
+        let target_dir = match resolve_dfm_path(
+            &self.config.workspace_root,
+            arguments.get("dir").and_then(Value::as_str),
+            true,
+        ) {
+            Ok(path) => path,
+            Err(err) => return domain_error_result(ERROR_CODE_INVALID_PARAMS, err),
+        };
+
+        let metrics_path = match arguments.get("metrics_path").and_then(Value::as_str) {
+            Some(raw) => match resolve_dfm_path(&self.config.workspace_root, Some(raw), false) {
+                Ok(path) => Some(path),
+                Err(err) => return domain_error_result(ERROR_CODE_INVALID_PARAMS, err),
+            },
+            None => None,
+        };
+
+        let metrics: Option<DfmMetrics> = match arguments.get("metrics") {
+            Some(val) => match serde_json::from_value::<DfmMetrics>(val.clone()) {
+                Ok(parsed) => Some(parsed),
+                Err(err) => {
+                    return domain_error_result(
+                        ERROR_CODE_INVALID_PARAMS,
+                        format!("invalid 'metrics' object: {err}"),
+                    );
+                }
+            },
+            None => None,
+        };
+
+        let mut request = DfmCheckRequest::new(profile, target_dir);
+        request.metrics_path = metrics_path;
+        request.metrics = metrics;
+        request.allow_cloud_upload = maker_cfg.dfm.allow_cloud_upload;
+
+        match run_dfm_check(&request) {
+            Ok(report) => match serde_json::to_value(&report) {
+                Ok(payload) => ok_json_result(payload),
+                Err(err) => domain_error_result("DFM_SERIALIZATION_FAILED", err.to_string()),
+            },
+            Err(err) => domain_error_result("DFM_CHECK_FAILED", err.to_string()),
         }
     }
 
@@ -632,7 +717,10 @@ pub fn internal_to_wire_tool(internal_name: &str) -> Option<&'static str> {
 pub fn is_known_wire_tool(wire_name: &str) -> bool {
     matches!(
         wire_name,
-        "owo_maker_config_get" | "owo_maker_config_propose" | "owo_maker_approvals_list"
+        "owo_maker_config_get"
+            | "owo_maker_config_propose"
+            | "owo_maker_approvals_list"
+            | "owo_maker_dfm_check"
     ) || wire_to_internal_tool(wire_name).is_some()
 }
 
@@ -646,7 +734,8 @@ pub fn tool_invocation_requires_write(wire_name: &str, arguments: &Value) -> boo
         | "owo_maker_mcad_inspect"
         | "owo_maker_blender_verify"
         | "owo_maker_config_get"
-        | "owo_maker_approvals_list" => false,
+        | "owo_maker_approvals_list"
+        | "owo_maker_dfm_check" => false,
         "owo_maker_ecad_check_drc" => arguments
             .get("save_board")
             .and_then(Value::as_bool)
@@ -719,6 +808,14 @@ pub fn all_service_tool_defs(read_only: bool) -> Vec<ServiceToolDef> {
         read_only: true,
         destructive: false,
     });
+    defs.push(ServiceToolDef {
+        name: "owo_maker_dfm_check".to_owned(),
+        description: "Run deterministic 100% offline DFM rule checks (PCBWay, JLCPCB, OSH Park, generic) with zero cloud uploads (read-only)."
+            .to_owned(),
+        input_schema: dfm_check_schema(),
+        read_only: true,
+        destructive: false,
+    });
 
     defs
 }
@@ -751,6 +848,100 @@ fn config_propose_schema() -> Value {
             }
         }
     })
+}
+
+fn dfm_check_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["profile"],
+        "properties": {
+            "profile": {
+                "type": "string",
+                "enum": ["pcbway", "jlcpcb", "oshpark", "generic"],
+                "description": "Offline fabrication rule profile to evaluate."
+            },
+            "dir": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "Optional target fabrication directory (relative to workspace or absolute)."
+            },
+            "metrics_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "Optional path to a JSON DfmMetrics file."
+            },
+            "metrics": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "min_wall_thickness_mm": { "type": "number", "minimum": 0.0 },
+                    "min_trace_width_mm": { "type": "number", "minimum": 0.0 },
+                    "min_trace_space_mm": { "type": "number", "minimum": 0.0 },
+                    "min_drill_diameter_mm": { "type": "number", "minimum": 0.0 },
+                    "min_annular_ring_mm": { "type": "number", "minimum": 0.0 },
+                    "min_solder_mask_dam_mm": { "type": "number", "minimum": 0.0 }
+                }
+            }
+        }
+    })
+}
+
+fn resolve_dfm_path(
+    workspace_root: &Path,
+    raw: Option<&str>,
+    is_dir: bool,
+) -> Result<PathBuf, String> {
+    let canonical_ws = fs::canonicalize(workspace_root).map_err(|err| {
+        format!(
+            "failed to canonicalize workspace `{}`: {err}",
+            workspace_root.display()
+        )
+    })?;
+    let Some(raw_str) = raw else {
+        return Ok(canonical_ws);
+    };
+    if raw_str.is_empty()
+        || raw_str.bytes().any(|b| b == 0)
+        || raw_str.chars().any(char::is_control)
+    {
+        return Err("DFM path must be non-empty and free of NUL/control characters".to_owned());
+    }
+    let path = Path::new(raw_str);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("DFM path must not contain '..' traversal segments".to_owned());
+    }
+    let (candidate, confine) = if path.is_absolute() {
+        (path.to_path_buf(), false)
+    } else {
+        (canonical_ws.join(path), true)
+    };
+    if confine {
+        let check_target = if is_dir {
+            candidate.as_path()
+        } else {
+            candidate.parent().unwrap_or(canonical_ws.as_path())
+        };
+        let canonical_target = fs::canonicalize(check_target).map_err(|err| {
+            format!(
+                "failed to resolve workspace DFM path `{}`: {err}",
+                candidate.display()
+            )
+        })?;
+        if !canonical_target.starts_with(&canonical_ws) {
+            return Err(format!(
+                "DFM path `{}` escapes workspace `{}` via symlink",
+                candidate.display(),
+                canonical_ws.display()
+            ));
+        }
+    }
+    Ok(candidate)
 }
 
 /// Maximum recursion depth when scanning an existing output directory for frozen baselines.

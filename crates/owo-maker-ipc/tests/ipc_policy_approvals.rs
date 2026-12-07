@@ -692,3 +692,99 @@ mode = "allow"
 
     Ok(())
 }
+
+#[test]
+fn owo_maker_dfm_check_mcp_tool_runs_offline_under_read_only_and_enforces_policy()
+-> Result<(), String> {
+    let temp = new_staged_dir("ipc-dfm")?;
+    let board_dir = temp.path().join("board");
+    let gerbers = board_dir.join("gerbers");
+    fs::create_dir_all(&gerbers).map_err(|e| format!("mkdir gerbers: {e}"))?;
+    fs::write(gerbers.join("board-F_Cu.gtl"), "G04 Top*\nM02*\n")
+        .map_err(|e| format!("write gtl: {e}"))?;
+    fs::write(gerbers.join("board-F_Mask.gts"), "G04 Mask*\nM02*\n")
+        .map_err(|e| format!("write gts: {e}"))?;
+    fs::write(gerbers.join("board-Edge_Cuts.gm1"), "G04 Edge*\nM02*\n")
+        .map_err(|e| format!("write gm1: {e}"))?;
+    fs::write(
+        gerbers.join("board.drl"),
+        "M48\nMETRIC,TZ\nT1C0.3500\n%\nT1\nX10Y10\nM30\n",
+    )
+    .map_err(|e| format!("write drl: {e}"))?;
+    fs::write(
+        board_dir.join("enclosure.step"),
+        "ISO-10303-21;\nDATA;\n#1 = MANIFOLD_SOLID_BREP('s',#2);\nENDSEC;\nEND-ISO-10303-21;\n",
+    )
+    .map_err(|e| format!("write step: {e}"))?;
+
+    let policy_path = write_private_policy(
+        temp.path(),
+        r#"
+schema_version = 1
+default_action = "off"
+[services.maker]
+mode = "read-only"
+"#,
+    )?;
+
+    let cfg = MakerServiceConfig::new(
+        temp.path().to_path_buf(),
+        policy_path,
+        temp.path().join("cfg").join("maker.toml"),
+        temp.path().join("approvals"),
+    );
+    let service = MakerService::new(MockBackend::new(), cfg);
+
+    // Advertised in read-only mode as read_only=true, destructive=false.
+    let tools = service.list_tools();
+    let dfm_def = tools
+        .iter()
+        .find(|t| t.name == "owo_maker_dfm_check")
+        .ok_or("owo_maker_dfm_check missing from read-only tool catalog")?;
+    assert!(dfm_def.read_only);
+    assert!(!dfm_def.destructive);
+
+    // Passing invocation with inline metrics returns passed=true, allow_cloud_upload=false.
+    let pass_res = service.invoke_tool(
+        "owo_maker_dfm_check",
+        &json!({
+            "profile": "pcbway",
+            "dir": "board",
+            "metrics": {
+                "min_wall_thickness_mm": 1.2,
+                "min_trace_width_mm": 0.2,
+                "min_trace_space_mm": 0.2,
+                "min_annular_ring_mm": 0.2,
+                "min_solder_mask_dam_mm": 0.15
+            }
+        }),
+    );
+    assert!(!pass_res.is_error, "unexpected error: {:?}", pass_res);
+    let pass_json: Value =
+        serde_json::from_str(&pass_res.content[0].text).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(pass_json["passed"], true);
+    assert_eq!(pass_json["local_only"], true);
+    assert_eq!(pass_json["allow_cloud_upload"], false);
+    assert_eq!(pass_json["profile"], "pcbway");
+
+    // Path traversal via '..' MUST fail closed.
+    let escape_res = service.invoke_tool(
+        "owo_maker_dfm_check",
+        &json!({
+            "profile": "pcbway",
+            "dir": "../outside"
+        }),
+    );
+    assert!(escape_res.is_error);
+
+    // Invalid profile MUST fail closed.
+    let bad_prof_res = service.invoke_tool(
+        "owo_maker_dfm_check",
+        &json!({
+            "profile": "unknown"
+        }),
+    );
+    assert!(bad_prof_res.is_error);
+
+    Ok(())
+}

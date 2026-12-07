@@ -163,6 +163,7 @@ dependencies = [
  "libc",
  "owo-cad-fs",
  "owo-cad-mcp",
+ "owo-fab-pack",
  "owo-maker-config",
  "serde",
  "serde_json",
