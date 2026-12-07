@@ -1,0 +1,57 @@
+# cargo-deny configuration for OwO Maker (OwO-Workshop/owo-maker)
+# Enforces Zone B1 zero-network / ADR-0014 local-only guarantees
+# (.owo-spec/products/owo-maker.md, .owo-spec/policies/security.md)
+# and OSI-permissive licensing across all workspace crates.
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Zone B1 / ADR-0014 zero-network enforcement: ban cloud/internet HTTP, TLS, and raw socket crates.
+deny = [
+    { crate = "reqwest", reason = "ADR-0014 / Zone B1 zero-network policy: HTTP clients are banned in owo-maker" },
+    { crate = "hyper", reason = "ADR-0014 / Zone B1 zero-network policy: HTTP engines are banned in owo-maker" },
+    { crate = "ureq", reason = "ADR-0014 / Zone B1 zero-network policy: HTTP clients are banned in owo-maker" },
+    { crate = "curl", reason = "ADR-0014 / Zone B1 zero-network policy: libcurl bindings are banned in owo-maker" },
+    { crate = "curl-sys", reason = "ADR-0014 / Zone B1 zero-network policy: libcurl bindings are banned in owo-maker" },
+    { crate = "socket2", reason = "ADR-0014 / Zone B1 zero-network policy: raw network sockets are banned in owo-maker" },
+    { crate = "tokio-rustls", reason = "ADR-0014 / Zone B1 zero-network policy: TLS network stacks are banned in owo-maker" },
+    { crate = "rustls", reason = "ADR-0014 / Zone B1 zero-network policy: TLS network stacks are banned in owo-maker" },
+    { crate = "native-tls", reason = "ADR-0014 / Zone B1 zero-network policy: TLS network stacks are banned in owo-maker" },
+    { crate = "openssl-sys", reason = "ADR-0014 / Zone B1 zero-network policy: OpenSSL bindings are banned in owo-maker" },
+    { crate = "h2", reason = "ADR-0014 / Zone B1 zero-network policy: HTTP/2 stacks are banned in owo-maker" },
+    { crate = "quinn", reason = "ADR-0014 / Zone B1 zero-network policy: QUIC network stacks are banned in owo-maker" },
+    { crate = "tungstenite", reason = "ADR-0014 / Zone B1 zero-network policy: WebSocket stacks are banned in owo-maker" },
+    { crate = "surf", reason = "ADR-0014 / Zone B1 zero-network policy: HTTP clients are banned in owo-maker" },
+    { crate = "isahc", reason = "ADR-0014 / Zone B1 zero-network policy: HTTP clients are banned in owo-maker" },
+    { crate = "attohttpc", reason = "ADR-0014 / Zone B1 zero-network policy: HTTP clients are banned in owo-maker" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
