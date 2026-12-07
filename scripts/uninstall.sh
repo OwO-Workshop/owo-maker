@@ -7,7 +7,8 @@
 set -euo pipefail
 
 BUNDLE_ID="com.owoworkshop.owo-maker"
-KEYCHAIN_SERVICES=("com.owoworkshop.owo-maker" "owo-maker")
+KEYCHAIN_SERVICES=("$BUNDLE_ID" "owo-maker")
+SYSTEM_BINS=("/opt/homebrew/bin/owo-maker" "/usr/local/bin/owo-maker")
 
 PURGE_DATA=0
 DRY_RUN=0
@@ -20,12 +21,12 @@ Usage: scripts/uninstall.sh [--purge-data] [--dry-run] [--yes] [-h|--help]
 Cleanly uninstall owo-maker from Apple Silicon macOS.
 
 Modes:
-  (default)     Tier-1 removal: stop owo-maker processes, unload LaunchAgents,
+  (default)     Tier-1 removal: unload LaunchAgents, stop owo-maker processes,
                 remove installed binaries, runtime control.sock, and caches.
                 Preserves ~/.config/owo/maker.toml and user runtime data.
   --purge-data  Tier-2 Crypto-Shred removal (policies/security.md §2):
                 1. Delete macOS Keychain items first (Crypto-Shred)
-                2. Execute Tier-1 removal (processes, LaunchAgents, binaries, caches)
+                2. Execute Tier-1 removal (LaunchAgents, processes, binaries, caches)
                 3. Remove ~/Library/Application Support/owo/maker/ and ~/.config/owo/maker.toml
                 4. Run tccutil reset All com.owoworkshop.owo-maker (best-effort)
 
@@ -62,38 +63,50 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+strip_trailing_slashes() {
+  local p="$1"
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
 validate_lexical_path() {
-  local path="$1"
+  local raw="$1"
   local label="$2"
 
-  if [ -z "$path" ]; then
+  if [ -z "$raw" ]; then
     echo "ERROR: ${label} is empty" >&2
     exit 1
   fi
-  case "$path" in
+  case "$raw" in
     /*) ;;
     *)
-      echo "ERROR: ${label} must be an absolute path: ${path}" >&2
+      echo "ERROR: ${label} must be an absolute path: ${raw}" >&2
       exit 1
       ;;
   esac
+  case "$raw" in
+    *[[:cntrl:]]*)
+      echo "ERROR: ${label} contains disallowed control characters" >&2
+      exit 1
+      ;;
+  esac
+  case "/${raw}/" in
+    */../*)
+      echo "ERROR: ${label} must not contain '..' traversal: ${raw}" >&2
+      exit 1
+      ;;
+  esac
+  local path
+  path="$(strip_trailing_slashes "$raw")"
   if [ "$path" = "/" ]; then
     echo "ERROR: ${label} must not be root '/'" >&2
     exit 1
   fi
   case "$path" in
-    *$'\n'*|*$'\r'*|*$'\t'*)
-      echo "ERROR: ${label} contains disallowed control characters" >&2
-      exit 1
-      ;;
-  esac
-  if printf '%s\n' "$path" | grep -qE '(^|/)\.\.(/|$)'; then
-    echo "ERROR: ${label} must not contain '..' traversal: ${path}" >&2
-    exit 1
-  fi
-  case "$path" in
     /tmp|/tmp/*|/private/tmp|/private/tmp/*)
-      echo "ERROR: ${label} must not reside under /tmp or /private/tmp: ${path}" >&2
+      echo "ERROR: ${label} must not reside under /tmp or /private/tmp: ${raw}" >&2
       exit 1
       ;;
   esac
@@ -102,7 +115,8 @@ validate_lexical_path() {
 validate_resolved_not_tmp() {
   local raw="$1"
   local label="$2"
-  local probe="$raw"
+  local probe
+  probe="$(strip_trailing_slashes "$raw")"
   while [ ! -e "$probe" ] && [ ! -L "$probe" ]; do
     local parent
     parent="$(dirname -- "$probe")"
@@ -112,6 +126,10 @@ validate_resolved_not_tmp() {
   if [ -d "$probe" ]; then
     local resolved
     resolved="$(cd -- "$probe" && pwd -P)"
+    if [ "$resolved" = "/" ]; then
+      echo "ERROR: resolved ${label} must not be root '/'" >&2
+      exit 1
+    fi
     case "$resolved" in
       /tmp|/tmp/*|/private/tmp|/private/tmp/*)
         echo "ERROR: resolved ${label} must not reside under /tmp or /private/tmp: ${resolved}" >&2
@@ -129,7 +147,8 @@ assert_safe_subpath() {
 
   validate_lexical_path "$target" "$label"
 
-  local root_clean="${root%/}"
+  local root_clean
+  root_clean="$(strip_trailing_slashes "$root")"
   case "$target" in
     "${root_clean}/"*) ;;
     *)
@@ -163,34 +182,41 @@ assert_safe_subpath() {
   done
 }
 
-# Validate HOME fail-closed.
+# Strip trailing slashes before [ -L ] because POSIX dereferences "symlink/".
 HOME_RAW="${HOME:-}"
 validate_lexical_path "$HOME_RAW" "HOME"
-if [ -L "$HOME_RAW" ]; then
+HOME_NORM="$(strip_trailing_slashes "$HOME_RAW")"
+if [ -L "$HOME_NORM" ]; then
   echo "ERROR: refusing to operate when HOME itself is a symlink: ${HOME_RAW}" >&2
   exit 1
 fi
-if [ ! -d "$HOME_RAW" ]; then
+if [ ! -d "$HOME_NORM" ]; then
   echo "ERROR: HOME directory does not exist: ${HOME_RAW}" >&2
   exit 1
 fi
-HOME_ROOT="$(cd -- "$HOME_RAW" && pwd -P)"
+HOME_ROOT="$(cd -- "$HOME_NORM" && pwd -P)"
 validate_lexical_path "$HOME_ROOT" "resolved HOME"
 
 # Resolve runtime directory (matches crates/owo-maker-ipc/src/transport.rs).
 if [ -n "${OWO_RUNTIME_DIR:-}" ]; then
   validate_lexical_path "$OWO_RUNTIME_DIR" "OWO_RUNTIME_DIR"
   validate_resolved_not_tmp "$OWO_RUNTIME_DIR" "OWO_RUNTIME_DIR"
-  if [ -L "$OWO_RUNTIME_DIR" ]; then
+  RUNTIME_ROOT="$(strip_trailing_slashes "$OWO_RUNTIME_DIR")"
+  if [ -L "$RUNTIME_ROOT" ]; then
     echo "ERROR: refusing to use symlinked OWO_RUNTIME_DIR: ${OWO_RUNTIME_DIR}" >&2
     exit 1
   fi
-  RUNTIME_BASE="${OWO_RUNTIME_DIR%/}"
-  RUNTIME_MAKER_DIR="${RUNTIME_BASE}/maker"
-  assert_safe_subpath "$RUNTIME_BASE" "$RUNTIME_MAKER_DIR" "runtime maker dir"
+  if [ -d "$RUNTIME_ROOT" ]; then
+    RUNTIME_RESOLVED="$(cd -- "$RUNTIME_ROOT" && pwd -P)"
+    if [ "$RUNTIME_RESOLVED" != "$RUNTIME_ROOT" ]; then
+      echo "ERROR: refusing OWO_RUNTIME_DIR with symlinked ancestor: ${OWO_RUNTIME_DIR} (resolved: ${RUNTIME_RESOLVED})" >&2
+      exit 1
+    fi
+  fi
+  RUNTIME_MAKER_DIR="${RUNTIME_ROOT}/maker"
 else
+  RUNTIME_ROOT="$HOME_ROOT"
   RUNTIME_MAKER_DIR="${HOME_ROOT}/Library/Application Support/owo/maker"
-  assert_safe_subpath "$HOME_ROOT" "$RUNTIME_MAKER_DIR" "runtime maker dir"
 fi
 
 CONTROL_SOCK="${RUNTIME_MAKER_DIR}/control.sock"
@@ -198,16 +224,11 @@ CONFIG_FILE="${HOME_ROOT}/.config/owo/maker.toml"
 CACHE_DIR_BUNDLE="${HOME_ROOT}/Library/Caches/${BUNDLE_ID}"
 CACHE_DIR_SHORT="${HOME_ROOT}/Library/Caches/owo-maker"
 LAUNCH_AGENTS_DIR="${HOME_ROOT}/Library/LaunchAgents"
-
 HOME_BIN_LOCAL="${HOME_ROOT}/.local/bin/owo-maker"
 HOME_BIN_CARGO="${HOME_ROOT}/.cargo/bin/owo-maker"
 
 # Pre-flight symlink and path safety checks for the entire footprint BEFORE any mutation.
-if [ -n "${OWO_RUNTIME_DIR:-}" ]; then
-  assert_safe_subpath "$RUNTIME_BASE" "$CONTROL_SOCK" "control.sock"
-else
-  assert_safe_subpath "$HOME_ROOT" "$CONTROL_SOCK" "control.sock"
-fi
+assert_safe_subpath "$RUNTIME_ROOT" "$CONTROL_SOCK" "control.sock"
 assert_safe_subpath "$HOME_ROOT" "$CACHE_DIR_BUNDLE" "bundle cache dir"
 assert_safe_subpath "$HOME_ROOT" "$CACHE_DIR_SHORT" "short cache dir"
 assert_safe_subpath "$HOME_ROOT" "$LAUNCH_AGENTS_DIR" "LaunchAgents dir"
@@ -215,6 +236,28 @@ assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_LOCAL" "local bin owo-maker"
 assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_CARGO" "cargo bin owo-maker"
 if [ "$PURGE_DATA" -eq 1 ]; then
   assert_safe_subpath "$HOME_ROOT" "$CONFIG_FILE" "maker.toml"
+fi
+
+SYSTEM_BINS_TO_REMOVE=()
+SYSTEM_BINS_HOMEBREW=()
+if [ "${OWO_UNINSTALL_HOME_ONLY:-0}" != "1" ]; then
+  for bin_path in "${SYSTEM_BINS[@]}"; do
+    [ -e "$bin_path" ] || [ -L "$bin_path" ] || continue
+    if [ -L "$bin_path" ]; then
+      link_target="$(readlink -- "$bin_path" || true)"
+      case "$link_target" in
+        *Cellar/owo-maker/*)
+          SYSTEM_BINS_HOMEBREW+=("${bin_path} -> ${link_target}")
+          ;;
+        *)
+          echo "ERROR: refusing to remove unexpected symlink binary: ${bin_path} -> ${link_target}" >&2
+          exit 1
+          ;;
+      esac
+    else
+      SYSTEM_BINS_TO_REMOVE+=("$bin_path")
+    fi
+  done
 fi
 
 # Collect LaunchAgent plists safely (nullglob-free for Bash 3.2).
@@ -227,7 +270,6 @@ if [ -d "$LAUNCH_AGENTS_DIR" ]; then
   done
 fi
 
-# Require confirmation for live runs unless --yes is passed.
 if [ "$DRY_RUN" -eq 0 ] && [ "$ASSUME_YES" -eq 0 ]; then
   if [ ! -t 0 ]; then
     echo "ERROR: non-interactive stdin detected; pass --yes to confirm (or --dry-run to preview)." >&2
@@ -265,28 +307,21 @@ run_keychain_crypto_shred() {
       local guard=0
       while [ "$guard" -lt 64 ]; do
         guard=$((guard + 1))
-        if security delete-generic-password -s "$svc" >/dev/null 2>&1; then
+        local rc=0
+        security delete-generic-password -s "$svc" >/dev/null 2>&1 || rc=$?
+        if [ "$rc" -eq 0 ]; then
           removed=$((removed + 1))
-        else
+        elif [ "$rc" -eq 44 ]; then
+          # errSecItemNotFound: no remaining Keychain entries for this service.
           break
+        else
+          echo "ERROR: Keychain Crypto-Shred failed for service '${svc}' (security exit ${rc}); aborting fail-closed." >&2
+          exit 1
         fi
       done
       printf '[keychain] deleted %d item(s) for service %s\n' "$removed" "$svc"
     fi
   done
-}
-
-stop_processes() {
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] process: pkill -TERM -x owo-maker (if running)\n'
-    return 0
-  fi
-  if command -v pgrep >/dev/null 2>&1 && pgrep -x owo-maker >/dev/null 2>&1; then
-    pkill -TERM -x owo-maker >/dev/null 2>&1 || true
-    printf '[process] sent SIGTERM to owo-maker\n'
-  else
-    printf '[process] no running owo-maker processes found\n'
-  fi
 }
 
 unload_launch_agents() {
@@ -301,9 +336,13 @@ unload_launch_agents() {
   local plist
   for plist in "${LAUNCH_PLISTS[@]}"; do
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf '[dry-run] launchd: launchctl bootout gui/%s -- "%s"\n' "$uid_num" "$plist"
+      printf '[dry-run] launchd: launchctl bootout gui/%s "%s"\n' "$uid_num" "$plist"
       printf '[dry-run] remove: rm -f -- "%s"\n' "$plist"
     else
+      if [ -L "$plist" ]; then
+        echo "ERROR: refusing to remove symlink LaunchAgent: ${plist}" >&2
+        exit 1
+      fi
       if command -v launchctl >/dev/null 2>&1; then
         launchctl bootout "gui/${uid_num}" "$plist" >/dev/null 2>&1 || true
       fi
@@ -313,76 +352,41 @@ unload_launch_agents() {
   done
 }
 
-remove_user_binary() {
-  local bin_path="$1"
-  if [ ! -e "$bin_path" ]; then
+stop_processes() {
+  local uid_num
+  uid_num="$(id -u)"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '[dry-run] process: pkill -TERM -u %s -x owo-maker (if running)\n' "$uid_num"
     return 0
   fi
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] remove binary: rm -f -- "%s"\n' "$bin_path"
+  if command -v pgrep >/dev/null 2>&1 && pgrep -u "$uid_num" -x owo-maker >/dev/null 2>&1; then
+    pkill -TERM -u "$uid_num" -x owo-maker >/dev/null 2>&1 || true
+    printf '[process] sent SIGTERM to owo-maker\n'
   else
-    rm -f -- "$bin_path"
-    printf '[binary] removed %s\n' "$bin_path"
+    printf '[process] no running owo-maker processes found\n'
   fi
 }
 
-check_system_binary() {
-  local bin_path="$1"
-  if [ ! -e "$bin_path" ] && [ ! -L "$bin_path" ]; then
-    return 0
-  fi
-  if [ -L "$bin_path" ]; then
-    local link_target
-    link_target="$(readlink -- "$bin_path" || true)"
-    case "$link_target" in
-      *Cellar/owo-maker/*)
-        printf '[homebrew] %s is managed by Homebrew (%s); run: brew uninstall owo-maker\n' "$bin_path" "$link_target"
-        return 0
-        ;;
-      *)
-        echo "ERROR: refusing to remove unexpected symlink binary: ${bin_path} -> ${link_target}" >&2
-        exit 1
-        ;;
-    esac
-  fi
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] remove binary: rm -f -- "%s"\n' "$bin_path"
-  else
-    rm -f -- "$bin_path"
-    printf '[binary] removed %s\n' "$bin_path"
-  fi
-}
+remove_path() {
+  local rm_flags="$1"
+  local target="$2"
+  local label="$3"
+  local log_absent="${4:-1}"
 
-remove_file_if_present() {
-  local target="$1"
-  local label="$2"
+  if [ -L "$target" ]; then
+    echo "ERROR: refusing to remove symlink target: ${target} (${label})" >&2
+    exit 1
+  fi
   if [ ! -e "$target" ]; then
-    if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ] && [ "$log_absent" -eq 1 ]; then
       printf '[dry-run] skip %s (absent): %s\n' "$label" "$target"
     fi
     return 0
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] remove %s: rm -f -- "%s"\n' "$label" "$target"
+    printf '[dry-run] remove %s: rm %s -- "%s"\n' "$label" "$rm_flags" "$target"
   else
-    rm -f -- "$target"
-    printf '[remove] removed %s: %s\n' "$label" "$target"
-  fi
-}
-
-remove_dir_if_present() {
-  local target="$1"
-  local label="$2"
-  if [ ! -e "$target" ]; then
-    if [ "$DRY_RUN" -eq 1 ]; then
-      printf '[dry-run] skip %s (absent): %s\n' "$label" "$target"
-    fi
-    return 0
-  fi
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] remove %s: rm -rf -- "%s"\n' "$label" "$target"
-  else
-    rm -rf -- "$target"
+    rm "$rm_flags" -- "$target"
     printf '[remove] removed %s: %s\n' "$label" "$target"
   fi
 }
@@ -407,23 +411,30 @@ if [ "$PURGE_DATA" -eq 1 ]; then
   run_keychain_crypto_shred
 fi
 
-# Tier-1: Stop processes, unload LaunchAgents, remove binaries, socket, and caches.
-stop_processes
+# Tier-1: Unload LaunchAgents first (prevents KeepAlive respawn), stop processes,
+# remove binaries, socket, and caches.
 unload_launch_agents
-remove_user_binary "$HOME_BIN_LOCAL"
-remove_user_binary "$HOME_BIN_CARGO"
-if [ "${OWO_UNINSTALL_HOME_ONLY:-0}" != "1" ]; then
-  check_system_binary "/opt/homebrew/bin/owo-maker"
-  check_system_binary "/usr/local/bin/owo-maker"
+stop_processes
+remove_path -f "$HOME_BIN_LOCAL" "binary" 0
+remove_path -f "$HOME_BIN_CARGO" "binary" 0
+if [ "${#SYSTEM_BINS_HOMEBREW[@]}" -gt 0 ]; then
+  for hb in "${SYSTEM_BINS_HOMEBREW[@]}"; do
+    printf '[homebrew] %s is managed by Homebrew; run: brew uninstall owo-maker\n' "$hb"
+  done
 fi
-remove_file_if_present "$CONTROL_SOCK" "runtime socket"
-remove_dir_if_present "$CACHE_DIR_BUNDLE" "bundle cache"
-remove_dir_if_present "$CACHE_DIR_SHORT" "cache"
+if [ "${#SYSTEM_BINS_TO_REMOVE[@]}" -gt 0 ]; then
+  for bin_path in "${SYSTEM_BINS_TO_REMOVE[@]}"; do
+    remove_path -f "$bin_path" "binary" 0
+  done
+fi
+remove_path -f "$CONTROL_SOCK" "runtime socket" 1
+remove_path -rf "$CACHE_DIR_BUNDLE" "bundle cache" 1
+remove_path -rf "$CACHE_DIR_SHORT" "cache" 1
 
 if [ "$PURGE_DATA" -eq 1 ]; then
   # Tier-2 Step 2: Remove persistent runtime directory and config overlay.
-  remove_dir_if_present "$RUNTIME_MAKER_DIR" "runtime data dir"
-  remove_file_if_present "$CONFIG_FILE" "config file"
+  remove_path -rf "$RUNTIME_MAKER_DIR" "runtime data dir" 1
+  remove_path -f "$CONFIG_FILE" "config file" 1
   # Tier-2 Step 3: Reset TCC grants where applicable.
   run_tcc_reset
   if [ "$DRY_RUN" -eq 1 ]; then

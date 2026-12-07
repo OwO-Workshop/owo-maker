@@ -39,7 +39,7 @@ class OwoMaker < Formula
     assert_path_exists pkgshare/"uninstall.sh"
     assert_predicate pkgshare/"uninstall.sh", :executable?
     system "/bin/bash", "-n", pkgshare/"uninstall.sh"
-    assert_match "Tier-1 dry-run complete", shell_output("\"#{pkgshare}/uninstall.sh\" --dry-run")
+    assert_match "Tier-1 dry-run complete", shell_output("HOME=\"#{pkgshare}\" OWO_UNINSTALL_HOME_ONLY=1 \"#{pkgshare}/uninstall.sh\" --dry-run")
     assert_match "arm64", shell_output("file \"#{bin}/owo-maker\"")
     assert_match version.to_s, shell_output("\"#{bin}/owo-maker\" --version")
     assert_match "doctor", shell_output("\"#{bin}/owo-maker\" --help")

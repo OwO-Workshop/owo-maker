@@ -32,7 +32,7 @@ cleanup() {
     rm -rf -- "$WORK_DIR"
   fi
   if [ -z "${OWO_UNINSTALL_TEST_TMPDIR:-}" ] && [ -z "${RUNNER_TEMP:-}" ]; then
-    rmdir "${REPO_ROOT}/.uninstall-test-tmp" 2>/dev/null || true
+    rmdir -- "${REPO_ROOT}/.uninstall-test-tmp" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -66,7 +66,10 @@ cat > "${STUB_BIN}/security" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'security %s\n' "$*" >> "${STUB_LOG}"
-# Simulate finding one item on first call per service, then not found (exit 44).
+if [ -n "${STUB_SECURITY_FAIL_RC:-}" ]; then
+  exit "${STUB_SECURITY_FAIL_RC}"
+fi
+# Simulate finding one item on first call per service, then errSecItemNotFound (44).
 STATE_FILE="${STUB_STATE_DIR}/security_$(printf '%s' "$*" | tr -cs 'A-Za-z0-9' '_')"
 if [ ! -e "$STATE_FILE" ]; then
   : > "$STATE_FILE"
@@ -74,20 +77,17 @@ if [ ! -e "$STATE_FILE" ]; then
 fi
 exit 44
 EOF
+chmod 0755 "${STUB_BIN}/security"
 
-cat > "${STUB_BIN}/tccutil" <<'EOF'
+for tool in tccutil launchctl pkill; do
+  cat > "${STUB_BIN}/${tool}" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-printf 'tccutil %s\n' "$*" >> "${STUB_LOG}"
+printf '${tool} %s\n' "\$*" >> "\${STUB_LOG}"
 exit 0
 EOF
-
-cat > "${STUB_BIN}/launchctl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'launchctl %s\n' "$*" >> "${STUB_LOG}"
-exit 0
-EOF
+  chmod 0755 "${STUB_BIN}/${tool}"
+done
 
 cat > "${STUB_BIN}/pgrep" <<'EOF'
 #!/usr/bin/env bash
@@ -95,20 +95,20 @@ set -euo pipefail
 printf 'pgrep %s\n' "$*" >> "${STUB_LOG}"
 exit 1
 EOF
+chmod 0755 "${STUB_BIN}/pgrep"
 
-cat > "${STUB_BIN}/pkill" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-printf 'pkill %s\n' "$*" >> "${STUB_LOG}"
-exit 0
-EOF
-
-chmod 0755 \
-  "${STUB_BIN}/security" \
-  "${STUB_BIN}/tccutil" \
-  "${STUB_BIN}/launchctl" \
-  "${STUB_BIN}/pgrep" \
-  "${STUB_BIN}/pkill"
+run_uninstall() {
+  local home_dir="$1"
+  local log_file="$2"
+  local state_dir="$3"
+  shift 3
+  HOME="$home_dir" \
+  PATH="${STUB_BIN}:${PATH}" \
+  STUB_LOG="$log_file" \
+  STUB_STATE_DIR="$state_dir" \
+  OWO_UNINSTALL_HOME_ONLY=1 \
+  "$UNINSTALL_SCRIPT" "$@"
+}
 
 make_fake_home() {
   local dir="$1"
@@ -151,10 +151,12 @@ ok "scripts/uninstall.sh is executable, passes /bin/bash -n, and contains zero e
 
 echo "==> 2. Testing --help and unknown argument rejection"
 HELP_OUT="$("$UNINSTALL_SCRIPT" --help)"
-case "$HELP_OUT" in
-  *"--purge-data"*|*"--dry-run"*|*"--yes"*) ;;
-  *) fail "--help output missing expected flags" ;;
-esac
+for flag in --purge-data --dry-run --yes; do
+  case "$HELP_OUT" in
+    *"$flag"*) ;;
+    *) fail "--help output missing expected flag: ${flag}" ;;
+  esac
+done
 expect_fail "unknown flag --bogus" "$UNINSTALL_SCRIPT" --bogus
 ok "--help and unknown flag handling verified"
 
@@ -166,27 +168,13 @@ STUB_STATE_DIR="${WORK_DIR}/dry-state"
 mkdir -p -- "$STUB_STATE_DIR"
 : > "$STUB_LOG"
 
-DRY_OUT="$(
-  HOME="$DRY_HOME" \
-  PATH="${STUB_BIN}:${PATH}" \
-  STUB_LOG="$STUB_LOG" \
-  STUB_STATE_DIR="$STUB_STATE_DIR" \
-  OWO_UNINSTALL_HOME_ONLY=1 \
-  "$UNINSTALL_SCRIPT" --dry-run
-)"
+DRY_OUT="$(run_uninstall "$DRY_HOME" "$STUB_LOG" "$STUB_STATE_DIR" --dry-run)"
 case "$DRY_OUT" in
   *"[dry-run]"*) ;;
   *) fail "--dry-run output missing [dry-run] markers" ;;
 esac
 
-PURGE_DRY_OUT="$(
-  HOME="$DRY_HOME" \
-  PATH="${STUB_BIN}:${PATH}" \
-  STUB_LOG="$STUB_LOG" \
-  STUB_STATE_DIR="$STUB_STATE_DIR" \
-  OWO_UNINSTALL_HOME_ONLY=1 \
-  "$UNINSTALL_SCRIPT" --purge-data --dry-run
-)"
+PURGE_DRY_OUT="$(run_uninstall "$DRY_HOME" "$STUB_LOG" "$STUB_STATE_DIR" --purge-data --dry-run)"
 case "$PURGE_DRY_OUT" in
   *"keychain"*|*"Keychain"*) ;;
   *) fail "--purge-data --dry-run output missing keychain step" ;;
@@ -207,8 +195,7 @@ echo "==> 4. Testing non-interactive run without --yes fails closed"
 NONTTY_HOME="${WORK_DIR}/home-nontty"
 make_fake_home "$NONTTY_HOME"
 expect_fail "non-TTY live run without --yes" \
-  env HOME="$NONTTY_HOME" PATH="${STUB_BIN}:${PATH}" STUB_LOG="$STUB_LOG" STUB_STATE_DIR="$STUB_STATE_DIR" OWO_UNINSTALL_HOME_ONLY=1 \
-  "$UNINSTALL_SCRIPT" </dev/null
+  run_uninstall "$NONTTY_HOME" "$STUB_LOG" "$STUB_STATE_DIR" </dev/null
 [ -f "${NONTTY_HOME}/.local/bin/owo-maker" ] || fail "refused non-TTY run modified binary"
 
 echo "==> 5. Testing Tier-1 live uninstall (--yes) keeps user config and approvals intact"
@@ -219,12 +206,7 @@ T1_STATE="${WORK_DIR}/tier1-state"
 mkdir -p -- "$T1_STATE"
 : > "$T1_LOG"
 
-HOME="$T1_HOME" \
-PATH="${STUB_BIN}:${PATH}" \
-STUB_LOG="$T1_LOG" \
-STUB_STATE_DIR="$T1_STATE" \
-OWO_UNINSTALL_HOME_ONLY=1 \
-"$UNINSTALL_SCRIPT" --yes >/dev/null
+run_uninstall "$T1_HOME" "$T1_LOG" "$T1_STATE" --yes >/dev/null
 
 [ ! -e "${T1_HOME}/.local/bin/owo-maker" ] || fail "Tier-1 did not remove ~/.local/bin/owo-maker"
 [ ! -e "${T1_HOME}/.cargo/bin/owo-maker" ] || fail "Tier-1 did not remove ~/.cargo/bin/owo-maker"
@@ -254,12 +236,7 @@ T2_STATE="${WORK_DIR}/tier2-state"
 mkdir -p -- "$T2_STATE"
 : > "$T2_LOG"
 
-HOME="$T2_HOME" \
-PATH="${STUB_BIN}:${PATH}" \
-STUB_LOG="$T2_LOG" \
-STUB_STATE_DIR="$T2_STATE" \
-OWO_UNINSTALL_HOME_ONLY=1 \
-"$UNINSTALL_SCRIPT" --purge-data --yes >/dev/null
+run_uninstall "$T2_HOME" "$T2_LOG" "$T2_STATE" --purge-data --yes >/dev/null
 
 [ ! -e "${T2_HOME}/.local/bin/owo-maker" ] || fail "Tier-2 did not remove ~/.local/bin/owo-maker"
 [ ! -e "${T2_HOME}/Library/Application Support/owo/maker" ] || fail "Tier-2 did not remove ~/Library/Application Support/owo/maker"
@@ -280,56 +257,78 @@ case "$LAST_CMD" in
   "tccutil reset All com.owoworkshop.owo-maker") ;;
   *) fail "Tier-2 order violation: last external command was '${LAST_CMD}', expected 'tccutil reset All com.owoworkshop.owo-maker'" ;;
 esac
-ok "Tier-2 executed Keychain Crypto-Shred first, purged maker data+config, preserved siblings, and ran tccutil last"
+
+# Keychain non-44 error (e.g. exit 36 locked keychain) MUST fail closed before deleting data
+T2_FAIL_HOME="${WORK_DIR}/home-tier2-kc-fail"
+make_fake_home "$T2_FAIL_HOME"
+T2_FAIL_LOG="${WORK_DIR}/tier2-kc-fail.log"
+: > "$T2_FAIL_LOG"
+expect_fail "Tier-2 fails closed on Keychain error (exit 36)" \
+  env STUB_SECURITY_FAIL_RC=36 HOME="$T2_FAIL_HOME" PATH="${STUB_BIN}:${PATH}" STUB_LOG="$T2_FAIL_LOG" STUB_STATE_DIR="$T2_STATE" OWO_UNINSTALL_HOME_ONLY=1 \
+  "$UNINSTALL_SCRIPT" --purge-data --yes
+[ -f "${T2_FAIL_HOME}/.config/owo/maker.toml" ] || fail "failed Keychain Crypto-Shred still deleted maker.toml!"
+[ -d "${T2_FAIL_HOME}/Library/Application Support/owo/maker" ] || fail "failed Keychain Crypto-Shred still deleted maker dir!"
+ok "Tier-2 executed Keychain Crypto-Shred first, failed closed on Keychain error, purged maker data+config, preserved siblings, and ran tccutil last"
 
 echo "==> 7. Testing fail-closed path hygiene and symlink attack defenses"
-# 7a. Forbidden HOME values
+# 7a. Forbidden HOME and OWO_RUNTIME_DIR values
 expect_fail "HOME=/" env HOME="/" OWO_UNINSTALL_HOME_ONLY=1 "$UNINSTALL_SCRIPT" --dry-run
+expect_fail "HOME=///" env HOME="///" OWO_UNINSTALL_HOME_ONLY=1 "$UNINSTALL_SCRIPT" --dry-run
 expect_fail "HOME=/tmp/fake" env HOME="/tmp/fake" OWO_UNINSTALL_HOME_ONLY=1 "$UNINSTALL_SCRIPT" --dry-run
 expect_fail "HOME with .. traversal" env HOME="${WORK_DIR}/../escape" OWO_UNINSTALL_HOME_ONLY=1 "$UNINSTALL_SCRIPT" --dry-run
+expect_fail "OWO_RUNTIME_DIR=///" env HOME="$T1_HOME" OWO_RUNTIME_DIR="///" OWO_UNINSTALL_HOME_ONLY=1 "$UNINSTALL_SCRIPT" --dry-run
 expect_fail "OWO_RUNTIME_DIR with .. traversal" env HOME="$T1_HOME" OWO_RUNTIME_DIR="${WORK_DIR}/../escape" OWO_UNINSTALL_HOME_ONLY=1 "$UNINSTALL_SCRIPT" --dry-run
 expect_fail "OWO_RUNTIME_DIR under /tmp" env HOME="$T1_HOME" OWO_RUNTIME_DIR="/tmp/owo-bad" OWO_UNINSTALL_HOME_ONLY=1 "$UNINSTALL_SCRIPT" --dry-run
 
-# 7b. Symlinked ~/.config/owo pointing outside HOME
+# 7b. Trailing-slash symlink bypass on HOME and OWO_RUNTIME_DIR
 SYM_VICTIM="${WORK_DIR}/victim"
-mkdir -p -- "$SYM_VICTIM"
+mkdir -p -- "${SYM_VICTIM}/maker"
 printf 'precious\n' > "${SYM_VICTIM}/maker.toml"
+printf 'precious\n' > "${SYM_VICTIM}/maker/state.txt"
+ln -s -- "$SYM_VICTIM" "${WORK_DIR}/sym-root"
+
+expect_fail "symlinked HOME with trailing slash" \
+  run_uninstall "${WORK_DIR}/sym-root/" "$STUB_LOG" "$STUB_STATE_DIR" --purge-data --yes
+expect_fail "symlinked OWO_RUNTIME_DIR with trailing slash" \
+  env OWO_RUNTIME_DIR="${WORK_DIR}/sym-root/" HOME="$T1_HOME" PATH="${STUB_BIN}:${PATH}" STUB_LOG="$STUB_LOG" STUB_STATE_DIR="$STUB_STATE_DIR" OWO_UNINSTALL_HOME_ONLY=1 \
+  "$UNINSTALL_SCRIPT" --purge-data --yes
+expect_fail "OWO_RUNTIME_DIR with symlinked ancestor" \
+  env OWO_RUNTIME_DIR="${WORK_DIR}/sym-root/maker" HOME="$T1_HOME" PATH="${STUB_BIN}:${PATH}" STUB_LOG="$STUB_LOG" STUB_STATE_DIR="$STUB_STATE_DIR" OWO_UNINSTALL_HOME_ONLY=1 \
+  "$UNINSTALL_SCRIPT" --purge-data --yes
+[ -f "${SYM_VICTIM}/maker/state.txt" ] || fail "symlinked OWO_RUNTIME_DIR deleted victim!"
+
+# 7c. Symlinked ~/.config/owo pointing outside HOME
 SYM_HOME_A="${WORK_DIR}/home-sym-parent"
 mkdir -p -- "${SYM_HOME_A}/.config"
 ln -s -- "$SYM_VICTIM" "${SYM_HOME_A}/.config/owo"
 expect_fail "symlinked ~/.config/owo ancestor (--purge-data --dry-run)" \
-  env HOME="$SYM_HOME_A" PATH="${STUB_BIN}:${PATH}" STUB_LOG="$STUB_LOG" STUB_STATE_DIR="$STUB_STATE_DIR" OWO_UNINSTALL_HOME_ONLY=1 \
-  "$UNINSTALL_SCRIPT" --purge-data --dry-run
+  run_uninstall "$SYM_HOME_A" "$STUB_LOG" "$STUB_STATE_DIR" --purge-data --dry-run
 expect_fail "symlinked ~/.config/owo ancestor (--purge-data --yes)" \
-  env HOME="$SYM_HOME_A" PATH="${STUB_BIN}:${PATH}" STUB_LOG="$STUB_LOG" STUB_STATE_DIR="$STUB_STATE_DIR" OWO_UNINSTALL_HOME_ONLY=1 \
-  "$UNINSTALL_SCRIPT" --purge-data --yes
+  run_uninstall "$SYM_HOME_A" "$STUB_LOG" "$STUB_STATE_DIR" --purge-data --yes
 [ -f "${SYM_VICTIM}/maker.toml" ] || fail "symlinked parent attack deleted victim file!"
 
-# 7c. Symlinked target file ~/.config/owo/maker.toml
+# 7d. Symlinked target file ~/.config/owo/maker.toml
 SYM_HOME_B="${WORK_DIR}/home-sym-file"
 mkdir -p -- "${SYM_HOME_B}/.config/owo"
 ln -s -- "${SYM_VICTIM}/maker.toml" "${SYM_HOME_B}/.config/owo/maker.toml"
 expect_fail "symlinked maker.toml target (--purge-data --yes)" \
-  env HOME="$SYM_HOME_B" PATH="${STUB_BIN}:${PATH}" STUB_LOG="$STUB_LOG" STUB_STATE_DIR="$STUB_STATE_DIR" OWO_UNINSTALL_HOME_ONLY=1 \
-  "$UNINSTALL_SCRIPT" --purge-data --yes
+  run_uninstall "$SYM_HOME_B" "$STUB_LOG" "$STUB_STATE_DIR" --purge-data --yes
 [ -f "${SYM_VICTIM}/maker.toml" ] || fail "symlinked target file attack deleted victim file!"
 
-# 7d. Symlinked ~/Library/Application Support/owo/maker directory
+# 7e. Symlinked ~/Library/Application Support/owo/maker directory
 SYM_HOME_C="${WORK_DIR}/home-sym-dir"
 mkdir -p -- "${SYM_HOME_C}/Library/Application Support/owo"
 ln -s -- "$SYM_VICTIM" "${SYM_HOME_C}/Library/Application Support/owo/maker"
 expect_fail "symlinked Application Support/owo/maker dir (--purge-data --yes)" \
-  env HOME="$SYM_HOME_C" PATH="${STUB_BIN}:${PATH}" STUB_LOG="$STUB_LOG" STUB_STATE_DIR="$STUB_STATE_DIR" OWO_UNINSTALL_HOME_ONLY=1 \
-  "$UNINSTALL_SCRIPT" --purge-data --yes
+  run_uninstall "$SYM_HOME_C" "$STUB_LOG" "$STUB_STATE_DIR" --purge-data --yes
 [ -f "${SYM_VICTIM}/maker.toml" ] || fail "symlinked dir attack deleted victim dir!"
 
-# 7e. Symlinked ~/.local/bin/owo-maker binary
+# 7f. Symlinked ~/.local/bin/owo-maker binary
 SYM_HOME_D="${WORK_DIR}/home-sym-bin"
 mkdir -p -- "${SYM_HOME_D}/.local/bin"
 ln -s -- "${SYM_VICTIM}/maker.toml" "${SYM_HOME_D}/.local/bin/owo-maker"
 expect_fail "symlinked ~/.local/bin/owo-maker binary (--yes)" \
-  env HOME="$SYM_HOME_D" PATH="${STUB_BIN}:${PATH}" STUB_LOG="$STUB_LOG" STUB_STATE_DIR="$STUB_STATE_DIR" OWO_UNINSTALL_HOME_ONLY=1 \
-  "$UNINSTALL_SCRIPT" --yes
+  run_uninstall "$SYM_HOME_D" "$STUB_LOG" "$STUB_STATE_DIR" --yes
 [ -f "${SYM_VICTIM}/maker.toml" ] || fail "symlinked binary attack deleted victim file!"
 
 echo "==> ALL UNINSTALL SCRIPT TESTS PASSED"
