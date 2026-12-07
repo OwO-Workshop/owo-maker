@@ -87,14 +87,14 @@ fn peer_verification_checks_euid_and_local_peertoken_and_rejects_mismatch() -> R
     let mismatch = verify_peer_with_expected_uid(a.as_raw_fd(), creds.uid.wrapping_add(1));
     assert!(
         matches!(mismatch, Err(IpcError::PeerUidMismatch { .. })),
-        "expected PeerUidMismatch, got {mismatch:?}"
+        "expected PeerUidMismatch"
     );
 
     // Invalid fd MUST fail closed with PeerVerification.
     let invalid = verify_peer(-1);
     assert!(
         matches!(invalid, Err(IpcError::PeerVerification(_))),
-        "expected PeerVerification on invalid fd, got {invalid:?}"
+        "expected PeerVerification on invalid fd"
     );
 
     Ok(())
