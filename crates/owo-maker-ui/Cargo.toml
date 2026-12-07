@@ -1,0 +1,13 @@
+[package]
+name = "owo-maker-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-network compile-time embedded local WebView bundle for owo ui maker and OwO Mux --surface maker."
+
+[lints]
+workspace = true
+
+[dependencies]

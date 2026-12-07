@@ -172,6 +172,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-maker-ui"
+version = "0.1.0"
+
+[[package]]
 name = "owo-mcad-bridge"
 version = "0.1.0"
 dependencies = [

@@ -1,9 +1,11 @@
 //! Pillar 5 `owo_maker_*` Service RPC v1 implementation: canonical tool catalog,
 //! live fail-closed `mcp-policy.toml` enforcement, and Micro-Approval Card staging.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use owo_cad_mcp::{
     CadToolBackend, DispatchOutcome, ServerConfig, dispatch_tool_call, tool_definitions_json,
@@ -11,6 +13,7 @@ use owo_cad_mcp::{
 };
 use owo_fab_pack::{DfmCheckRequest, DfmMetrics, DfmProfile, run_dfm_check};
 use owo_maker_config::{MakerConfig, MakerConfigError, load_from_path, save_to_path};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::approvals::{ApprovalAction, ApprovalDecision, ApprovalStatus, ApprovalStore};
@@ -103,11 +106,30 @@ impl MakerServiceConfig {
     }
 }
 
+/// Maximum number of recent MCAD/ECAD/DFM/render runs retained in memory for `owo ui maker`.
+pub const MAX_RECENT_RUNS: usize = 32;
+
+/// Recorded summary of a recent MCAD, ECAD, DFM, or Blender render run exposed via `owo_maker_runs_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecord {
+    /// Canonical `owo_maker_*` wire tool name.
+    pub wire_tool: String,
+    /// Domain category (`mcad`, `ecad`, `dfm`, `render`).
+    pub category: String,
+    /// Outcome status (`ok`, `error`, `pending_approval`).
+    pub status: String,
+    /// Concise plain-English summary for UI display.
+    pub summary: String,
+    /// UNIX timestamp in seconds when the run finished.
+    pub timestamp_unix: u64,
+}
+
 /// Core Pillar 5 OwO Maker service implementing Service RPC v1 and standalone MCP dispatch.
 pub struct MakerService<B: CadToolBackend> {
     backend: B,
     config: MakerServiceConfig,
     approvals: ApprovalStore,
+    recent_runs: Mutex<VecDeque<RunRecord>>,
     started_at: Instant,
 }
 
@@ -120,6 +142,7 @@ impl<B: CadToolBackend> MakerService<B> {
             backend,
             config,
             approvals,
+            recent_runs: Mutex::new(VecDeque::new()),
             started_at: Instant::now(),
         }
     }
@@ -135,6 +158,7 @@ impl<B: CadToolBackend> MakerService<B> {
             backend,
             config,
             approvals,
+            recent_runs: Mutex::new(VecDeque::new()),
             started_at: Instant::now(),
         }
     }
@@ -217,6 +241,7 @@ impl<B: CadToolBackend> MakerService<B> {
             "owo_maker_config_propose" => self.handle_config_propose(arguments, policy.tier),
             "owo_maker_approvals_list" => self.handle_approvals_list(arguments),
             "owo_maker_dfm_check" => self.handle_dfm_check(arguments),
+            "owo_maker_runs_list" => self.handle_runs_list(arguments),
             _ => self.handle_cad_tool(wire_name, arguments, policy.tier),
         }
     }
@@ -286,19 +311,36 @@ impl<B: CadToolBackend> MakerService<B> {
                 }
                 let server_cfg = ServerConfig::new(self.config.workspace_root.clone(), false);
                 match dispatch_tool_call(&self.backend, &server_cfg, internal_tool, arguments) {
-                    DispatchOutcome::Success(payload) => Ok(json!({
-                        "status": "approved_and_applied",
-                        "approval_id": card.approval_id,
-                        "result": payload,
-                        "card": card,
-                    })),
-                    DispatchOutcome::DomainError(err) => Err(IpcError::Approval(format!(
-                        "approved tool '{internal_tool}' failed ({}): {}",
-                        err.error_code, err.message
-                    ))),
-                    DispatchOutcome::InvalidParams(msg) => Err(IpcError::Approval(format!(
-                        "approved tool '{internal_tool}' invalid params: {msg}"
-                    ))),
+                    DispatchOutcome::Success(payload) => {
+                        self.record_run(
+                            wire_tool,
+                            "ok",
+                            format!("{wire_tool} approved and applied"),
+                        );
+                        Ok(json!({
+                            "status": "approved_and_applied",
+                            "approval_id": card.approval_id,
+                            "result": payload,
+                            "card": card,
+                        }))
+                    }
+                    DispatchOutcome::DomainError(err) => {
+                        self.record_run(
+                            wire_tool,
+                            "error",
+                            format!("{}: {}", err.error_code, err.message),
+                        );
+                        Err(IpcError::Approval(format!(
+                            "approved tool '{internal_tool}' failed ({}): {}",
+                            err.error_code, err.message
+                        )))
+                    }
+                    DispatchOutcome::InvalidParams(msg) => {
+                        self.record_run(wire_tool, "error", format!("invalid params: {msg}"));
+                        Err(IpcError::Approval(format!(
+                            "approved tool '{internal_tool}' invalid params: {msg}"
+                        )))
+                    }
                 }
             }
         }
@@ -489,6 +531,47 @@ impl<B: CadToolBackend> MakerService<B> {
         }
     }
 
+    fn handle_runs_list(&self, arguments: &Value) -> ToolCallResult {
+        if let Err(err) = validate_against_schema(arguments, &empty_object_schema()) {
+            return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
+        }
+        // shortcut: in-memory per-process ring buffer; persist run history on disk once cross-CLI history is needed.
+        let guard = self
+            .recent_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let runs: Vec<RunRecord> = guard.iter().cloned().collect();
+        drop(guard);
+        ok_json_result(json!({
+            "count": runs.len(),
+            "runs": runs,
+        }))
+    }
+
+    fn record_run(&self, wire_name: &str, status: &str, summary: String) {
+        let Some(category) = run_category_for_tool(wire_name) else {
+            return;
+        };
+        let timestamp_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut guard = self
+            .recent_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard.len() >= MAX_RECENT_RUNS {
+            guard.pop_back();
+        }
+        guard.push_front(RunRecord {
+            wire_tool: wire_name.to_owned(),
+            category: category.to_owned(),
+            status: status.to_owned(),
+            summary,
+            timestamp_unix,
+        });
+    }
+
     fn handle_cad_tool(
         &self,
         wire_name: &str,
@@ -542,14 +625,21 @@ impl<B: CadToolBackend> MakerService<B> {
                         reason,
                     },
                 ) {
-                    Ok(card) => ok_json_result(json!({
-                        "status": "pending_approval",
-                        "approval_id": card.approval_id,
-                        "message": format!(
-                            "Pillar 5 Micro-Approval Card staged for '{wire_name}'; confirm in owo ui maker to apply"
-                        ),
-                        "card": card,
-                    })),
+                    Ok(card) => {
+                        self.record_run(
+                            wire_name,
+                            "pending_approval",
+                            format!("Staged Micro-Approval Card {}", card.approval_id),
+                        );
+                        ok_json_result(json!({
+                            "status": "pending_approval",
+                            "approval_id": card.approval_id,
+                            "message": format!(
+                                "Pillar 5 Micro-Approval Card staged for '{wire_name}'; confirm in owo ui maker to apply"
+                            ),
+                            "card": card,
+                        }))
+                    }
                     Err(err) => domain_error_result("APPROVAL_STAGE_FAILED", err.to_string()),
                 };
             }
@@ -560,9 +650,20 @@ impl<B: CadToolBackend> MakerService<B> {
             tier == PolicyTier::ReadOnly,
         );
         match dispatch_tool_call(&self.backend, &server_cfg, internal_name, arguments) {
-            DispatchOutcome::Success(payload) => ok_json_result(payload),
-            DispatchOutcome::DomainError(err) => domain_error_result(&err.error_code, err.message),
+            DispatchOutcome::Success(payload) => {
+                self.record_run(wire_name, "ok", format!("{wire_name} succeeded"));
+                ok_json_result(payload)
+            }
+            DispatchOutcome::DomainError(err) => {
+                self.record_run(
+                    wire_name,
+                    "error",
+                    format!("{}: {}", err.error_code, err.message),
+                );
+                domain_error_result(&err.error_code, err.message)
+            }
             DispatchOutcome::InvalidParams(msg) => {
+                self.record_run(wire_name, "error", format!("invalid params: {msg}"));
                 domain_error_result(ERROR_CODE_INVALID_PARAMS, msg)
             }
         }
@@ -651,6 +752,11 @@ impl<B: CadToolBackend> ServiceHandler for MakerService<B> {
                     .count()
             })
             .unwrap_or(0);
+        let recent_runs_count = self
+            .recent_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
         let status = if policy.tier == PolicyTier::Off {
             HealthStatus::Degraded
         } else {
@@ -665,6 +771,7 @@ impl<B: CadToolBackend> ServiceHandler for MakerService<B> {
                 "policy_tier": policy.tier.as_str(),
                 "fail_closed_reason": policy.fail_closed_reason,
                 "pending_approvals": pending_approvals,
+                "recent_runs_count": recent_runs_count,
                 "local_only": true,
                 "allow_cloud_upload": false,
                 "allow_unapproved_writes": false,
@@ -720,6 +827,7 @@ pub fn is_known_wire_tool(wire_name: &str) -> bool {
             | "owo_maker_config_propose"
             | "owo_maker_approvals_list"
             | "owo_maker_dfm_check"
+            | "owo_maker_runs_list"
     ) || wire_to_internal_tool(wire_name).is_some()
 }
 
@@ -734,7 +842,8 @@ pub fn tool_invocation_requires_write(wire_name: &str, arguments: &Value) -> boo
         | "owo_maker_blender_verify"
         | "owo_maker_config_get"
         | "owo_maker_approvals_list"
-        | "owo_maker_dfm_check" => false,
+        | "owo_maker_dfm_check"
+        | "owo_maker_runs_list" => false,
         "owo_maker_ecad_check_drc" => arguments
             .get("save_board")
             .and_then(Value::as_bool)
@@ -815,8 +924,30 @@ pub fn all_service_tool_defs(read_only: bool) -> Vec<ServiceToolDef> {
         read_only: true,
         destructive: false,
     });
+    defs.push(ServiceToolDef {
+        name: "owo_maker_runs_list".to_owned(),
+        description: "List recent local MCAD, ECAD, DFM, and Blender render runs (read-only)."
+            .to_owned(),
+        input_schema: empty_object_schema(),
+        read_only: true,
+        destructive: false,
+    });
 
     defs
+}
+
+fn run_category_for_tool(wire_name: &str) -> Option<&'static str> {
+    match wire_name {
+        "owo_maker_mcad_build" | "owo_maker_mcad_inspect" => Some("mcad"),
+        "owo_maker_ecad_inspect"
+        | "owo_maker_ecad_test_connections"
+        | "owo_maker_ecad_route"
+        | "owo_maker_ecad_check_drc"
+        | "owo_maker_ecad_export" => Some("ecad"),
+        "owo_maker_fab_pack_pcbway" | "owo_maker_fab_pack_bambu" => Some("dfm"),
+        "owo_maker_blender_verify" | "owo_maker_blender_render" => Some("render"),
+        _ => None,
+    }
 }
 
 fn empty_object_schema() -> Value {

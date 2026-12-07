@@ -32,9 +32,10 @@ pub use rpc::{
 };
 pub use service::{
     ERROR_CODE_INVALID_PARAMS, ERROR_CODE_POLICY_DENIED, ERROR_CODE_POLICY_OFF,
-    ERROR_CODE_READ_ONLY_MODE, ERROR_CODE_UNKNOWN_TOOL, MakerService, MakerServiceConfig,
-    SERVICE_NAME, WIRE_PREFIX, all_service_tool_defs, internal_to_wire_tool, is_known_wire_tool,
-    tool_invocation_requires_write, wire_to_internal_tool,
+    ERROR_CODE_READ_ONLY_MODE, ERROR_CODE_UNKNOWN_TOOL, MAX_RECENT_RUNS, MakerService,
+    MakerServiceConfig, RunRecord, SERVICE_NAME, WIRE_PREFIX, all_service_tool_defs,
+    internal_to_wire_tool, is_known_wire_tool, tool_invocation_requires_write,
+    wire_to_internal_tool,
 };
 pub use stdio::{
     DEFAULT_MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, run_maker_mcp_socket_bridge, run_maker_mcp_stdio,

@@ -1,8 +1,9 @@
 //! Zero-dependency CLI argument parser and dispatcher for `owo-maker`.
 
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use owo_cad_mcp::{
     CadToolBackend, DispatchOutcome, ServerConfig, ToolDomainError, dispatch_tool_call,
@@ -18,6 +19,11 @@ use owo_maker_ipc::{
     default_policy_path, run_maker_mcp_socket_bridge, run_maker_mcp_stdio, serve_rpc_connection,
 };
 use serde_json::{Map, Value, json};
+
+/// Canonical `owo ui` surface identifier for OwO Maker.
+const UI_SURFACE_ID: &str = "maker";
+/// Canonical client-side subpaths accepted by `owo-maker ui --path`.
+const UI_CANONICAL_SUBPATHS: [&str; 4] = ["health", "runs", "config", "approvals"];
 
 use crate::doctor::{
     BINARY_NAME, FreecadStatus, build_doctor_payload, probe_freecad, write_human_doctor,
@@ -48,6 +54,8 @@ pub enum HelpTopic {
     Mcp,
     /// `owo-maker serve` usage.
     Serve,
+    /// `owo-maker ui` usage.
+    Ui,
 }
 
 /// Parsed CLI command for `owo-maker`.
@@ -130,6 +138,19 @@ pub enum CliCommand {
         approvals_dir: Option<PathBuf>,
         /// Clamp policy to read-only (`--read-only`).
         read_only: bool,
+    },
+    /// Launch the local `owo ui maker` surface via `owo-control` (Mux `owo-ui://` or loopback fallback).
+    Ui {
+        /// Optional validated client-side subpath (`health`, `runs`, `config`, `approvals`).
+        subpath: Option<String>,
+        /// Force standalone loopback browser fallback (`--browser`).
+        browser: bool,
+        /// Return immediately once the surface is open (`--detach`).
+        detach: bool,
+        /// Emit machine-readable JSON launcher output (`--json`).
+        json_output: bool,
+        /// Print the loopback URL without launching a browser (`--no-open`).
+        no_open: bool,
     },
     /// Print CLI usage help for the requested topic.
     Help(HelpTopic),
@@ -231,8 +252,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "dfm" => parse_dfm_args(&args[1..]),
         "mcp" => parse_mcp_args(&args[1..]),
         "serve" => parse_serve_args(&args[1..]),
+        "ui" => parse_ui_args(&args[1..]),
         other => Err(format!(
-            "unknown subcommand '{other}'. Expected 'doctor', 'mcad', 'ecad', 'blender', 'dfm', 'mcp', or 'serve'"
+            "unknown subcommand '{other}'. Expected 'doctor', 'mcad', 'ecad', 'blender', 'dfm', 'mcp', 'serve', or 'ui'"
         )),
     }
 }
@@ -1003,6 +1025,74 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
     })
 }
 
+/// Parses `owo-maker ui [--path <subpath>] [--browser] [--detach] [--json] [--no-open]`.
+fn parse_ui_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut subpath: Option<String> = None;
+    let mut browser = false;
+    let mut detach = false;
+    let mut json_output = false;
+    let mut no_open = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--path" => {
+                let raw = take_flag_value(args, &mut idx, "--path", true)?;
+                if !UI_CANONICAL_SUBPATHS.contains(&raw) {
+                    return Err(format!(
+                        "invalid --path '{raw}' (expected one of 'health', 'runs', 'config', 'approvals')"
+                    ));
+                }
+                subpath = Some(raw.to_owned());
+            }
+            "--browser" => browser = true,
+            "--detach" => detach = true,
+            "--json" => json_output = true,
+            "--no-open" => no_open = true,
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Ui)),
+            other => return Err(format!("unknown flag '{other}' for ui")),
+        }
+        idx += 1;
+    }
+
+    Ok(CliCommand::Ui {
+        subpath,
+        browser,
+        detach,
+        json_output,
+        no_open,
+    })
+}
+
+/// Builds the exact argv array passed to `owo` for `owo ui maker[/<path>]` (zero shell interpolation).
+#[must_use]
+pub fn build_owo_ui_argv(
+    subpath: Option<&str>,
+    browser: bool,
+    detach: bool,
+    json_output: bool,
+    no_open: bool,
+) -> Vec<String> {
+    let target = match subpath {
+        Some(path) if !path.is_empty() => format!("{UI_SURFACE_ID}/{path}"),
+        _ => UI_SURFACE_ID.to_owned(),
+    };
+    let mut argv = vec!["ui".to_owned(), target];
+    if browser {
+        argv.push("--browser".to_owned());
+    }
+    if detach {
+        argv.push("--detach".to_owned());
+    }
+    if json_output {
+        argv.push("--json".to_owned());
+    }
+    if no_open {
+        argv.push("--no-open".to_owned());
+    }
+    argv
+}
+
 /// Executes the parsed CLI command using live FreeCAD probing and returns a POSIX exit code.
 pub fn run_cli<R: BufRead, W: Write, E: Write, B: CadToolBackend + Sync>(
     args: &[String],
@@ -1223,6 +1313,29 @@ where
                     }
                 }
             })
+        }
+        CliCommand::Ui {
+            subpath,
+            browser,
+            detach,
+            json_output,
+            no_open,
+        } => {
+            let argv = build_owo_ui_argv(subpath.as_deref(), browser, detach, json_output, no_open);
+            match Command::new("owo").args(&argv).status() {
+                Ok(status) => status.code().unwrap_or(1),
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    let _ = writeln!(
+                        err_writer,
+                        "error: `owo` launcher not found in PATH; install owo-control via `brew install OwO-Workshop/tap/owo` (product-private UI transports are forbidden)"
+                    );
+                    1
+                }
+                Err(err) => {
+                    let _ = writeln!(err_writer, "error: failed launching `owo ui maker`: {err}");
+                    1
+                }
+            }
         }
     }
 }
@@ -1727,6 +1840,7 @@ USAGE:\n  \
   owo-maker dfm <check|pcbway|bambu|gates> [options]\n  \
   owo-maker mcp [--workspace <dir>] [--policy <path>] [--profile <name>] [--socket <path>] [--read-only]\n  \
   owo-maker serve [--workspace <dir>] [--socket <path>] [--policy <path>] [--profile <name>] [--read-only]\n  \
+  owo-maker ui [--path <subpath>] [--browser] [--detach] [--json] [--no-open]\n  \
   owo-maker --help | --version\n"
         }
         HelpTopic::Doctor => {
@@ -1773,6 +1887,11 @@ USAGE:\n  \
             "owo-maker serve — Serve Pillar 5 owo_maker_* Service RPC v1 over 0600 AF_UNIX control.sock\n\n\
 USAGE:\n  \
   owo-maker serve [--workspace <dir>] [--socket <path>] [--policy <path>] [--profile <name>] [--config <path>] [--approvals-dir <dir>] [--read-only]\n"
+        }
+        HelpTopic::Ui => {
+            "owo-maker ui — Launch the local OwO Maker WebView via owo-control (OwO Mux owo-ui:// or loopback browser)\n\n\
+USAGE:\n  \
+  owo-maker ui [--path <health|runs|config|approvals>] [--browser] [--detach] [--json] [--no-open]\n"
         }
     }
 }
