@@ -59,7 +59,9 @@ echo "==> 1. Checking script syntax (/bin/bash -n)"
 for s in \
   "${REPO_ROOT}/scripts/audit-zero-network.sh" \
   "${REPO_ROOT}/scripts/package-release.sh" \
-  "${REPO_ROOT}/scripts/test-packaging.sh"; do
+  "${REPO_ROOT}/scripts/test-packaging.sh" \
+  "${REPO_ROOT}/scripts/uninstall.sh" \
+  "${REPO_ROOT}/scripts/test-uninstall.sh"; do
   [ -x "$s" ] || fail "missing or non-executable script: ${s}"
   /bin/bash -n "$s" || fail "bash -n failed: ${s}"
 done
@@ -149,7 +151,12 @@ tar -xzf "$TARBALL_PATH" -C "$EXTRACT_DIR"
 
 STAGED_DIR="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin"
 BIN_PATH="${STAGED_DIR}/owo-maker"
+UNINSTALL_PATH="${STAGED_DIR}/uninstall.sh"
 [ -x "$BIN_PATH" ] || fail "extracted binary missing or not executable: ${BIN_PATH}"
+[ -x "$UNINSTALL_PATH" ] || fail "extracted uninstall.sh missing or not executable: ${UNINSTALL_PATH}"
+/bin/bash -n "$UNINSTALL_PATH" || fail "extracted uninstall.sh failed /bin/bash -n"
+"$UNINSTALL_PATH" --dry-run >/dev/null || fail "extracted uninstall.sh --dry-run failed"
+"$UNINSTALL_PATH" --purge-data --dry-run >/dev/null || fail "extracted uninstall.sh --purge-data --dry-run failed"
 [ -f "${STAGED_DIR}/LICENSE" ] || fail "extracted LICENSE missing"
 [ -f "${STAGED_DIR}/README.md" ] || fail "extracted README.md missing"
 
@@ -196,6 +203,8 @@ grep -qE '^[[:space:]]*license[[:space:]]+"Apache-2\.0"[[:space:]]*$' "$RENDERED
   || fail "formula missing 'license \"Apache-2.0\"'"
 grep -Fq "https://github.com/OwO-Workshop/owo-maker/releases/download/v${VERSION}/${TARBALL_NAME}" "$RENDERED_FORMULA" \
   || fail "formula URL does not match canonical release tarball name"
+grep -qE '^[[:space:]]*pkgshare\.install[[:space:]]+"uninstall\.sh"[[:space:]]*$' "$RENDERED_FORMULA" \
+  || fail "formula missing 'pkgshare.install \"uninstall.sh\"'"
 
 # Zero forced sibling installs (owo-print, owo-mux, owo-speak, owo-macros, owo-hardware)
 if grep -E '^[[:space:]]*depends_on[[:space:]]+.*(owo-print|owo-mux|owo-speak|owo-macros|owo-hardware)' "$RENDERED_FORMULA"; then

@@ -114,3 +114,11 @@ jobs:
 
       - name: Run UI asset & CSP lint check
         run: ./scripts/lint-ui.sh
+
+      - name: Verify clean removal script (bash -n, dry-run & safety tests)
+        run: |
+          set -euo pipefail
+          /bin/bash -n scripts/uninstall.sh
+          ./scripts/uninstall.sh --dry-run
+          ./scripts/uninstall.sh --purge-data --dry-run
+          ./scripts/test-uninstall.sh
