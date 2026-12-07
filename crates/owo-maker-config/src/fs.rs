@@ -6,12 +6,12 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use owo_cad_fs::atomic_write_private;
 
 use crate::error::{MakerConfigError, MakerConfigResult};
-use crate::{MAX_CONFIG_TOML_BYTES, MakerConfig, default_config_path};
+use crate::{MAX_CONFIG_TOML_BYTES, MakerConfig, default_config_path, validate_safe_absolute_path};
 
 /// Full 12-bit POSIX permission mask (`setuid`/`setgid`/`sticky` + `rwx` for user/group/other).
 const POSIX_MODE_MASK: u32 = 0o7777;
@@ -56,41 +56,28 @@ pub fn save_default(config: &MakerConfig) -> MakerConfigResult<PathBuf> {
 
 /// Validates, serializes, and atomically writes `config` to `path` via a same-filesystem `0600`
 /// temporary file, `sync_all()`, and `rename(2)` inside a `0700` directory.
+///
+/// If the parent directory already exists, it must already be a real directory owned by the
+/// current EUID with strict `0700` permissions (no silent `chmod` on loose existing directories).
 pub fn save_to_path(path: &Path, config: &MakerConfig) -> MakerConfigResult<PathBuf> {
     let rendered = config.to_toml()?;
     let (parent_dir, file_name) = split_config_path(path)?;
+    match open_config_dir_nofollow(parent_dir, path) {
+        Ok(dir_fd) => verify_config_dir_fd(parent_dir, &dir_fd)?,
+        Err(MakerConfigError::NotFound { .. }) => {}
+        Err(err) => return Err(err),
+    }
     let committed = atomic_write_private(parent_dir, file_name, rendered.as_bytes())?;
     Ok(committed)
 }
 
 /// Validates `path` lexically and splits it into `(parent_dir, file_name)`.
 fn split_config_path(path: &Path) -> MakerConfigResult<(&Path, &OsStr)> {
+    validate_safe_absolute_path(path, "config path")?;
     let raw = path.as_os_str().as_encoded_bytes();
-    if raw.is_empty() {
-        return Err(MakerConfigError::UnsafePath {
-            reason: "config path must not be empty".to_owned(),
-        });
-    }
-    if raw.iter().any(|&b| b.is_ascii_control()) {
-        return Err(MakerConfigError::UnsafePath {
-            reason: "config path must not contain NUL or ASCII control bytes".to_owned(),
-        });
-    }
-    if let Some(utf8) = path.to_str()
-        && utf8.chars().any(char::is_control)
-    {
-        return Err(MakerConfigError::UnsafePath {
-            reason: "config path must not contain Unicode control characters".to_owned(),
-        });
-    }
     if raw.ends_with(b"/") {
         return Err(MakerConfigError::UnsafePath {
             reason: "config path must name a file, not a trailing-slash directory".to_owned(),
-        });
-    }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(MakerConfigError::UnsafePath {
-            reason: "config path must not contain `..` traversal components".to_owned(),
         });
     }
 

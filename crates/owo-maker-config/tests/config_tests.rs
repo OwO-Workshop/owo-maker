@@ -114,6 +114,20 @@ fn missing_or_wrong_schema_version_is_rejected() -> TestResult {
             ..
         })
     ));
+    for wrong_type in [
+        "schema_version = -1\n",
+        "schema_version = \"1\"\n",
+        "schema_version = 1.0\n",
+        "schema_version = true\n",
+    ] {
+        assert!(
+            matches!(
+                MakerConfig::from_toml(wrong_type),
+                Err(MakerConfigError::Parse { .. })
+            ),
+            "expected Parse error for wrong schema_version type:\n{wrong_type}"
+        );
+    }
     Ok(())
 }
 
@@ -207,6 +221,7 @@ fn proprietary_or_unknown_engines_are_rejected() -> TestResult {
 #[test]
 fn control_socket_path_validation_matches_schema_rules() -> TestResult {
     let max_ok = format!("/{}", "a".repeat(511));
+    let max_utf8_ok = format!("/{}", "é".repeat(511));
     for valid in [
         DEFAULT_CONTROL_SOCKET_PATH,
         "/a",
@@ -214,15 +229,21 @@ fn control_socket_path_validation_matches_schema_rules() -> TestResult {
         "/var/run/owo/maker/control.sock",
         "~/Library/Application Support/owo/maker/my..sock",
         max_ok.as_str(),
+        max_utf8_ok.as_str(),
     ] {
         validate_control_socket_path(valid)?;
     }
 
     let too_long = format!("/{}", "a".repeat(512));
+    let too_long_utf8 = format!("/{}", "é".repeat(512));
     let invalid_cases = [
         "",
         "/",
         "~/",
+        "/ ",
+        "~/ ",
+        "/..",
+        "~/..",
         "control.sock",
         "./control.sock",
         "../control.sock",
@@ -235,11 +256,14 @@ fn control_socket_path_validation_matches_schema_rules() -> TestResult {
         "/a/b/",
         "~/a/b/",
         "/a/b ",
+        "/a/b\t",
         "/a/\0b",
         "/a/\nb",
         "/a/\x1fb",
         "/a/\x7fb",
+        "/a/\u{0085}b",
         too_long.as_str(),
+        too_long_utf8.as_str(),
     ];
     for bad in invalid_cases {
         let res = validate_control_socket_path(bad);
@@ -278,7 +302,17 @@ fn schema_parity_matches_owo_spec_maker_schema_json() -> TestResult {
     let cfg_keys: BTreeSet<&str> = cfg_obj.keys().map(String::as_str).collect();
     assert_eq!(cfg_keys, schema_keys, "top-level keys drifted from schema");
 
-    // Verify top-level consts & defaults.
+    // Verify top-level required, additionalProperties, consts, bounds & defaults.
+    assert_eq!(schema["required"], serde_json::json!(["schema_version"]));
+    assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+    assert_eq!(
+        schema_props["control_socket_path"]["minLength"],
+        serde_json::json!(2)
+    );
+    assert_eq!(
+        schema_props["control_socket_path"]["maxLength"],
+        serde_json::json!(512)
+    );
     assert_eq!(
         schema_props["schema_version"]["const"],
         serde_json::json!(default_cfg.schema_version)
@@ -298,6 +332,11 @@ fn schema_parity_matches_owo_spec_maker_schema_json() -> TestResult {
 
     // Verify each subsection's keys, defaults, consts, and enums.
     for section in ["mcad", "ecad", "blender", "dfm"] {
+        assert_eq!(
+            schema_props[section]["additionalProperties"],
+            serde_json::json!(false),
+            "section `{section}` must forbid additionalProperties"
+        );
         let sec_schema = schema_props[section]["properties"]
             .as_object()
             .ok_or("section missing properties in schema")?;
@@ -434,8 +473,8 @@ fn load_rejects_insecure_dir_and_file_permissions() -> TestResult {
     let cfg_path = cfg_dir.join("maker.toml");
     save_to_path(&cfg_path, &MakerConfig::default())?;
 
-    // Reject group/world-readable and executable file modes.
-    for bad_file_mode in [0o644, 0o640, 0o604, 0o700] {
+    // Reject group/world-readable, executable, and setgid file modes.
+    for bad_file_mode in [0o644, 0o640, 0o604, 0o700, 0o2600] {
         fs::set_permissions(&cfg_path, Permissions::from_mode(bad_file_mode))?;
         assert!(
             matches!(
@@ -448,15 +487,28 @@ fn load_rejects_insecure_dir_and_file_permissions() -> TestResult {
     fs::set_permissions(&cfg_path, Permissions::from_mode(CONFIG_FILE_MODE))?;
     assert!(load_from_path(&cfg_path).is_ok());
 
-    // Reject group/world-accessible directory modes (0755, 0777).
-    for bad_dir_mode in [0o755, 0o750, 0o777] {
+    // Reject group/world-accessible and setgid directory modes (0755, 0750, 0777, 02700) on both
+    // load and save (without silently chmodding existing loose directories).
+    for bad_dir_mode in [0o755, 0o750, 0o777, 0o2700] {
         fs::set_permissions(&cfg_dir, Permissions::from_mode(bad_dir_mode))?;
         assert!(
             matches!(
                 load_from_path(&cfg_path),
                 Err(MakerConfigError::InsecurePermissions { .. })
             ),
-            "expected InsecurePermissions for dir mode {bad_dir_mode:#05o}"
+            "expected InsecurePermissions on load for dir mode {bad_dir_mode:#05o}"
+        );
+        assert!(
+            matches!(
+                save_to_path(&cfg_path, &MakerConfig::default()),
+                Err(MakerConfigError::InsecurePermissions { .. })
+            ),
+            "expected InsecurePermissions on save for dir mode {bad_dir_mode:#05o}"
+        );
+        assert_eq!(
+            fs::metadata(&cfg_dir)?.permissions().mode() & 0o7777,
+            bad_dir_mode,
+            "save_to_path must not silently chmod loose dir mode {bad_dir_mode:#05o}"
         );
     }
     fs::set_permissions(&cfg_dir, Permissions::from_mode(CONFIG_DIR_MODE))?;
@@ -520,6 +572,44 @@ fn oversized_and_non_utf8_config_files_fail_closed() -> TestResult {
     assert!(matches!(
         load_from_path(&bad_utf8_path),
         Err(MakerConfigError::Parse { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn load_and_save_reject_dot_segments_relative_paths_and_directories() -> TestResult {
+    let dir = test_staging_dir("maker-cfg-hygiene")?;
+    let cfg_dir = dir.path().join("cfg");
+    let cfg_path = cfg_dir.join("maker.toml");
+    save_to_path(&cfg_path, &MakerConfig::default())?;
+
+    let trailing_dot = PathBuf::from(format!("{}/.", cfg_path.display()));
+    assert!(matches!(
+        load_from_path(&trailing_dot),
+        Err(MakerConfigError::UnsafePath { .. })
+    ));
+    assert!(matches!(
+        save_to_path(&trailing_dot, &MakerConfig::default()),
+        Err(MakerConfigError::UnsafePath { .. })
+    ));
+
+    let relative = Path::new("relative/maker.toml");
+    assert!(matches!(
+        load_from_path(relative),
+        Err(MakerConfigError::UnsafePath { .. })
+    ));
+    assert!(matches!(
+        save_to_path(relative, &MakerConfig::default()),
+        Err(MakerConfigError::UnsafePath { .. })
+    ));
+
+    // Directory at the target config path is rejected as non-regular file.
+    let sub_dir = cfg_dir.join("not-a-file.toml");
+    fs::create_dir(&sub_dir)?;
+    fs::set_permissions(&sub_dir, Permissions::from_mode(CONFIG_DIR_MODE))?;
+    assert!(matches!(
+        load_from_path(&sub_dir),
+        Err(MakerConfigError::UnsafePath { .. })
     ));
     Ok(())
 }

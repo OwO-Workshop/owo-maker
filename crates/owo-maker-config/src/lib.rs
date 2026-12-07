@@ -8,7 +8,7 @@ mod error;
 mod fs;
 
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -234,16 +234,15 @@ impl MakerConfig {
     /// against `$HOME`.
     pub fn resolve_control_socket_path(&self) -> MakerConfigResult<PathBuf> {
         validate_control_socket_path(&self.control_socket_path)?;
-        if let Some(rest) = self.control_socket_path.strip_prefix("~/") {
-            let home = std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| MakerConfigError::UnsafePath {
-                    reason: "HOME is not set; cannot expand `~/` in control_socket_path".to_owned(),
-                })?;
-            let home_path = validate_base_dir(PathBuf::from(home), "HOME")?;
-            return Ok(home_path.join(rest));
+        if !self.control_socket_path.starts_with("~/") {
+            return Ok(PathBuf::from(&self.control_socket_path));
         }
-        Ok(PathBuf::from(&self.control_socket_path))
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| MakerConfigError::UnsafePath {
+                reason: "HOME is not set; cannot expand `~/` in control_socket_path".to_owned(),
+            })?;
+        self.resolve_control_socket_path_with_home(Path::new(&home))
     }
 
     /// Resolves [`Self::control_socket_path`] against an explicit `home` directory (for tests and
@@ -280,7 +279,7 @@ pub fn validate_control_socket_path(raw: &str) -> MakerConfigResult<()> {
             reason: "must start with `~/` or `/`".to_owned(),
         });
     }
-    if raw.bytes().any(|b| b <= 0x1f || b == 0x7f) || raw.chars().any(char::is_control) {
+    if raw.chars().any(char::is_control) {
         return Err(MakerConfigError::Validation {
             field: "control_socket_path",
             reason: "must not contain control characters".to_owned(),
@@ -335,8 +334,9 @@ where
         .join(MAKER_CONFIG_FILENAME))
 }
 
-/// Validates an absolute base directory path (no NUL/control chars, no `..`).
-fn validate_base_dir(path: PathBuf, label: &str) -> MakerConfigResult<PathBuf> {
+/// Validates an absolute path for lexical hygiene (non-empty, absolute, no NUL/control bytes,
+/// no `.` or `..` segments on raw `/` boundaries).
+pub(crate) fn validate_safe_absolute_path(path: &Path, label: &str) -> MakerConfigResult<()> {
     let raw = path.as_os_str().as_encoded_bytes();
     if raw.is_empty() || raw.iter().any(|&b| b.is_ascii_control()) {
         return Err(MakerConfigError::UnsafePath {
@@ -355,11 +355,20 @@ fn validate_base_dir(path: PathBuf, label: &str) -> MakerConfigResult<PathBuf> {
             reason: format!("{label} must be an absolute path"),
         });
     }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+    if raw
+        .split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
+    {
         return Err(MakerConfigError::UnsafePath {
-            reason: format!("{label} must not contain `..` traversal components"),
+            reason: format!("{label} must not contain `.` or `..` path segments"),
         });
     }
+    Ok(())
+}
+
+/// Validates an absolute base directory path (no NUL/control chars, no `.` or `..`).
+fn validate_base_dir(path: PathBuf, label: &str) -> MakerConfigResult<PathBuf> {
+    validate_safe_absolute_path(&path, label)?;
     Ok(path)
 }
 

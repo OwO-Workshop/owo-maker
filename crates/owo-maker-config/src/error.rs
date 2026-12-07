@@ -103,6 +103,10 @@ impl From<CadFsError> for MakerConfigError {
                 actual_bytes,
                 max_bytes,
             },
+            CadFsError::RandomFailed { reason } => Self::Io {
+                context: "generate temporary file entropy",
+                source: std::io::Error::other(reason),
+            },
             CadFsError::Io { context, source } => Self::Io { context, source },
             other => Self::UnsafePath {
                 reason: other.to_string(),
