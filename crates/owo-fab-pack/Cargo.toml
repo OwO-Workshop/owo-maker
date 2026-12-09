@@ -11,11 +11,11 @@ description = "Turnkey PCBWay (01-05) and Bambu Lab 3D print release packager wi
 workspace = true
 
 [dependencies]
-owo-blender-bridge = { version = "=0.1.0", path = "../owo-blender-bridge" }
-owo-cad-core = { version = "=0.1.0", path = "../owo-cad-core" }
-owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
-owo-kicad-compiler = { version = "=0.1.0", path = "../owo-kicad-compiler" }
-owo-mcad-bridge = { version = "=0.1.0", path = "../owo-mcad-bridge" }
+owo-blender-bridge = { version = "=0.2.0", path = "../owo-blender-bridge" }
+owo-cad-core = { version = "=0.2.0", path = "../owo-cad-core" }
+owo-cad-fs = { version = "=0.2.0", path = "../owo-cad-fs" }
+owo-kicad-compiler = { version = "=0.2.0", path = "../owo-kicad-compiler" }
+owo-mcad-bridge = { version = "=0.2.0", path = "../owo-mcad-bridge" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

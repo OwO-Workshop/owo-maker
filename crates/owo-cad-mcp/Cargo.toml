@@ -11,13 +11,13 @@ description = "Internal library crate providing the 12-tool CAD/ECAD/MCAD/Blende
 workspace = true
 
 [dependencies]
-owo-blender-bridge = { version = "=0.1.0", path = "../owo-blender-bridge" }
-owo-cad-core = { version = "=0.1.0", path = "../owo-cad-core" }
-owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
-owo-fab-pack = { version = "=0.1.0", path = "../owo-fab-pack" }
-owo-kicad-compiler = { version = "=0.1.0", path = "../owo-kicad-compiler" }
-owo-mcad-bridge = { version = "=0.1.0", path = "../owo-mcad-bridge" }
-owo-route = { version = "=0.1.0", path = "../owo-route" }
+owo-blender-bridge = { version = "=0.2.0", path = "../owo-blender-bridge" }
+owo-cad-core = { version = "=0.2.0", path = "../owo-cad-core" }
+owo-cad-fs = { version = "=0.2.0", path = "../owo-cad-fs" }
+owo-fab-pack = { version = "=0.2.0", path = "../owo-fab-pack" }
+owo-kicad-compiler = { version = "=0.2.0", path = "../owo-kicad-compiler" }
+owo-mcad-bridge = { version = "=0.2.0", path = "../owo-mcad-bridge" }
+owo-route = { version = "=0.2.0", path = "../owo-route" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

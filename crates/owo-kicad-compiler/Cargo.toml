@@ -11,10 +11,10 @@ description = "Serialized headless kicad-cli 10.x adapter, zone-refill witness e
 workspace = true
 
 [dependencies]
-owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
+owo-cad-fs = { version = "=0.2.0", path = "../owo-cad-fs" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-owo-cad-core = { version = "=0.1.0", path = "../owo-cad-core" }
+owo-cad-core = { version = "=0.2.0", path = "../owo-cad-core" }
