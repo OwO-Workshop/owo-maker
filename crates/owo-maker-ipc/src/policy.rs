@@ -257,8 +257,8 @@ struct RawPolicyFile {
     services: BTreeMap<String, toml::Table>,
     #[serde(default)]
     profiles: BTreeMap<String, RawProfilePolicy>,
-    #[serde(default)]
-    audit: Option<toml::Table>,
+    #[serde(default, rename = "audit")]
+    _audit: Option<toml::Table>,
 }
 
 #[derive(Deserialize)]
@@ -301,17 +301,16 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
     if !parsed.immutable_via_mcp {
         return Err("immutable_via_mcp must be true (hard invariant)".to_owned());
     }
-    let _ = parsed.audit.as_ref();
 
     let mut maker_tier = None;
-    for (service_id, table) in &parsed.services {
-        if !is_valid_identifier(service_id) {
+    for (service_id, mut table) in parsed.services {
+        if !is_valid_identifier(&service_id) {
             return Err(format!(
                 "invalid service name '{service_id}' in mcp-policy.toml"
             ));
         }
         if service_id == "maker" {
-            let maker: RawMakerServicePolicy = toml::Value::Table(table.clone())
+            let maker: RawMakerServicePolicy = toml::Value::Table(table)
                 .try_into()
                 .map_err(|err| format!("invalid services.maker policy: {err}"))?;
             if maker.allow_cloud_upload {
@@ -328,7 +327,7 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
             }
             maker_tier = Some(maker.mode);
         } else {
-            let mode_val = table.get("mode").cloned().ok_or_else(|| {
+            let mode_val = table.remove("mode").ok_or_else(|| {
                 format!("services.{service_id} missing required 'mode' field in mcp-policy.toml")
             })?;
             let _tier: PolicyTier = mode_val.try_into().map_err(|err| {
