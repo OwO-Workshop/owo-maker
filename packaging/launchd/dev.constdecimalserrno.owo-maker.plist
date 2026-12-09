@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  OwO Maker on-demand launchd LaunchAgent template (ADR-0014 / owo-ctl/v1).
+  Before loading, replace __HOME__ with the user's home directory and verify that
+  the resolved SockPathName is <= 103 bytes (macOS sockaddr_un.sun_path SUN_LEN limit);
+  if longer, substitute <getconf DARWIN_USER_TEMP_DIR>/owo/maker/control.sock.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.constdecimalserrno.owo-maker</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/owo-maker</string>
+    <string>serve</string>
+    <string>--launchd</string>
+    <string>--idle-timeout-secs</string>
+    <string>120</string>
+  </array>
+
+  <key>Sockets</key>
+  <dict>
+    <key>OwoMakerControlSocket</key>
+    <dict>
+      <key>SockFamily</key>
+      <string>Unix</string>
+      <key>SockType</key>
+      <string>Stream</string>
+      <key>SockPathMode</key>
+      <integer>384</integer>
+      <key>SockPathName</key>
+      <string>__HOME__/Library/Application Support/owo/maker/control.sock</string>
+    </dict>
+  </dict>
+
+  <key>KeepAlive</key>
+  <false/>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Standard</string>
+  <key>ExitTimeOut</key>
+  <integer>5</integer>
+  <key>ThrottleInterval</key>
+  <integer>1</integer>
+</dict>
+</plist>

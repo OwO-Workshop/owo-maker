@@ -4,20 +4,23 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use owo_cad_mcp::{
     CadToolBackend, DispatchOutcome, ServerConfig, dispatch_tool_call, tool_definitions_json,
     validate_against_schema,
 };
-use owo_fab_pack::{DfmCheckRequest, DfmMetrics, DfmProfile, run_dfm_check};
+use owo_ctl::MAX_EVENT_PAYLOAD_BYTES;
+use owo_fab_pack::{DfmCheckRequest, DfmMetrics, DfmProfile, ReleaseMode, run_dfm_check};
 use owo_maker_config::{MakerConfig, MakerConfigError, load_from_path, save_to_path};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::approvals::{ApprovalAction, ApprovalDecision, ApprovalStatus, ApprovalStore};
+use crate::doctor::{BINARY_NAME, FreecadStatus, build_doctor_payload, probe_freecad};
 use crate::error::IpcError;
+use crate::gates::run_dfm_gates_report;
 use crate::peer::PeerCredentials;
 use crate::policy::{LoadedPolicy, PolicyTier, load_maker_policy};
 use crate::rpc::{
@@ -49,6 +52,35 @@ pub const ERROR_CODE_INVALID_PARAMS: &str = "INVALID_PARAMS";
 /// File extensions treated as frozen baseline CAD/ECAD sources requiring human approval before overwrite.
 const FROZEN_BASELINE_EXTENSIONS: [&str; 5] =
     ["step", "stp", "kicad_pcb", "kicad_sch", "kicad_pro"];
+
+/// Static mapping between canonical `maker.<action>` command names and `owo_maker_*` wire tool names.
+pub const MAKER_COMMAND_MAPPINGS: [(&str, &str); 22] = [
+    ("maker.version", "owo_maker_version"),
+    ("maker.health", "owo_maker_health"),
+    ("maker.doctor", "owo_maker_doctor"),
+    ("maker.status", "owo_maker_status"),
+    ("maker.mcad_build", "owo_maker_mcad_build"),
+    ("maker.mcad_inspect", "owo_maker_mcad_inspect"),
+    ("maker.mcad_clash", "owo_maker_mcad_clash"),
+    ("maker.ecad_inspect", "owo_maker_ecad_inspect"),
+    (
+        "maker.ecad_test_connections",
+        "owo_maker_ecad_test_connections",
+    ),
+    ("maker.ecad_check_drc", "owo_maker_ecad_check_drc"),
+    ("maker.ecad_export", "owo_maker_ecad_export"),
+    ("maker.ecad_route", "owo_maker_ecad_route"),
+    ("maker.blender_verify", "owo_maker_blender_verify"),
+    ("maker.blender_render", "owo_maker_blender_render"),
+    ("maker.dfm_check", "owo_maker_dfm_check"),
+    ("maker.dfm_gates", "owo_maker_dfm_gates"),
+    ("maker.fab_pack_pcbway", "owo_maker_fab_pack_pcbway"),
+    ("maker.fab_pack_bambu", "owo_maker_fab_pack_bambu"),
+    ("maker.config_get", "owo_maker_config_get"),
+    ("maker.config_propose", "owo_maker_config_propose"),
+    ("maker.approvals_list", "owo_maker_approvals_list"),
+    ("maker.runs_list", "owo_maker_runs_list"),
+];
 
 /// Static mapping between canonical `owo_maker_*` wire names and underlying `owo-cad-mcp` tool names.
 const CAD_TOOL_MAPPINGS: [(&str, &str); 12] = [
@@ -124,12 +156,161 @@ pub struct RunRecord {
     pub timestamp_unix: u64,
 }
 
+/// Tracks currently executing long-running CAD/ECAD/Blender/DFM jobs so `update.readiness`
+/// and `update.prepare` report `busy` with a concise `busy_reason` instead of interrupting builds.
+#[derive(Debug, Default)]
+pub struct ActiveJobs {
+    active: Mutex<Vec<String>>,
+}
+
+/// RAII guard registering one active job in [`ActiveJobs`]; removes the job on drop.
+pub struct ActiveJobGuard {
+    tracker: Arc<ActiveJobs>,
+    label: String,
+}
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .tracker
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = guard.iter().position(|entry| entry == &self.label) {
+            guard.remove(pos);
+        }
+    }
+}
+
+impl ActiveJobs {
+    /// Creates an empty active-job tracker.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an active job and returns an RAII [`ActiveJobGuard`].
+    #[must_use]
+    pub fn begin(self: &Arc<Self>, label: impl Into<String>) -> ActiveJobGuard {
+        let label = label.into();
+        let mut guard = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.push(label.clone());
+        ActiveJobGuard {
+            tracker: Arc::clone(self),
+            label,
+        }
+    }
+
+    /// Returns the number of currently active long-running jobs.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    /// Returns `true` when at least one long-running job is currently executing.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.active_count() > 0
+    }
+
+    /// Returns a bounded (`<= 128` byte) `busy_reason` describing active jobs, or `None` when idle.
+    #[must_use]
+    pub fn busy_reason(&self) -> Option<String> {
+        let guard = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_empty() {
+            return None;
+        }
+        let mut reason = if guard.len() == 1 {
+            format!("running {}", guard[0])
+        } else {
+            format!("running {} (+{} more)", guard[0], guard.len() - 1)
+        };
+        if reason.len() > 128 {
+            let mut end = 128;
+            while end > 0 && !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            reason.truncate(end);
+        }
+        Some(reason)
+    }
+}
+
+/// Metadata-only run-state transition event emitted on `maker.run.state` (`<= 4_096` B, zero CAD blobs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakerRunStateEvent {
+    /// Canonical `owo_maker_*` wire tool name.
+    pub wire_tool: String,
+    /// Canonical `maker.<action>` command name.
+    pub command: String,
+    /// Domain category (`mcad`, `ecad`, `dfm`, `render`).
+    pub category: String,
+    /// Transition state (`running`, `ok`, `error`, `pending_approval`).
+    pub state: String,
+    /// Concise metadata-only summary (never raw CAD/STEP/GLB/KiCad blobs).
+    pub summary: String,
+    /// UNIX timestamp in seconds.
+    pub timestamp_unix: u64,
+}
+
+impl MakerRunStateEvent {
+    /// Serializes this event into a JSON object guaranteed to be strictly `<= 4_096` bytes.
+    #[must_use]
+    pub fn to_bounded_payload(&self) -> Map<String, Value> {
+        let mut summary = self.summary.clone();
+        if summary.len() > 512 {
+            let mut end = 512;
+            while end > 0 && !summary.is_char_boundary(end) {
+                end -= 1;
+            }
+            summary.truncate(end);
+        }
+        let mut map = Map::new();
+        map.insert(
+            "wire_tool".to_owned(),
+            Value::String(self.wire_tool.clone()),
+        );
+        map.insert("command".to_owned(), Value::String(self.command.clone()));
+        map.insert("category".to_owned(), Value::String(self.category.clone()));
+        map.insert("state".to_owned(), Value::String(self.state.clone()));
+        map.insert("summary".to_owned(), Value::String(summary));
+        map.insert(
+            "timestamp_unix".to_owned(),
+            Value::from(self.timestamp_unix),
+        );
+        if let Ok(encoded) = serde_json::to_vec(&map)
+            && encoded.len() > MAX_EVENT_PAYLOAD_BYTES
+        {
+            map.insert(
+                "summary".to_owned(),
+                Value::String("summary truncated to enforce 4 KiB event cap".to_owned()),
+            );
+        }
+        map
+    }
+}
+
+/// Callback sink receiving metadata-only [`MakerRunStateEvent`] transitions.
+pub type RunEventSink = Arc<dyn Fn(MakerRunStateEvent) + Send + Sync>;
+
 /// Core Pillar 5 OwO Maker service implementing Service RPC v1 and standalone MCP dispatch.
 pub struct MakerService<B: CadToolBackend> {
     backend: B,
     config: MakerServiceConfig,
     approvals: ApprovalStore,
     recent_runs: Mutex<VecDeque<RunRecord>>,
+    active_jobs: Arc<ActiveJobs>,
+    run_event_sink: Mutex<Option<RunEventSink>>,
+    freecad_probe: Arc<dyn Fn() -> FreecadStatus + Send + Sync>,
     started_at: Instant,
 }
 
@@ -138,13 +319,7 @@ impl<B: CadToolBackend> MakerService<B> {
     #[must_use]
     pub fn new(backend: B, config: MakerServiceConfig) -> Self {
         let approvals = ApprovalStore::new(config.approvals_dir.clone());
-        Self {
-            backend,
-            config,
-            approvals,
-            recent_runs: Mutex::new(VecDeque::new()),
-            started_at: Instant::now(),
-        }
+        Self::with_approvals(backend, config, approvals)
     }
 
     /// Creates a [`MakerService`] with a custom [`ApprovalStore`] (e.g. custom TTL in tests).
@@ -159,8 +334,42 @@ impl<B: CadToolBackend> MakerService<B> {
             config,
             approvals,
             recent_runs: Mutex::new(VecDeque::new()),
+            active_jobs: Arc::new(ActiveJobs::new()),
+            run_event_sink: Mutex::new(None),
+            freecad_probe: Arc::new(probe_freecad),
             started_at: Instant::now(),
         }
+    }
+
+    /// Replaces the FreeCAD probe function (useful for deterministic doctor tests).
+    #[must_use]
+    pub fn with_freecad_probe<F>(mut self, probe: F) -> Self
+    where
+        F: Fn() -> FreecadStatus + Send + Sync + 'static,
+    {
+        self.freecad_probe = Arc::new(probe);
+        self
+    }
+
+    /// Attaches an optional metadata-only event sink for `maker.run.state` transitions.
+    pub fn set_run_event_sink(&self, sink: Option<RunEventSink>) {
+        let mut guard = self
+            .run_event_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = sink;
+    }
+
+    /// Returns a shared handle to the active long-running jobs tracker.
+    #[must_use]
+    pub fn active_jobs(&self) -> Arc<ActiveJobs> {
+        Arc::clone(&self.active_jobs)
+    }
+
+    /// Returns the service uptime in seconds.
+    #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
     }
 
     /// Returns a reference to the backing Micro-Approval Card store.
@@ -203,6 +412,27 @@ impl<B: CadToolBackend> MakerService<B> {
 
     /// Executes a `tools/call` invocation under fail-closed policy enforcement and approval staging.
     pub fn invoke_tool(&self, wire_name: &str, arguments: &Value) -> ToolCallResult {
+        self.invoke_tool_inner(wire_name, arguments, false)
+    }
+
+    /// Executes a `tools/call` invocation where a single-use Pillar 5 `approval_token` was already
+    /// verified and consumed by the `owo-ctl/v1` transport layer. Still enforces `PolicyTier::Off`,
+    /// `PolicyTier::ReadOnly`, profile allow/deny lists, and schema validation fail-closed.
+    pub fn invoke_tool_with_consumed_approval(
+        &self,
+        wire_name: &str,
+        arguments: &Value,
+    ) -> ToolCallResult {
+        self.invoke_tool_inner(wire_name, arguments, true)
+    }
+
+    fn invoke_tool_inner(
+        &self,
+        raw_wire_name: &str,
+        arguments: &Value,
+        approval_verified: bool,
+    ) -> ToolCallResult {
+        let wire_name = normalize_wire_tool_alias(raw_wire_name);
         let policy = self.effective_policy();
         if policy.tier == PolicyTier::Off {
             let reason = policy
@@ -218,7 +448,7 @@ impl<B: CadToolBackend> MakerService<B> {
         if !is_known_wire_tool(wire_name) {
             return domain_error_result(
                 ERROR_CODE_UNKNOWN_TOOL,
-                format!("unknown OwO Maker tool '{wire_name}'"),
+                format!("unknown OwO Maker tool '{raw_wire_name}'"),
             );
         }
 
@@ -237,12 +467,19 @@ impl<B: CadToolBackend> MakerService<B> {
         }
 
         match wire_name {
+            "owo_maker_version" => self.handle_version(arguments),
+            "owo_maker_health" => self.handle_health_tool(arguments),
+            "owo_maker_doctor" => self.handle_doctor(arguments),
+            "owo_maker_dfm_gates" => self.handle_dfm_gates(arguments),
+            "owo_maker_mcad_clash" => self.handle_mcad_clash(arguments),
             "owo_maker_config_get" => self.handle_config_get(arguments),
-            "owo_maker_config_propose" => self.handle_config_propose(arguments, policy.tier),
+            "owo_maker_config_propose" => {
+                self.handle_config_propose(arguments, policy.tier, approval_verified)
+            }
             "owo_maker_approvals_list" => self.handle_approvals_list(arguments),
             "owo_maker_dfm_check" => self.handle_dfm_check(arguments),
             "owo_maker_runs_list" => self.handle_runs_list(arguments),
-            _ => self.handle_cad_tool(wire_name, arguments, policy.tier),
+            _ => self.handle_cad_tool(wire_name, arguments, policy.tier, approval_verified),
         }
     }
 
@@ -346,6 +583,122 @@ impl<B: CadToolBackend> MakerService<B> {
         }
     }
 
+    fn handle_version(&self, arguments: &Value) -> ToolCallResult {
+        if let Err(err) = validate_against_schema(arguments, &empty_object_schema()) {
+            return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
+        }
+        ok_json_result(json!({
+            "binary": BINARY_NAME,
+            "service": SERVICE_NAME,
+            "version": self.config.service_version,
+            "local_only": true,
+        }))
+    }
+
+    fn handle_health_tool(&self, arguments: &Value) -> ToolCallResult {
+        if let Err(err) = validate_against_schema(arguments, &empty_object_schema()) {
+            return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
+        }
+        let health = self.build_health_result();
+        match serde_json::to_value(&health) {
+            Ok(val) => ok_json_result(val),
+            Err(err) => domain_error_result("HEALTH_SERIALIZATION_FAILED", err.to_string()),
+        }
+    }
+
+    fn handle_doctor(&self, arguments: &Value) -> ToolCallResult {
+        if let Err(err) = validate_against_schema(arguments, &empty_object_schema()) {
+            return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
+        }
+        let server_cfg = ServerConfig::new(self.config.workspace_root.clone(), true);
+        match dispatch_tool_call(&self.backend, &server_cfg, "cad_status", &json!({})) {
+            DispatchOutcome::Success(cad_status) => {
+                let freecad = (self.freecad_probe)();
+                ok_json_result(build_doctor_payload(cad_status, &freecad))
+            }
+            DispatchOutcome::DomainError(err) => domain_error_result(&err.error_code, err.message),
+            DispatchOutcome::InvalidParams(msg) => {
+                domain_error_result(ERROR_CODE_INVALID_PARAMS, msg)
+            }
+        }
+    }
+
+    fn handle_dfm_gates(&self, arguments: &Value) -> ToolCallResult {
+        if let Err(err) = validate_against_schema(arguments, &dfm_gates_schema()) {
+            return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
+        }
+        let mode = match arguments.get("mode").and_then(Value::as_str) {
+            None | Some("prototype") => ReleaseMode::Prototype,
+            Some("production") => ReleaseMode::Production,
+            Some(other) => {
+                return domain_error_result(
+                    ERROR_CODE_INVALID_PARAMS,
+                    format!("invalid mode '{other}' (expected 'prototype' or 'production')"),
+                );
+            }
+        };
+        let gates_path = arguments
+            .get("gates_path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let _job = self.active_jobs.begin("maker.dfm_gates");
+        self.emit_run_event("owo_maker_dfm_gates", "running", "evaluating release gates");
+        let report = run_dfm_gates_report(&self.config.workspace_root, gates_path.as_deref(), mode);
+        if report.passed {
+            self.record_run(
+                "owo_maker_dfm_gates",
+                "ok",
+                format!("dfm gates passed ({})", report.mode_label),
+            );
+            ok_json_result(report.payload)
+        } else {
+            let reason = report
+                .error
+                .unwrap_or_else(|| "release gates evaluation failed".to_owned());
+            self.record_run("owo_maker_dfm_gates", "error", reason.clone());
+            domain_error_result("DFM_GATES_FAILED", reason)
+        }
+    }
+
+    fn handle_mcad_clash(&self, arguments: &Value) -> ToolCallResult {
+        if let Err(err) = validate_against_schema(arguments, &mcad_clash_schema()) {
+            return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
+        }
+        let _job = self.active_jobs.begin("maker.mcad_clash");
+        self.emit_run_event(
+            "owo_maker_mcad_clash",
+            "running",
+            "running MCAD interference check",
+        );
+        let server_cfg = ServerConfig::new(self.config.workspace_root.clone(), true);
+        match dispatch_tool_call(&self.backend, &server_cfg, "mcad_inspect", arguments) {
+            DispatchOutcome::Success(payload) => {
+                self.record_run(
+                    "owo_maker_mcad_clash",
+                    "ok",
+                    "owo_maker_mcad_clash succeeded".to_owned(),
+                );
+                ok_json_result(payload)
+            }
+            DispatchOutcome::DomainError(err) => {
+                self.record_run(
+                    "owo_maker_mcad_clash",
+                    "error",
+                    format!("{}: {}", err.error_code, err.message),
+                );
+                domain_error_result(&err.error_code, err.message)
+            }
+            DispatchOutcome::InvalidParams(msg) => {
+                self.record_run(
+                    "owo_maker_mcad_clash",
+                    "error",
+                    format!("invalid params: {msg}"),
+                );
+                domain_error_result(ERROR_CODE_INVALID_PARAMS, msg)
+            }
+        }
+    }
+
     fn handle_config_get(&self, arguments: &Value) -> ToolCallResult {
         if let Err(err) = validate_against_schema(arguments, &empty_object_schema()) {
             return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
@@ -368,7 +721,12 @@ impl<B: CadToolBackend> MakerService<B> {
         }
     }
 
-    fn handle_config_propose(&self, arguments: &Value, tier: PolicyTier) -> ToolCallResult {
+    fn handle_config_propose(
+        &self,
+        arguments: &Value,
+        tier: PolicyTier,
+        approval_verified: bool,
+    ) -> ToolCallResult {
         if tier == PolicyTier::ReadOnly {
             return domain_error_result(
                 ERROR_CODE_READ_ONLY_MODE,
@@ -408,6 +766,19 @@ impl<B: CadToolBackend> MakerService<B> {
                 );
             }
         };
+
+        if approval_verified {
+            return match save_to_path(&self.config.maker_config_path, &validated) {
+                Ok(saved) => ok_json_result(json!({
+                    "status": "approved_and_applied",
+                    "config_path": saved.display().to_string(),
+                })),
+                Err(err) => domain_error_result(
+                    "CONFIG_WRITE_FAILED",
+                    format!("failed committing approved maker.toml: {err}"),
+                ),
+            };
+        }
 
         let target = self.config.maker_config_path.display().to_string();
         match self.approvals.stage(
@@ -522,12 +893,28 @@ impl<B: CadToolBackend> MakerService<B> {
         request.metrics_path = metrics_path;
         request.metrics = metrics;
 
+        let _job = self.active_jobs.begin("maker.dfm_check");
+        self.emit_run_event(
+            "owo_maker_dfm_check",
+            "running",
+            "running offline DFM check",
+        );
         match run_dfm_check(&request) {
             Ok(report) => match serde_json::to_value(&report) {
-                Ok(payload) => ok_json_result(payload),
+                Ok(payload) => {
+                    self.record_run(
+                        "owo_maker_dfm_check",
+                        if report.passed { "ok" } else { "error" },
+                        format!("dfm check ({}) passed={}", report.profile, report.passed),
+                    );
+                    ok_json_result(payload)
+                }
                 Err(err) => domain_error_result("DFM_SERIALIZATION_FAILED", err.to_string()),
             },
-            Err(err) => domain_error_result("DFM_CHECK_FAILED", err.to_string()),
+            Err(err) => {
+                self.record_run("owo_maker_dfm_check", "error", err.to_string());
+                domain_error_result("DFM_CHECK_FAILED", err.to_string())
+            }
         }
     }
 
@@ -546,6 +933,35 @@ impl<B: CadToolBackend> MakerService<B> {
             "count": runs.len(),
             "runs": runs,
         }))
+    }
+
+    fn emit_run_event(&self, wire_name: &str, state: &str, summary: impl Into<String>) {
+        let Some(category) = run_category_for_tool(wire_name) else {
+            return;
+        };
+        let sink = self
+            .run_event_sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(sink) = sink else {
+            return;
+        };
+        let timestamp_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let command = wire_to_command_name(wire_name)
+            .unwrap_or("maker.status")
+            .to_owned();
+        sink(MakerRunStateEvent {
+            wire_tool: wire_name.to_owned(),
+            command,
+            category: category.to_owned(),
+            state: state.to_owned(),
+            summary: summary.into(),
+            timestamp_unix,
+        });
     }
 
     fn record_run(&self, wire_name: &str, status: &str, summary: String) {
@@ -567,9 +983,11 @@ impl<B: CadToolBackend> MakerService<B> {
             wire_tool: wire_name.to_owned(),
             category: category.to_owned(),
             status: status.to_owned(),
-            summary,
+            summary: summary.clone(),
             timestamp_unix,
         });
+        drop(guard);
+        self.emit_run_event(wire_name, status, summary);
     }
 
     fn handle_cad_tool(
@@ -577,6 +995,7 @@ impl<B: CadToolBackend> MakerService<B> {
         wire_name: &str,
         arguments: &Value,
         tier: PolicyTier,
+        approval_verified: bool,
     ) -> ToolCallResult {
         let Some(internal_name) = wire_to_internal_tool(wire_name) else {
             return domain_error_result(
@@ -609,7 +1028,11 @@ impl<B: CadToolBackend> MakerService<B> {
                 );
             }
 
-            let approval_reason = self.write_approval_reason(wire_name, arguments, tier);
+            let approval_reason = if approval_verified {
+                None
+            } else {
+                self.write_approval_reason(wire_name, arguments, tier)
+            };
             if let Some((reason, targets)) = approval_reason {
                 let preview =
                     serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "{}".to_owned());
@@ -644,6 +1067,12 @@ impl<B: CadToolBackend> MakerService<B> {
                 };
             }
         }
+
+        let _job = is_long_running_tool(wire_name).then(|| {
+            let label = wire_to_command_name(wire_name).unwrap_or(wire_name);
+            self.active_jobs.begin(label)
+        });
+        self.emit_run_event(wire_name, "running", format!("{wire_name} started"));
 
         let server_cfg = ServerConfig::new(
             self.config.workspace_root.clone(),
@@ -728,19 +1157,9 @@ impl<B: CadToolBackend> MakerService<B> {
         }
         hits
     }
-}
-
-impl<B: CadToolBackend> ServiceHandler for MakerService<B> {
-    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
-        Ok(PingResult {
-            ok: true,
-            service: SERVICE_NAME.to_owned(),
-            version: self.config.service_version.clone(),
-            pid: std::process::id(),
-        })
-    }
-
-    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+    /// Builds the structured health snapshot shared by `ServiceHandler::health` and `maker.health`.
+    #[must_use]
+    pub fn build_health_result(&self) -> HealthResult {
         let policy = self.effective_policy();
         let pending_approvals = self
             .approvals
@@ -757,12 +1176,14 @@ impl<B: CadToolBackend> ServiceHandler for MakerService<B> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len();
+        let active_jobs = self.active_jobs.active_count();
+        let busy_reason = self.active_jobs.busy_reason();
         let status = if policy.tier == PolicyTier::Off {
             HealthStatus::Degraded
         } else {
             HealthStatus::Ok
         };
-        Ok(HealthResult {
+        HealthResult {
             status,
             service: SERVICE_NAME.to_owned(),
             version: self.config.service_version.clone(),
@@ -772,11 +1193,28 @@ impl<B: CadToolBackend> ServiceHandler for MakerService<B> {
                 "fail_closed_reason": policy.fail_closed_reason,
                 "pending_approvals": pending_approvals,
                 "recent_runs_count": recent_runs_count,
+                "active_jobs": active_jobs,
+                "busy_reason": busy_reason,
                 "local_only": true,
                 "allow_cloud_upload": false,
                 "allow_unapproved_writes": false,
             }),
+        }
+    }
+}
+
+impl<B: CadToolBackend> ServiceHandler for MakerService<B> {
+    fn ping(&self, _peer: &PeerCredentials) -> Result<PingResult, IpcError> {
+        Ok(PingResult {
+            ok: true,
+            service: SERVICE_NAME.to_owned(),
+            version: self.config.service_version.clone(),
+            pid: std::process::id(),
         })
+    }
+
+    fn health(&self, _peer: &PeerCredentials) -> Result<HealthResult, IpcError> {
+        Ok(self.build_health_result())
     }
 
     fn describe(&self, _peer: &PeerCredentials) -> Result<ServiceDescribeResult, IpcError> {
@@ -802,12 +1240,38 @@ impl<B: CadToolBackend> ServiceHandler for MakerService<B> {
     }
 }
 
+/// Maps a canonical `maker.<action>` command name to its `owo_maker_*` wire tool name.
+#[must_use]
+pub fn command_to_wire_tool(command: &str) -> Option<&'static str> {
+    MAKER_COMMAND_MAPPINGS
+        .iter()
+        .find_map(|&(cmd, wire)| (cmd == command).then_some(wire))
+}
+
+/// Maps a canonical `owo_maker_*` wire tool name to its `maker.<action>` command name.
+#[must_use]
+pub fn wire_to_command_name(wire_name: &str) -> Option<&'static str> {
+    let normalized = normalize_wire_tool_alias(wire_name);
+    MAKER_COMMAND_MAPPINGS
+        .iter()
+        .find_map(|&(cmd, wire)| (wire == normalized).then_some(cmd))
+}
+
+/// Normalizes accepted legacy/spec wire aliases (`owo_maker_cad_status` -> `owo_maker_status`).
+fn normalize_wire_tool_alias(wire_name: &str) -> &str {
+    match wire_name {
+        "owo_maker_cad_status" => "owo_maker_status",
+        other => other,
+    }
+}
+
 /// Maps a canonical `owo_maker_*` wire tool name to its underlying `owo-cad-mcp` tool name.
 #[must_use]
 pub fn wire_to_internal_tool(wire_name: &str) -> Option<&'static str> {
+    let normalized = normalize_wire_tool_alias(wire_name);
     CAD_TOOL_MAPPINGS
         .iter()
-        .find_map(|&(wire, internal)| (wire == wire_name).then_some(internal))
+        .find_map(|&(wire, internal)| (wire == normalized).then_some(internal))
 }
 
 /// Maps an underlying `owo-cad-mcp` tool name to its canonical `owo_maker_*` wire name.
@@ -821,28 +1285,26 @@ pub fn internal_to_wire_tool(internal_name: &str) -> Option<&'static str> {
 /// Returns `true` when `wire_name` is a registered `owo_maker_*` tool.
 #[must_use]
 pub fn is_known_wire_tool(wire_name: &str) -> bool {
-    matches!(
-        wire_name,
-        "owo_maker_config_get"
-            | "owo_maker_config_propose"
-            | "owo_maker_approvals_list"
-            | "owo_maker_dfm_check"
-            | "owo_maker_runs_list"
-    ) || wire_to_internal_tool(wire_name).is_some()
+    wire_to_command_name(wire_name).is_some()
 }
 
 /// Returns `true` when invoking `wire_name` with `arguments` performs a write or mutation.
 #[must_use]
 pub fn tool_invocation_requires_write(wire_name: &str, arguments: &Value) -> bool {
-    match wire_name {
-        "owo_maker_status"
+    match normalize_wire_tool_alias(wire_name) {
+        "owo_maker_version"
+        | "owo_maker_health"
+        | "owo_maker_doctor"
+        | "owo_maker_status"
+        | "owo_maker_mcad_inspect"
+        | "owo_maker_mcad_clash"
         | "owo_maker_ecad_inspect"
         | "owo_maker_ecad_test_connections"
-        | "owo_maker_mcad_inspect"
         | "owo_maker_blender_verify"
+        | "owo_maker_dfm_check"
+        | "owo_maker_dfm_gates"
         | "owo_maker_config_get"
         | "owo_maker_approvals_list"
-        | "owo_maker_dfm_check"
         | "owo_maker_runs_list" => false,
         "owo_maker_ecad_check_drc" => arguments
             .get("save_board")
@@ -850,6 +1312,24 @@ pub fn tool_invocation_requires_write(wire_name: &str, arguments: &Value) -> boo
             .unwrap_or(false),
         _ => true,
     }
+}
+
+fn is_long_running_tool(wire_name: &str) -> bool {
+    matches!(
+        normalize_wire_tool_alias(wire_name),
+        "owo_maker_mcad_build"
+            | "owo_maker_mcad_inspect"
+            | "owo_maker_mcad_clash"
+            | "owo_maker_ecad_route"
+            | "owo_maker_ecad_check_drc"
+            | "owo_maker_ecad_export"
+            | "owo_maker_blender_verify"
+            | "owo_maker_blender_render"
+            | "owo_maker_dfm_check"
+            | "owo_maker_dfm_gates"
+            | "owo_maker_fab_pack_pcbway"
+            | "owo_maker_fab_pack_bambu"
+    )
 }
 
 /// Builds the full `owo_maker_*` Service RPC v1 tool catalog from `owo-cad-mcp` plus Pillar 5 tools.
@@ -891,6 +1371,45 @@ pub fn all_service_tool_defs(read_only: bool) -> Vec<ServiceToolDef> {
         });
     }
 
+    defs.push(ServiceToolDef {
+        name: "owo_maker_version".to_owned(),
+        description: "Return OwO Maker binary/service identity and version (read-only).".to_owned(),
+        input_schema: empty_object_schema(),
+        read_only: true,
+        destructive: false,
+    });
+    defs.push(ServiceToolDef {
+        name: "owo_maker_health".to_owned(),
+        description: "Return OwO Maker daemon health, policy tier, active jobs, and approval counts (read-only)."
+            .to_owned(),
+        input_schema: empty_object_schema(),
+        read_only: true,
+        destructive: false,
+    });
+    defs.push(ServiceToolDef {
+        name: "owo_maker_doctor".to_owned(),
+        description: "Probe local Apple Silicon FOSS toolchains (uv/build123d, kicad-cli, blender, optional FreeCAD) offline (read-only)."
+            .to_owned(),
+        input_schema: empty_object_schema(),
+        read_only: true,
+        destructive: false,
+    });
+    defs.push(ServiceToolDef {
+        name: "owo_maker_mcad_clash".to_owned(),
+        description: "Run read-only OpenCASCADE STEP-to-STEP interference and clash checks across two or more STEP files."
+            .to_owned(),
+        input_schema: mcad_clash_schema(),
+        read_only: true,
+        destructive: false,
+    });
+    defs.push(ServiceToolDef {
+        name: "owo_maker_dfm_gates".to_owned(),
+        description: "Evaluate declarative offline release-gates.toml under prototype or production mode (read-only)."
+            .to_owned(),
+        input_schema: dfm_gates_schema(),
+        read_only: true,
+        destructive: false,
+    });
     defs.push(ServiceToolDef {
         name: "owo_maker_config_get".to_owned(),
         description:
@@ -937,17 +1456,66 @@ pub fn all_service_tool_defs(read_only: bool) -> Vec<ServiceToolDef> {
 }
 
 fn run_category_for_tool(wire_name: &str) -> Option<&'static str> {
-    match wire_name {
-        "owo_maker_mcad_build" | "owo_maker_mcad_inspect" => Some("mcad"),
+    match normalize_wire_tool_alias(wire_name) {
+        "owo_maker_mcad_build" | "owo_maker_mcad_inspect" | "owo_maker_mcad_clash" => Some("mcad"),
         "owo_maker_ecad_inspect"
         | "owo_maker_ecad_test_connections"
         | "owo_maker_ecad_route"
         | "owo_maker_ecad_check_drc"
         | "owo_maker_ecad_export" => Some("ecad"),
-        "owo_maker_fab_pack_pcbway" | "owo_maker_fab_pack_bambu" => Some("dfm"),
+        "owo_maker_dfm_check"
+        | "owo_maker_dfm_gates"
+        | "owo_maker_fab_pack_pcbway"
+        | "owo_maker_fab_pack_bambu" => Some("dfm"),
         "owo_maker_blender_verify" | "owo_maker_blender_render" => Some("render"),
         _ => None,
     }
+}
+
+fn mcad_clash_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["clash_step_paths"],
+        "properties": {
+            "clash_step_paths": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 },
+                "minItems": 2,
+                "description": "Two or more workspace-relative or absolute STEP file paths to check for pairwise interference."
+            },
+            "tolerance_mm3": {
+                "type": "number",
+                "minimum": 0.0,
+                "description": "Optional minimum intersection volume in mm^3 treated as a clash."
+            },
+            "timeout_secs": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional bounded wall-clock timeout in seconds."
+            }
+        }
+    })
+}
+
+fn dfm_gates_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "gates_path": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024,
+                "description": "Optional path to release-gates.toml (defaults to workspace release-gates.toml)."
+            },
+            "mode": {
+                "type": "string",
+                "enum": ["prototype", "production"],
+                "description": "Release gate evaluation mode (defaults to prototype)."
+            }
+        }
+    })
 }
 
 fn empty_object_schema() -> Value {

@@ -238,6 +238,19 @@ impl UnixIpcListener {
         self.inner.path()
     }
 
+    /// Returns the underlying raw file descriptor for `owo_ctl::wait_ready` (`kqueue`).
+    #[must_use]
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.inner.as_raw_fd()
+    }
+
+    /// Toggles non-blocking mode on the listener socket.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> Result<(), IpcError> {
+        self.inner
+            .set_nonblocking(nonblocking)
+            .map_err(IpcError::from)
+    }
+
     /// Accepts one connection, sets `SO_NOSIGPIPE`, and verifies peer credentials via `owo-ctl`.
     pub fn accept_verified(&self) -> Result<(UnixStream, PeerCredentials), IpcError> {
         let (stream, peer) = self.inner.accept_verified()?;
