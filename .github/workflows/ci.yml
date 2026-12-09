@@ -143,7 +143,8 @@ jobs:
         run: |
           set -euo pipefail
           brew install --cask blender
+          # Run the 6 non-GPU Blender tests; virtualized macos-15 runners lack Metal GPU for Cycles/EEVEE renders.
           /Applications/Blender.app/Contents/MacOS/Blender \
             --background --factory-startup --offline-mode --disable-autoexec \
             -noaudio --python-exit-code 1 \
-            --python blender/common/test_headless_runner.py
+            --python-expr "import sys, unittest; sys.path.insert(0, 'blender/common'); import test_headless_runner as m; suite = unittest.TestSuite(m.UnifiedCadBridgeAndRunnerTests(t) for t in ('test_schema_validation_rejects_unknown_keys_and_invalid_sections', 'test_step_without_offline_converter_raises_cad_import_error', 'test_step_with_injected_offline_converter_succeeds', 'test_negative_non_manifold_thin_walls_and_overhang', 'test_negative_overlapping_bvh_and_obstructed_usbc_sweep', 'test_rotated_glb_contained_solid_collision_and_zero_orphan_datablocks')); res = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(0 if res.wasSuccessful() else 1)"
