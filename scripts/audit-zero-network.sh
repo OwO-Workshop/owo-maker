@@ -70,7 +70,7 @@ audit_binary() {
     while IFS= read -r lib; do
       [ -z "$lib" ] && continue
       case "$lib" in
-        /usr/lib/libSystem.B.dylib|/usr/lib/libiconv.2.dylib)
+        /usr/lib/libSystem.B.dylib|/usr/lib/libiconv.2.dylib|/usr/lib/libbsm.0.dylib|/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation|/System/Library/Frameworks/Security.framework/Versions/A/Security)
           ;;
         *)
           echo "FAIL: ${bin}: unexpected linked library (outside Zone B1 allowlist): ${lib}" >&2

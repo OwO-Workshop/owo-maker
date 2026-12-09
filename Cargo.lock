@@ -105,6 +105,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "owo-ctl"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "owo-fab-pack"
 version = "0.1.0"
 dependencies = [
@@ -163,6 +172,7 @@ dependencies = [
  "libc",
  "owo-cad-fs",
  "owo-cad-mcp",
+ "owo-ctl",
  "owo-fab-pack",
  "owo-maker-config",
  "serde",

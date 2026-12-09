@@ -100,3 +100,42 @@ pub enum IpcError {
     #[error("approval error: {0}")]
     Approval(String),
 }
+
+impl From<owo_ctl::CtlError> for IpcError {
+    fn from(err: owo_ctl::CtlError) -> Self {
+        match err {
+            owo_ctl::CtlError::InvalidPath { path, reason } => Self::InvalidPath { path, reason },
+            owo_ctl::CtlError::SymlinkRefused(path) => Self::SymlinkRefused(path),
+            owo_ctl::CtlError::InsecurePermissions {
+                path,
+                mode,
+                uid,
+                expected_uid,
+                reason,
+            } => Self::InsecurePermissions {
+                path,
+                mode,
+                uid,
+                expected_uid,
+                reason,
+            },
+            owo_ctl::CtlError::PeerUidMismatch {
+                peer_uid,
+                expected_uid,
+            } => Self::PeerUidMismatch {
+                peer_uid,
+                expected_uid,
+            },
+            owo_ctl::CtlError::PeerAuth(msg) | owo_ctl::CtlError::PtyAncestryDenied(msg) => {
+                Self::PeerVerification(msg)
+            }
+            owo_ctl::CtlError::FrameTooLarge { max, .. } => Self::FrameTooLarge { max_bytes: max },
+            owo_ctl::CtlError::LockPoisoned => Self::LockPoisoned,
+            owo_ctl::CtlError::Io { context, source } => Self::StreamIo(std::io::Error::new(
+                source.kind(),
+                format!("{context}: {source}"),
+            )),
+            other => Self::Protocol(other.to_string()),
+        }
+    }
+}
