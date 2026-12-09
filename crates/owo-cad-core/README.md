@@ -1,6 +1,6 @@
 # `owo-cad-core`
 
-Pure-Rust, zero-network, `#![forbid(unsafe_code)]` ECAD domain engine for the OwO CAD MCP workspace (`ADR-0015`).
+Pure-Rust, zero-network, `#![forbid(unsafe_code)]` ECAD domain engine for the OwO Maker workspace (`ADR-0015`).
 
 ## Responsibilities
 

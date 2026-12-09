@@ -281,7 +281,7 @@ impl DfmCheckRequest {
     }
 }
 
-/// Canonical structured report returned identically by `owo-maker dfm check --json`
+/// Canonical structured report returned identically by `owo maker dfm check --json`
 /// and the `owo_maker_dfm_check` MCP tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DfmCheckReport {

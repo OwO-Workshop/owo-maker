@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Turnkey PCBWay (01-05) and Bambu Lab 3D print release packager with Gate 1 hold enforcement, MPN/finish/CPL parity gates, and deterministic SHA-256 manifests for OwO CAD MCP."
+description = "Turnkey PCBWay (01-05) and Bambu Lab 3D print release packager with Gate 1 hold enforcement, MPN/finish/CPL parity gates, and deterministic SHA-256 manifests for OwO Maker."
 
 [lints]
 workspace = true

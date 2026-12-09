@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Serialized headless kicad-cli 10.x adapter, zone-refill witness enforcement, and deterministic PCBWay CAM normalizer for OwO CAD MCP."
+description = "Serialized headless kicad-cli 10.x adapter, zone-refill witness enforcement, and deterministic PCBWay CAM normalizer for OwO Maker."
 
 [lints]
 workspace = true

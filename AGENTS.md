@@ -22,7 +22,7 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter, policies, product
 - `crates/owo-kicad-compiler`: Headless `KiCad 10` (`kicad-cli`) runner for ERC/DRC, Jobsets, Gerbers, Excellon drills, BOM, CPL, and 3D PCB `.step` exports.
 - `crates/owo-blender-bridge`: Headless `Blender 5.2.1 LTS` Metal GPU runner for BVH clearance audits, 4K renders, and `.glb` Digital Twin exports.
 - `crates/owo-fab-pack`: Offline DFM rule engine and fabrication package verifier (PCBWay, JLCPCB, OSH Park, generic) with zero cloud uploads.
-- `crates/owo-route`: Local routing and pipeline orchestration helpers.
+- `crates/owo-route`: Deterministic pure-Rust 3-stage octilinear PCB router, `layout.lock.json` generator, and KiCad 10 emitter.
 - `crates/owo-cad-mcp`: Internal library crate providing the 12-tool CAD/ECAD/MCAD/Blender/PCBWay/Bambu schema registry and `LocalCadBackend` (no standalone binary).
 - `crates/owo-maker-config`: Strict `~/.config/owo/maker.toml` (`0600`) loader and schema validator enforcing `local_only = true` and `dfm.allow_cloud_upload = false`.
 - `crates/owo-maker-ipc`: Pillar 5 `owo_maker_*` Service RPC v1 (`control.sock`), `owo-ctl/v1` (`owod.sock`) daemon loop, fail-closed `mcp-policy.toml` loader, and Micro-Approval Card staging.
@@ -36,6 +36,10 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter, policies, product
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`
 - `cargo test --workspace --locked`
 - `cargo deny --locked check`
+- `./scripts/lint-ui.sh`
+- `./scripts/test-packaging.sh`
+- `./scripts/test-uninstall.sh`
+- `pytest python/tests/`
 
 ## Ticket Runbook
 

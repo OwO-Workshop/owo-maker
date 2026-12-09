@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Fail-closed atomic staging, path hygiene, and isolated subprocess primitives for OwO CAD MCP."
+description = "Fail-closed atomic staging, path hygiene, and isolated subprocess primitives for OwO Maker."
 
 [lints]
 workspace = true

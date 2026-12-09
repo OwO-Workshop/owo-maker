@@ -27,7 +27,7 @@ pub(crate) struct ToolAnnotations {
     pub destructive_hint: bool,
     /// Indicates whether repeated identical calls converge to identical results.
     pub idempotent_hint: bool,
-    /// Strictly `false` for all OwO CAD MCP tools (`ADR-0015` zero-network guarantee).
+    /// Strictly `false` for all OwO Maker MCP tools (`ADR-0015` zero-network guarantee).
     pub open_world_hint: bool,
 }
 
@@ -566,7 +566,7 @@ pub(crate) fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "blender_render",
-            description: "Run headless Blender 5.2 LTS macro QC PNG renders, OwO Studio GLB Digital Twin export, and mm-scaled STL handoffs.",
+            description: "Run headless Blender 5.2 LTS macro QC PNG renders, OwO Maker GLB Digital Twin export, and mm-scaled STL handoffs.",
             access_mode: ToolAccessMode::Write,
             input_schema: json!({
                 "type": "object",

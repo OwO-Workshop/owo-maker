@@ -1,6 +1,6 @@
 # `owo-cad-fs`
 
-Fail-closed filesystem staging, path hygiene, and isolated process-group subprocess execution primitives for `hardware/cad-mcp/` (`ADR-0015`).
+Fail-closed filesystem staging, path hygiene, and isolated process-group subprocess execution primitives for OwO Maker (`ADR-0015`).
 
 ## Responsibilities
 
