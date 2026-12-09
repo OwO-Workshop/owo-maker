@@ -1,6 +1,6 @@
 # `owo-route`
 
-Pure-Rust, zero-network, `#![forbid(unsafe_code)]` 3-stage octilinear PCB router and deterministic `layout.lock.json` generator for the OwO CAD MCP workspace (`ADR-0011`, `ADR-0012`, `ADR-0014`, `ADR-0015`).
+Pure-Rust, zero-network, `#![forbid(unsafe_code)]` 3-stage octilinear PCB router and deterministic `layout.lock.json` generator for the OwO Maker workspace (`ADR-0011`, `ADR-0012`, `ADR-0014`, `ADR-0015`).
 
 ## Responsibilities & Seams
 

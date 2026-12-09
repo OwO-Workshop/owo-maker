@@ -1,4 +1,4 @@
-//! Production [`CadToolBackend`] wiring all 12 MCP tools across the 7 offline `hardware/cad-mcp` crates.
+//! Production [`CadToolBackend`] wiring all 12 MCP tools across the 7 offline OwO Maker hardware crates.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -65,7 +65,7 @@ const MACOS_O_NOFOLLOW: i32 = 0x0100;
 /// macOS `O_NONBLOCK` open flag (`<sys/fcntl.h>`) preventing FIFO open hangs on the stdio thread.
 const MACOS_O_NONBLOCK: i32 = 0x0004;
 
-/// Production backend executing all 12 OwO CAD MCP tools locally with zero network I/O.
+/// Production backend executing all 12 OwO Maker MCP tools locally with zero network I/O.
 #[derive(Debug, Default, Clone)]
 pub struct LocalCadBackend;
 

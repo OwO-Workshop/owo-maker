@@ -21,7 +21,7 @@ Every tool sets `openWorldHint: false` and enforces recursive `additionalPropert
 | 7 | `mcad_build` | Write | `owo-mcad-bridge` | Build OwO Terminal or OwO Pad `build123d` single-body `.step`, `.stl`, and 2D CNC `.pdf` outputs |
 | 8 | `mcad_inspect` | Read | `owo-mcad-bridge` | Inspect a STEP B-Rep solid and/or run pairwise OpenCASCADE `.intersect()` clash checks |
 | 9 | `blender_verify` | Read | `owo-blender-bridge` | Run read-only headless Blender 5.2 datum checks, BVH collision matrix, USB-C plug sweeps, and `bmesh` manifold/wall audits |
-| 10 | `blender_render` | Write | `owo-blender-bridge` | Run headless Blender 5.2 macro QC PNG renders, OwO Studio `.glb` Digital Twin exports, and mm-scaled `.stl` handoffs |
+| 10 | `blender_render` | Write | `owo-blender-bridge` | Run headless Blender 5.2 macro QC PNG renders, OwO Maker `.glb` Digital Twin exports, and mm-scaled `.stl` handoffs |
 | 11 | `fab_pack_pcbway` | Write | `owo-fab-pack` | Enforce Gate 1 `#22`, ECAD pre-flight, MPN banlist, Black & Gold finish, 1:1 CPL parity, SHA-256 manifest, and `validate_pcbway_package.py` |
 | 12 | `fab_pack_bambu` | Write | `owo-fab-pack` | Run headless Blender printability gates, build a Bambu Lab `.3mf` + `.step` plate, optionally slice, and emit a SHA-256 manifest |
 

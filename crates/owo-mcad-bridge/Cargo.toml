@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Headless offline build123d / OpenCASCADE MCAD bridge and zero-GUI Bambu Lab .3mf plate builder for OwO CAD MCP."
+description = "Headless offline build123d / OpenCASCADE MCAD bridge and zero-GUI Bambu Lab .3mf plate builder for OwO Maker."
 
 [lints]
 workspace = true

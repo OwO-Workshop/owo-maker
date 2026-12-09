@@ -167,7 +167,7 @@ pub struct RenderSpec {
     pub exposure: Option<f64>,
 }
 
-/// Configuration for OwO Studio `.glb` Digital Twin and `components_manifest.json` export.
+/// Configuration for OwO Maker `.glb` Digital Twin and `components_manifest.json` export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlbExportSpec {
     /// Destination path for the binary `.glb` asset.
@@ -221,7 +221,7 @@ pub struct BlenderJobSpec {
     /// Headless macro QC PNG renders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renders: Vec<RenderSpec>,
-    /// Optional OwO Studio `.glb` + manifest export.
+    /// Optional OwO Maker `.glb` + manifest export.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub glb_export: Option<GlbExportSpec>,
     /// Optional mm-scaled STL handoff exports.
@@ -659,7 +659,7 @@ pub struct RenderReport {
     pub file_size_bytes: u64,
 }
 
-/// Metadata recorded for an OwO Studio `.glb` and optional manifest export.
+/// Metadata recorded for an OwO Maker `.glb` and optional manifest export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlbExportReport {
     /// Written `.glb` output path.
@@ -710,7 +710,7 @@ pub struct BlenderJobReport {
     pub mesh_audits: Vec<MeshAuditReport>,
     /// Rendered macro QC PNG metadata.
     pub renders: Vec<RenderReport>,
-    /// Optional OwO Studio `.glb` export metadata.
+    /// Optional OwO Maker `.glb` export metadata.
     pub glb_export: Option<GlbExportReport>,
     /// Exported mm-scaled STL handoff metadata.
     pub stl_exports: Vec<StlExportReport>,
