@@ -158,9 +158,22 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+MANIFEST_SRC="${REPO_ROOT}/packaging/components/maker.json"
+SCHEMA_SRC="${REPO_ROOT}/.owo-spec/schemas/v1/maker.schema.json"
+if [ ! -f "$MANIFEST_SRC" ]; then
+  echo "ERROR: component manifest not found: ${MANIFEST_SRC}" >&2
+  exit 1
+fi
+if [ ! -f "$SCHEMA_SRC" ]; then
+  echo "ERROR: synced config schema not found: ${SCHEMA_SRC}" >&2
+  exit 1
+fi
+
 STAGE_ROOT="${STAGE_WORK}/${ARCHIVE_STEM}"
-mkdir -p -- "${STAGE_ROOT}/libexec"
+mkdir -p -- "${STAGE_ROOT}/libexec" "${STAGE_ROOT}/share/owo/components/schemas"
 install -m 0755 -- "$BIN_PATH" "${STAGE_ROOT}/libexec/owo-maker"
+install -m 0644 -- "$MANIFEST_SRC" "${STAGE_ROOT}/share/owo/components/maker.json"
+install -m 0644 -- "$SCHEMA_SRC" "${STAGE_ROOT}/share/owo/components/schemas/maker.schema.json"
 install -m 0644 -- "${REPO_ROOT}/packaging/launchd/dev.constdecimalserrno.owo-maker.plist" "${STAGE_ROOT}/dev.constdecimalserrno.owo-maker.plist"
 install -m 0755 -- "${REPO_ROOT}/scripts/uninstall.sh" "${STAGE_ROOT}/uninstall.sh"
 install -m 0644 -- "${REPO_ROOT}/LICENSE" "${STAGE_ROOT}/LICENSE"
@@ -172,6 +185,8 @@ COPYFILE_DISABLE=1 tar -C "$STAGE_WORK" -czf "$TARBALL_TMP" \
   "${ARCHIVE_STEM}/README.md" \
   "${ARCHIVE_STEM}/dev.constdecimalserrno.owo-maker.plist" \
   "${ARCHIVE_STEM}/libexec/owo-maker" \
+  "${ARCHIVE_STEM}/share/owo/components/maker.json" \
+  "${ARCHIVE_STEM}/share/owo/components/schemas/maker.schema.json" \
   "${ARCHIVE_STEM}/uninstall.sh"
 
 chmod 0644 "$TARBALL_TMP"

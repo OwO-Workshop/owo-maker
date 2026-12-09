@@ -29,14 +29,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use owo_cad_mcp::CadToolBackend;
 use owo_ctl::{
     AbilityManifest, AuditToken, BackoffConfig, ClientIdentity, CommandInvokeParams,
-    CommandInvokeResult, CommandSpec, ConfigChangedParams, ConfigFile, CtlClient, CtlError,
-    DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec, FrameDecoder, HealthReportParams,
-    HelloParams, HubDrainingParams, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES,
-    MAX_INFLIGHT_REQUESTS, MAX_SUN_PATH_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy,
-    PeerRole, PollInterest, ReadinessState, ReconnectMachine, RegisterParams, RiskTier,
-    ServiceHealthStatus, SplitStream, SubsystemHealth, SurfaceKind, SurfaceSpec, ThemePreset,
-    ThemeSetParams, ThemeSetResult, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
-    UpdatePrepareResult, UpdateReadinessParams, encode_frame, is_valid_approval_id, wait_ready,
+    CommandInvokeResult, CommandSpec, ConfigChangedParams, CtlClient, CtlError, DirWatcher,
+    Envelope, ErrorCode, ErrorObject, EventSpec, FrameDecoder, HealthReportParams, HelloParams,
+    HubDrainingParams, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS,
+    MAX_SUN_PATH_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest,
+    ReadinessState, ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus, SplitStream,
+    SubsystemHealth, SurfaceSpec, ThemePreset, ThemeSetParams, ThemeSetResult, UpdateDrainParams,
+    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
+    encode_frame, is_valid_approval_id, wait_ready,
 };
 use owo_maker_config::load_from_path;
 use serde_json::{Map, Value, json};
@@ -125,33 +125,33 @@ pub fn build_maker_ability_manifest() -> AbilityManifest {
 
     let surfaces = vec![
         SurfaceSpec {
-            surface: SurfaceKind::Maker,
+            surface: "maker".to_owned(),
             path: None,
             title: "OwO Maker".to_owned(),
             description: "Local Apple Silicon MCAD, ECAD, Blender, and offline DFM workbench."
                 .to_owned(),
         },
         SurfaceSpec {
-            surface: SurfaceKind::Maker,
+            surface: "maker".to_owned(),
             path: Some("health".to_owned()),
             title: "Toolchain Health".to_owned(),
             description: "Offline toolchain doctor status and daemon readiness.".to_owned(),
         },
         SurfaceSpec {
-            surface: SurfaceKind::Maker,
+            surface: "maker".to_owned(),
             path: Some("runs".to_owned()),
             title: "Recent Runs".to_owned(),
             description: "Recent local MCAD, ECAD, DFM, and Blender render runs.".to_owned(),
         },
         SurfaceSpec {
-            surface: SurfaceKind::Maker,
+            surface: "maker".to_owned(),
             path: Some("config".to_owned()),
             title: "Maker Config".to_owned(),
             description: "Validated local ~/.config/owo/maker.toml viewer and proposal staging."
                 .to_owned(),
         },
         SurfaceSpec {
-            surface: SurfaceKind::Maker,
+            surface: "maker".to_owned(),
             path: Some("approvals".to_owned()),
             title: "Approvals".to_owned(),
             description: "Pillar 5 Micro-Approval Cards awaiting human 1-click confirmation."
@@ -1259,14 +1259,13 @@ where
             if let Ok(parsed) = serde_json::from_value::<ConfigChangedParams>(Value::Object(params))
                 && parsed.validate().is_ok()
             {
-                let file_key = config_file_name(parsed.file);
-                if parsed.file == ConfigFile::MakerToml {
+                if parsed.file == "maker.toml" {
                     let _ = state.reload_maker_config_if_changed(
                         &service.config().maker_config_path,
                         Some(&parsed.blake3),
                     );
                 } else {
-                    let _ = state.check_and_record_hash(file_key, &parsed.blake3);
+                    let _ = state.check_and_record_hash(&parsed.file, &parsed.blake3);
                 }
             }
             None
@@ -1687,21 +1686,6 @@ fn struct_to_map<T: serde::Serialize>(value: &T) -> Result<Map<String, Value>, C
         _ => Err(CtlError::InvalidFrame(
             "expected JSON object for owo-ctl payload".into(),
         )),
-    }
-}
-
-fn config_file_name(file: ConfigFile) -> &'static str {
-    match file {
-        ConfigFile::OwoToml => "owo.toml",
-        ConfigFile::MuxToml => "mux.toml",
-        ConfigFile::SpeakToml => "speak.toml",
-        ConfigFile::HardwareToml => "hardware.toml",
-        ConfigFile::MacrosToml => "macros.toml",
-        ConfigFile::PrintToml => "print.toml",
-        ConfigFile::MakerToml => "maker.toml",
-        ConfigFile::HarnessToml => "harness.toml",
-        ConfigFile::McpPolicyToml => "mcp-policy.toml",
-        _ => "unknown.toml",
     }
 }
 

@@ -151,10 +151,18 @@ tar -xzf "$TARBALL_PATH" -C "$EXTRACT_DIR"
 
 STAGED_DIR="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin"
 BIN_PATH="${STAGED_DIR}/libexec/owo-maker"
+MANIFEST_PATH="${STAGED_DIR}/share/owo/components/maker.json"
+STAGED_SCHEMA_PATH="${STAGED_DIR}/share/owo/components/schemas/maker.schema.json"
+SPEC_MANIFEST_SCHEMA="${REPO_ROOT}/.owo-spec/schemas/v1/component-manifest.schema.json"
+SPEC_MAKER_SCHEMA="${REPO_ROOT}/.owo-spec/schemas/v1/maker.schema.json"
 PLIST_PATH="${STAGED_DIR}/dev.constdecimalserrno.owo-maker.plist"
 UNINSTALL_PATH="${STAGED_DIR}/uninstall.sh"
 [ ! -e "${STAGED_DIR}/owo-maker" ] || fail "tarball must not place owo-maker at top level (expected libexec/owo-maker)"
 [ -x "$BIN_PATH" ] || fail "extracted daemon binary missing or not executable: ${BIN_PATH}"
+[ -f "$MANIFEST_PATH" ] || fail "extracted component manifest missing: ${MANIFEST_PATH}"
+[ -f "$STAGED_SCHEMA_PATH" ] || fail "extracted config schema missing: ${STAGED_SCHEMA_PATH}"
+[ -f "$SPEC_MANIFEST_SCHEMA" ] || fail "synced component-manifest schema missing: ${SPEC_MANIFEST_SCHEMA}"
+[ -f "$SPEC_MAKER_SCHEMA" ] || fail "synced maker schema missing: ${SPEC_MAKER_SCHEMA}"
 [ -f "$PLIST_PATH" ] || fail "extracted launchd plist missing: ${PLIST_PATH}"
 [ -x "$UNINSTALL_PATH" ] || fail "extracted uninstall.sh missing or not executable: ${UNINSTALL_PATH}"
 /bin/bash -n "$UNINSTALL_PATH" || fail "extracted uninstall.sh failed /bin/bash -n"
@@ -179,6 +187,112 @@ ok "extracted binary executes --version and --help cleanly"
 
 "${REPO_ROOT}/scripts/audit-zero-network.sh" "$BIN_PATH"
 ok "extracted release binary passed zero-network audit"
+
+echo "==> 4b. Validating packaged component manifest against .owo-spec schema and ADR-0014"
+python3 - "$SPEC_MANIFEST_SCHEMA" "$MANIFEST_PATH" "$SPEC_MAKER_SCHEMA" "$STAGED_DIR" <<'PY'
+import json
+import pathlib
+import re
+import sys
+
+schema_path, manifest_path, spec_maker_schema_path, staged_dir = (
+    pathlib.Path(p) for p in sys.argv[1:5]
+)
+
+schema = json.loads(schema_path.read_text(encoding="utf-8"))
+manifest_raw = manifest_path.read_text(encoding="utf-8")
+manifest = json.loads(manifest_raw)
+
+def resolve_ref(root, ref):
+    node = root
+    for part in ref[2:].split("/"):
+        node = node[part]
+    return node
+
+def anchor(pat):
+    return pat[:-1] + r"\Z" if pat.endswith("$") and not pat.endswith(r"\$") else pat
+
+def validate(root, sub, inst, path="$"):
+    if "$ref" in sub:
+        sub = resolve_ref(root, sub["$ref"])
+    errs = []
+    if "const" in sub and (isinstance(inst, bool) != isinstance(sub["const"], bool) or inst != sub["const"]):
+        return [f"{path}: const mismatch"]
+    t = sub.get("type")
+    if t is not None:
+        ok = (
+            (t == "object" and isinstance(inst, dict))
+            or (t == "string" and isinstance(inst, str))
+            or (t == "boolean" and isinstance(inst, bool))
+            or (t == "integer" and isinstance(inst, int) and not isinstance(inst, bool))
+        )
+        if not ok:
+            return [f"{path}: type {t}"]
+    if "enum" in sub and inst not in sub["enum"]:
+        errs.append(f"{path}: enum")
+    if isinstance(inst, str):
+        if "minLength" in sub and len(inst) < sub["minLength"]:
+            errs.append(f"{path}: minLength")
+        if "maxLength" in sub and len(inst) > sub["maxLength"]:
+            errs.append(f"{path}: maxLength")
+        if "pattern" in sub and re.search(anchor(sub["pattern"]), inst) is None:
+            errs.append(f"{path}: pattern")
+    if isinstance(inst, dict):
+        for req in sub.get("required", []):
+            if req not in inst:
+                errs.append(f"{path}: required {req}")
+        props = sub.get("properties", {})
+        addl = sub.get("additionalProperties", True)
+        for k, v in inst.items():
+            if k in props:
+                errs.extend(validate(root, props[k], v, f"{path}.{k}"))
+            elif addl is False:
+                errs.append(f"{path}: additional {k}")
+    if "not" in sub and not validate(root, sub["not"], inst, path):
+        errs.append(f"{path}: not")
+    return errs
+
+# Sanity-check negative cases so validator regressions fail loudly.
+bad_traversal = dict(manifest, binary_path="../libexec/owo-maker")
+assert validate(schema, schema, bad_traversal), "validator must reject '..' in binary_path"
+bad_extra = dict(manifest, unexpected_key="nope")
+assert validate(schema, schema, bad_extra), "validator must reject unknown properties"
+
+errs = validate(schema, schema, manifest)
+if errs:
+    sys.exit("component manifest failed schema validation: " + "; ".join(errs))
+
+# Canonical Maker identity & purge metadata invariants.
+assert manifest["schema_version"] == 1
+assert manifest["service_id"] == "maker"
+assert manifest["config_file"] == "maker.toml"
+assert manifest["default_policy_tier"] == "read-only"
+assert manifest["ui_surface"]["surface"] == "maker"
+assert manifest["purge_metadata"] == {
+    "runtime_dir": "maker",
+    "bundle_id": "com.owoworkshop.owo-maker",
+    "keychain_service": "owo-maker",
+    "tcc_reset": True,
+}
+assert manifest["cold_start"] == {
+    "kind": "launchd",
+    "label": "dev.constdecimalserrno.owo-maker",
+}
+
+# ADR-0014 local-only invariant: zero network URLs/URNs or cloud endpoints.
+if re.search(r"(https?|wss?|ftp)://|\burn:", manifest_raw, re.IGNORECASE):
+    sys.exit("ADR-0014 violation: component manifest contains network URL or URN")
+
+# Verify binary_path and config_schema_path resolution inside the extracted archive.
+assert manifest["binary_path"].endswith("/libexec/owo-maker"), manifest["binary_path"]
+assert (staged_dir / "libexec" / "owo-maker").is_file()
+
+rel_schema = manifest["config_schema_path"]
+resolved_schema = manifest_path.parent / rel_schema
+assert resolved_schema.is_file() and not resolved_schema.is_symlink(), f"missing schema: {resolved_schema}"
+assert resolved_schema.read_bytes() == spec_maker_schema_path.read_bytes(), "schema bytes differ from .owo-spec"
+PY
+ok "packaged component manifest validated against .owo-spec schema, ADR-0014, and byte-for-byte config schema"
 
 echo "==> 5. Testing Homebrew formula template"
 TMPL_PATH="${REPO_ROOT}/packaging/homebrew/owo-maker.rb.tmpl"
@@ -219,6 +333,14 @@ grep -qE '^[[:space:]]*pkgshare\.install[[:space:]]+"uninstall\.sh"[[:space:]]*$
   || fail "formula missing 'pkgshare.install \"uninstall.sh\"'"
 grep -qE '^[[:space:]]*pkgshare\.install[[:space:]]+"dev\.constdecimalserrno\.owo-maker\.plist"[[:space:]]*$' "$RENDERED_FORMULA" \
   || fail "formula missing 'pkgshare.install \"dev.constdecimalserrno.owo-maker.plist\"'"
+grep -qE '^[[:space:]]*\(share/"owo/components"\)\.install[[:space:]]+"share/owo/components/maker\.json"[[:space:]]*$' "$RENDERED_FORMULA" \
+  || fail "formula missing '(share/\"owo/components\").install \"share/owo/components/maker.json\"'"
+grep -qE '^[[:space:]]*\(share/"owo/components/schemas"\)\.install[[:space:]]+"share/owo/components/schemas/maker\.schema\.json"[[:space:]]*$' "$RENDERED_FORMULA" \
+  || fail "formula missing '(share/\"owo/components/schemas\").install \"share/owo/components/schemas/maker.schema.json\"'"
+grep -Fq 'share/"owo/components/maker.json"' "$RENDERED_FORMULA" \
+  || fail "formula test block missing share/\"owo/components/maker.json\" verification"
+grep -Fq 'manifest["config_schema_path"]' "$RENDERED_FORMULA" \
+  || fail "formula test block missing config_schema_path resolution check"
 
 # Zero forced sibling installs (owo-print, owo-mux, owo-speak, owo-macros, owo-hardware)
 if grep -E '^[[:space:]]*depends_on[[:space:]]+.*(owo-print|owo-mux|owo-speak|owo-macros|owo-hardware)' "$RENDERED_FORMULA"; then
