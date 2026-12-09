@@ -281,7 +281,21 @@ if [ "${OWO_UNINSTALL_HOME_ONLY:-0}" != "1" ]; then
           ;;
       esac
     else
-      SYSTEM_BINS_TO_REMOVE+=("$bin_path")
+      parent_dir="$(dirname -- "$bin_path")"
+      resolved_parent="$(cd -- "$parent_dir" && pwd -P)"
+      if [ "$resolved_parent" != "$parent_dir" ]; then
+        case "$resolved_parent" in
+          */Cellar/owo-maker/*)
+            SYSTEM_BINS_HOMEBREW+=("${bin_path} (via ${resolved_parent})")
+            ;;
+          *)
+            echo "ERROR: refusing to remove file under unexpected symlinked directory: ${bin_path} (resolved parent: ${resolved_parent})" >&2
+            exit 1
+            ;;
+        esac
+      else
+        SYSTEM_BINS_TO_REMOVE+=("$bin_path")
+      fi
     fi
   done
   for opt_prefix in "${HOMEBREW_OPT_PREFIXES[@]}"; do

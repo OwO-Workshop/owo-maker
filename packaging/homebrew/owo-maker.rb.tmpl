@@ -15,7 +15,7 @@ class OwoMaker < Formula
     (share/"owo/components/schemas").install "share/owo/components/schemas/maker.schema.json"
     inreplace share/"owo/components/maker.json",
               '"binary_path": "/opt/homebrew/opt/owo-maker/libexec/owo-maker"',
-              "\"binary_path\": \"#{libexec}/owo-maker\""
+              "\"binary_path\": \"#{opt_libexec}/owo-maker\""
     pkgshare.install "uninstall.sh"
     pkgshare.install "dev.constdecimalserrno.owo-maker.plist"
   end
@@ -53,7 +53,7 @@ class OwoMaker < Formula
     assert_equal "maker.toml", manifest["config_file"]
     assert_equal "maker", manifest.dig("ui_surface", "surface")
     resolved_bin = Pathname.new(manifest["binary_path"])
-    assert_equal libexec/"owo-maker", resolved_bin
+    assert_equal opt_libexec/"owo-maker", resolved_bin
     assert_path_exists resolved_bin
     assert_predicate resolved_bin, :executable?
     resolved_schema = (share/"owo/components")/manifest["config_schema_path"]

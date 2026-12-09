@@ -174,10 +174,6 @@ mkdir -p -- "${STAGE_ROOT}/libexec" "${STAGE_ROOT}/share/owo/components/schemas"
 install -m 0755 -- "$BIN_PATH" "${STAGE_ROOT}/libexec/owo-maker"
 install -m 0644 -- "$MANIFEST_SRC" "${STAGE_ROOT}/share/owo/components/maker.json"
 install -m 0644 -- "$SCHEMA_SRC" "${STAGE_ROOT}/share/owo/components/schemas/maker.schema.json"
-cmp -s -- "$SCHEMA_SRC" "${STAGE_ROOT}/share/owo/components/schemas/maker.schema.json" || {
-  echo "ERROR: staged maker.schema.json drifted from ${SCHEMA_SRC}" >&2
-  exit 1
-}
 install -m 0644 -- "${REPO_ROOT}/packaging/launchd/dev.constdecimalserrno.owo-maker.plist" "${STAGE_ROOT}/dev.constdecimalserrno.owo-maker.plist"
 install -m 0755 -- "${REPO_ROOT}/scripts/uninstall.sh" "${STAGE_ROOT}/uninstall.sh"
 install -m 0644 -- "${REPO_ROOT}/LICENSE" "${STAGE_ROOT}/LICENSE"

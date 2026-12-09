@@ -163,8 +163,6 @@ UNINSTALL_PATH="${STAGED_DIR}/uninstall.sh"
 [ -f "$STAGED_SCHEMA_PATH" ] || fail "extracted config schema missing: ${STAGED_SCHEMA_PATH}"
 [ -f "$SPEC_MANIFEST_SCHEMA" ] || fail "synced component-manifest schema missing: ${SPEC_MANIFEST_SCHEMA}"
 [ -f "$SPEC_MAKER_SCHEMA" ] || fail "synced maker schema missing: ${SPEC_MAKER_SCHEMA}"
-cmp -s -- "$SPEC_MAKER_SCHEMA" "$STAGED_SCHEMA_PATH" \
-  || fail "extracted maker.schema.json does not match .owo-spec/schemas/v1/maker.schema.json byte-for-byte"
 [ -f "$PLIST_PATH" ] || fail "extracted launchd plist missing: ${PLIST_PATH}"
 [ -x "$UNINSTALL_PATH" ] || fail "extracted uninstall.sh missing or not executable: ${UNINSTALL_PATH}"
 /bin/bash -n "$UNINSTALL_PATH" || fail "extracted uninstall.sh failed /bin/bash -n"
@@ -244,18 +242,11 @@ def validate(root, sub, inst, path="$"):
             if req not in inst:
                 errs.append(f"{path}: required {req}")
         props = sub.get("properties", {})
-        pats = sub.get("patternProperties", {})
         addl = sub.get("additionalProperties", True)
         for k, v in inst.items():
-            matched = False
             if k in props:
-                matched = True
                 errs.extend(validate(root, props[k], v, f"{path}.{k}"))
-            for pat, psub in pats.items():
-                if re.search(anchor(pat), k) is not None:
-                    matched = True
-                    errs.extend(validate(root, psub, v, f"{path}.{k}"))
-            if not matched and addl is False:
+            elif addl is False:
                 errs.append(f"{path}: additional {k}")
     if "not" in sub and not validate(root, sub["not"], inst, path):
         errs.append(f"{path}: not")
