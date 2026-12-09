@@ -16,11 +16,12 @@
 //!   suppression shared with the standalone local `kqueue` `maker.toml` watcher.
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,9 +36,9 @@ use owo_ctl::{
     PeerRole, PollInterest, ReadinessState, ReconnectMachine, RegisterParams, RiskTier,
     ServiceHealthStatus, SplitStream, SubsystemHealth, SurfaceKind, SurfaceSpec, ThemePreset,
     ThemeSetParams, ThemeSetResult, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
-    UpdatePrepareResult, UpdateReadinessParams, is_valid_approval_id, wait_ready, write_frame,
+    UpdatePrepareResult, UpdateReadinessParams, encode_frame, is_valid_approval_id, wait_ready,
 };
-use owo_maker_config::{MakerConfig, load_from_path};
+use owo_maker_config::load_from_path;
 use serde_json::{Map, Value, json};
 
 use crate::peer::default_peer_auth_policy;
@@ -355,11 +356,11 @@ pub struct CtlDaemonState {
     security_halted: AtomicBool,
     security_diagnostic: Mutex<Option<String>>,
     draining: AtomicBool,
+    last_activity_ms: AtomicU64,
     current_theme: Mutex<Option<ThemePreset>>,
     last_hashes: Mutex<HashMap<String, String>>,
     config_reload_count: AtomicUsize,
     theme_update_count: AtomicUsize,
-    latest_config: Mutex<Option<MakerConfig>>,
 }
 
 impl Default for CtlDaemonState {
@@ -377,17 +378,35 @@ impl CtlDaemonState {
             security_halted: AtomicBool::new(false),
             security_diagnostic: Mutex::new(None),
             draining: AtomicBool::new(false),
+            last_activity_ms: AtomicU64::new(now_unix_ms()),
             current_theme: Mutex::new(None),
             last_hashes: Mutex::new(HashMap::new()),
             config_reload_count: AtomicUsize::new(0),
             theme_update_count: AtomicUsize::new(0),
-            latest_config: Mutex::new(None),
         }
     }
 
     /// Requests graceful shutdown of background daemon threads.
     pub fn request_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns a reference to the shared shutdown flag for shutdown-aware RPC handlers.
+    #[must_use]
+    pub fn shutdown_flag(&self) -> &AtomicBool {
+        &self.shutdown
+    }
+
+    /// Records client or control-plane activity to reset the `--idle-timeout-secs` clock.
+    pub fn touch_activity(&self) {
+        self.last_activity_ms.store(now_unix_ms(), Ordering::SeqCst);
+    }
+
+    /// Returns the duration elapsed since the most recent `control.sock` or `owod.sock` activity.
+    #[must_use]
+    pub fn idle_duration(&self) -> Duration {
+        let last = self.last_activity_ms.load(Ordering::SeqCst);
+        Duration::from_millis(now_unix_ms().saturating_sub(last))
     }
 
     /// Returns `true` when shutdown has been requested (e.g., via `update.drain`).
@@ -447,7 +466,7 @@ impl CtlDaemonState {
     }
 
     /// Attempts to reload `maker.toml` if its BLAKE3 digest differs from the last applied digest.
-    /// Returns `true` when a fresh reload was applied (echo-suppressed duplicates return `false`).
+    /// Only records the hash and increments `config_reload_count` when `load_from_path` succeeds.
     pub fn reload_maker_config_if_changed(
         &self,
         config_path: &Path,
@@ -460,15 +479,20 @@ impl CtlDaemonState {
                 None => return false,
             },
         };
-        if !self.check_and_record_hash("maker.toml", &digest) {
-            return false;
-        }
-        if let Ok(cfg) = load_from_path(config_path) {
-            let mut latest = self
-                .latest_config
+        {
+            let map = self
+                .last_hashes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *latest = Some(cfg);
+            if map.get("maker.toml").is_some_and(|prev| prev == &digest) {
+                return false;
+            }
+        }
+        if load_from_path(config_path).is_err() {
+            return false;
+        }
+        if !self.check_and_record_hash("maker.toml", &digest) {
+            return false;
         }
         self.config_reload_count.fetch_add(1, Ordering::SeqCst);
         true
@@ -545,12 +569,6 @@ where
     B: CadToolBackend + Send + Sync + 'static,
 {
     let state = Arc::new(CtlDaemonState::new());
-    // Seed initial maker.toml hash so unchanged files don't trigger a spurious initial reload.
-    if let Some(bytes) =
-        read_bounded_file_bytes(&service.config().maker_config_path, MAX_LOCAL_CONFIG_BYTES)
-    {
-        let _ = state.check_and_record_hash("maker.toml", &blake3_hex(&bytes));
-    }
 
     let ctl_state = Arc::clone(&state);
     let ctl_service = Arc::clone(&service);
@@ -591,6 +609,19 @@ pub fn run_ctl_reconnect_loop_ref<B>(
         .and_then(|parent| DirWatcher::new(parent).ok());
 
     while !state.is_shutdown_requested() {
+        // When `owod.sock` does not exist yet and `DirWatcher` is active, sleep passively on
+        // `EVFILT_VNODE` (1 s wake for shutdown check) so idle CPU stays at 0%.
+        if !config.owod_socket_path.exists()
+            && let Some(ref mut watcher) = dir_watcher
+        {
+            while !state.is_shutdown_requested() && !config.owod_socket_path.exists() {
+                let _ = watcher.wait_change(Duration::from_millis(1_000));
+            }
+            if state.is_shutdown_requested() {
+                return;
+            }
+        }
+
         machine.on_connect_start();
         match CtlClient::connect_with_policy(
             &config.owod_socket_path,
@@ -599,10 +630,9 @@ pub fn run_ctl_reconnect_loop_ref<B>(
         ) {
             Ok(client) => {
                 machine.on_transport_connected();
-                match run_connected_session(client, service, &config, &state) {
+                match run_connected_session(client, service, &config, &state, &mut machine) {
                     Ok(SessionExit::Shutdown) => return,
                     Ok(SessionExit::FastReconnect(delay)) => {
-                        machine.on_handshake_complete();
                         sleep_interruptible(delay, &state);
                         continue;
                     }
@@ -701,6 +731,7 @@ fn is_security_halt_error(err: &CtlError) -> bool {
             | CtlError::SymlinkRefused(_)
             | CtlError::PeerUidMismatch { .. }
             | CtlError::PeerAuth(_)
+            | CtlError::PtyAncestryDenied(_)
     )
 }
 
@@ -710,11 +741,52 @@ enum SessionExit {
     Disconnected,
 }
 
+fn write_frame_nonblocking(
+    writer: &mut std::os::unix::net::UnixStream,
+    envelope: &Envelope,
+    max_frame_bytes: usize,
+    timeout: Duration,
+) -> Result<(), CtlError> {
+    let bytes = encode_frame(envelope, max_frame_bytes)?;
+    let deadline = Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < bytes.len() {
+        match writer.write(&bytes[written..]) {
+            Ok(0) => {
+                return Err(CtlError::InvalidFrame(
+                    "unexpected zero-byte write on owo-ctl stream".into(),
+                ));
+            }
+            Ok(n) => written += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(CtlError::Timeout(
+                        "timed out waiting for owo-ctl stream writability".into(),
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let ready = wait_ready(writer.as_raw_fd(), PollInterest::Writable, remaining)?;
+                if ready.hangup && !ready.writable {
+                    return Err(CtlError::io(
+                        "write_frame_nonblocking hangup",
+                        std::io::Error::from(ErrorKind::BrokenPipe),
+                    ));
+                }
+            }
+            Err(err) => return Err(CtlError::io("write_frame_nonblocking", err)),
+        }
+    }
+    Ok(())
+}
+
 fn run_connected_session<B>(
     mut client: CtlClient<std::os::unix::net::UnixStream>,
     service: &MakerService<B>,
     config: &CtlDaemonConfig,
     state: &Arc<CtlDaemonState>,
+    machine: &mut ReconnectMachine,
 ) -> Result<SessionExit, CtlError>
 where
     B: CadToolBackend + Sync,
@@ -767,6 +839,7 @@ where
     register.validate()?;
     let reg_params = struct_to_map(&register)?;
     let _reg_res = client.call("register", reg_params)?;
+    machine.on_handshake_complete();
 
     let peer_audit_token = client.peer().audit_token;
     let stream = client.into_inner();
@@ -775,20 +848,20 @@ where
         .reader
         .set_nonblocking(true)
         .map_err(|err| CtlError::io("reader set_nonblocking", err))?;
-    let _ = split
-        .writer
-        .set_write_timeout(Some(Duration::from_millis(owo_ctl::WRITE_TIMEOUT_MS)));
 
     let (tx, rx) = mpsc::sync_channel::<Envelope>(OUTBOUND_QUEUE_CAP);
     let writer_dead = Arc::new(AtomicBool::new(false));
     let writer_dead_flag = Arc::clone(&writer_dead);
     let mut writer_stream = split.writer;
+    let write_timeout = Duration::from_millis(owo_ctl::WRITE_TIMEOUT_MS);
 
     let exit_reason = thread::scope(|scope| {
         let writer_handle = scope.spawn(move || {
             set_current_thread_utility_qos();
             while let Ok(env) = rx.recv() {
-                if write_frame(&mut writer_stream, &env, max_frame_bytes).is_err() {
+                if write_frame_nonblocking(&mut writer_stream, &env, max_frame_bytes, write_timeout)
+                    .is_err()
+                {
                     writer_dead_flag.store(true, Ordering::SeqCst);
                     break;
                 }
@@ -931,10 +1004,7 @@ where
     B: CadToolBackend + Sync + 'env,
 {
     match env {
-        Envelope::Ping { ts_ms } => {
-            let _ = tx.send(Envelope::Pong { ts_ms });
-            None
-        }
+        Envelope::Ping { ts_ms } => try_send_or_disconnect(tx, Envelope::Pong { ts_ms }),
         Envelope::Pong { .. } | Envelope::ResOk { .. } | Envelope::ResErr { .. } => None,
         Envelope::Req { id, method, params } => handle_inbound_request(
             scope,
@@ -953,6 +1023,14 @@ where
             handle_inbound_notify(&method, params, service, state)
         }
         _ => None,
+    }
+}
+
+fn try_send_or_disconnect(tx: &mpsc::SyncSender<Envelope>, env: Envelope) -> Option<SessionExit> {
+    if tx.try_send(env).is_err() {
+        Some(SessionExit::Disconnected)
+    } else {
+        None
     }
 }
 
@@ -975,20 +1053,23 @@ where
 {
     match method {
         "command.invoke" => {
+            state.touch_activity();
             let prev = inflight.fetch_add(1, Ordering::SeqCst);
             if prev >= MAX_INFLIGHT_REQUESTS {
                 inflight.fetch_sub(1, Ordering::SeqCst);
-                let _ = tx.send(Envelope::ResErr {
-                    id,
-                    error: ErrorObject::new(
-                        ErrorCode::TooManyInflight,
-                        format!(
-                            "maximum concurrent command.invoke limit ({MAX_INFLIGHT_REQUESTS}) reached"
-                        ),
-                    )
-                    .with_retryable(true),
-                });
-                return None;
+                return try_send_or_disconnect(
+                    tx,
+                    Envelope::ResErr {
+                        id,
+                        error: ErrorObject::new(
+                            ErrorCode::TooManyInflight,
+                            format!(
+                                "maximum concurrent command.invoke limit ({MAX_INFLIGHT_REQUESTS}) reached"
+                            ),
+                        )
+                        .with_retryable(true),
+                    },
+                );
             }
 
             let tokens = Arc::clone(&config.approval_tokens);
@@ -1008,46 +1089,48 @@ where
             });
             None
         }
-        "theme.set" => {
-            match serde_json::from_value::<ThemeSetParams>(Value::Object(params)) {
-                Ok(parsed) => {
-                    if let Err(err) = parsed.validate() {
-                        let _ = tx.send(Envelope::ResErr {
+        "theme.set" => match serde_json::from_value::<ThemeSetParams>(Value::Object(params)) {
+            Ok(parsed) => {
+                if let Err(err) = parsed.validate() {
+                    return try_send_or_disconnect(
+                        tx,
+                        Envelope::ResErr {
                             id,
                             error: err.to_error_object(),
-                        });
-                        return None;
-                    }
-                    let _ = state.apply_theme(&parsed);
-                    let res = ThemeSetResult {
-                        preset: parsed.preset,
-                        generation: parsed.generation.unwrap_or(1),
-                        blake3: parsed.blake3,
-                        notified_services: vec![SERVICE_NAME.to_owned()],
-                    };
-                    send_struct_ok(tx, id, &res);
+                        },
+                    );
                 }
-                Err(err) => {
-                    let _ = tx.send(Envelope::ResErr {
-                        id,
-                        error: ErrorObject::new(
-                            ErrorCode::InvalidParams,
-                            format!("invalid theme.set params: {err}"),
-                        ),
-                    });
-                }
+                let _ = state.apply_theme(&parsed);
+                let res = ThemeSetResult {
+                    preset: parsed.preset,
+                    generation: parsed.generation.unwrap_or(1).max(1),
+                    blake3: parsed.blake3,
+                    notified_services: vec![SERVICE_NAME.to_owned()],
+                };
+                send_struct_ok(tx, id, &res)
             }
-            None
-        }
+            Err(err) => try_send_or_disconnect(
+                tx,
+                Envelope::ResErr {
+                    id,
+                    error: ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("invalid theme.set params: {err}"),
+                    ),
+                },
+            ),
+        },
         "update.prepare" => {
             match serde_json::from_value::<UpdatePrepareParams>(Value::Object(params)) {
                 Ok(parsed) => {
                     if let Err(err) = parsed.validate() {
-                        let _ = tx.send(Envelope::ResErr {
-                            id,
-                            error: err.to_error_object(),
-                        });
-                        return None;
+                        return try_send_or_disconnect(
+                            tx,
+                            Envelope::ResErr {
+                                id,
+                                error: err.to_error_object(),
+                            },
+                        );
                     }
                     let force = parsed.force.unwrap_or(false);
                     let busy_reason = service.active_jobs().busy_reason();
@@ -1064,40 +1147,59 @@ where
                             retry_after_ms: None,
                         }
                     };
-                    send_struct_ok(tx, id, &res);
+                    send_struct_ok(tx, id, &res)
                 }
-                Err(err) => {
-                    let _ = tx.send(Envelope::ResErr {
+                Err(err) => try_send_or_disconnect(
+                    tx,
+                    Envelope::ResErr {
                         id,
                         error: ErrorObject::new(
                             ErrorCode::InvalidParams,
                             format!("invalid update.prepare params: {err}"),
                         ),
-                    });
-                }
+                    },
+                ),
             }
-            None
         }
         "update.drain" => {
             match serde_json::from_value::<UpdateDrainParams>(Value::Object(params)) {
                 Ok(parsed) => {
                     if let Err(err) = parsed.validate() {
-                        let _ = tx.send(Envelope::ResErr {
-                            id,
-                            error: err.to_error_object(),
-                        });
-                        return None;
+                        return try_send_or_disconnect(
+                            tx,
+                            Envelope::ResErr {
+                                id,
+                                error: err.to_error_object(),
+                            },
+                        );
                     }
+                    let force = parsed.force.unwrap_or(false);
                     state.draining.store(true, Ordering::SeqCst);
-                    let _ = tx.send(build_readiness_envelope(service, true));
+                    if tx
+                        .try_send(build_readiness_envelope(service, true))
+                        .is_err()
+                    {
+                        return Some(SessionExit::Disconnected);
+                    }
 
-                    // Wait briefly (within half the drain deadline, capped at 250 ms) for any
-                    // active job to finish cleanly before replying and signaling shutdown.
                     let deadline_ms = parsed.effective_deadline_ms().unwrap_or(2_000);
-                    let wait_cap = Duration::from_millis((deadline_ms / 2).min(250));
+                    let wait_cap =
+                        Duration::from_millis(deadline_ms.saturating_sub(150).min(4_000));
                     let start = Instant::now();
                     while service.active_jobs().is_busy() && start.elapsed() < wait_cap {
                         thread::sleep(Duration::from_millis(10));
+                    }
+
+                    if service.active_jobs().is_busy() && !force {
+                        state.draining.store(false, Ordering::SeqCst);
+                        let _ = tx.try_send(build_readiness_envelope(service, false));
+                        let res = UpdateDrainResult {
+                            ready: false,
+                            flushed: Some(false),
+                            exiting: Some(false),
+                            busy_reason: service.active_jobs().busy_reason(),
+                        };
+                        return send_struct_ok(tx, id, &res);
                     }
 
                     let res = UpdateDrainResult {
@@ -1106,32 +1208,32 @@ where
                         exiting: Some(true),
                         busy_reason: None,
                     };
-                    send_struct_ok(tx, id, &res);
+                    let _ = send_struct_ok(tx, id, &res);
                     state.request_shutdown();
                     Some(SessionExit::Shutdown)
                 }
-                Err(err) => {
-                    let _ = tx.send(Envelope::ResErr {
+                Err(err) => try_send_or_disconnect(
+                    tx,
+                    Envelope::ResErr {
                         id,
                         error: ErrorObject::new(
                             ErrorCode::InvalidParams,
                             format!("invalid update.drain params: {err}"),
                         ),
-                    });
-                    None
-                }
+                    },
+                ),
             }
         }
-        other => {
-            let _ = tx.send(Envelope::ResErr {
+        other => try_send_or_disconnect(
+            tx,
+            Envelope::ResErr {
                 id,
                 error: ErrorObject::new(
                     ErrorCode::MethodNotFound,
                     format!("unsupported method '{other}' on product service '{SERVICE_NAME}'"),
                 ),
-            });
-            None
-        }
+            },
+        ),
     }
 }
 
@@ -1153,7 +1255,7 @@ where
             }
             None
         }
-        "config.changed" => {
+        "config.changed" | "config.maker.changed" => {
             if let Ok(parsed) = serde_json::from_value::<ConfigChangedParams>(Value::Object(params))
                 && parsed.validate().is_ok()
             {
@@ -1178,13 +1280,31 @@ where
                 reconnect_ms,
             )))
         }
+        "ctl.evicted" => Some(eviction_exit_action(&params)),
         "event.emit" => {
             if params.get("topic").and_then(Value::as_str) == Some("ctl.evicted") {
-                return Some(SessionExit::FastReconnect(Duration::from_millis(150)));
+                let payload = params.get("payload").and_then(Value::as_object);
+                return Some(match payload {
+                    Some(map) => eviction_exit_action(map),
+                    None => SessionExit::Disconnected,
+                });
             }
             None
         }
         _ => None,
+    }
+}
+
+fn eviction_exit_action(fields: &Map<String, Value>) -> SessionExit {
+    if fields.get("reason").and_then(Value::as_str) == Some("hub_draining") {
+        let ms = fields
+            .get("reconnect_after_ms")
+            .and_then(Value::as_u64)
+            .map(|v| v.clamp(100, 250))
+            .unwrap_or(150);
+        SessionExit::FastReconnect(Duration::from_millis(ms))
+    } else {
+        SessionExit::Disconnected
     }
 }
 
@@ -1236,47 +1356,49 @@ fn execute_command_invoke<B: CadToolBackend>(
         };
     };
 
-    // Enforce live fail-closed mcp-policy.toml before touching approval tokens or tools.
-    let policy = service.effective_policy();
-    if policy.tier == PolicyTier::Off {
-        let reason = policy
-            .fail_closed_reason
-            .as_deref()
-            .unwrap_or("services.maker is disabled (mode = off)");
-        return Envelope::ResErr {
-            id,
-            error: ErrorObject::new(
-                ErrorCode::PolicyDenied,
-                format!("maker service disabled fail-closed: {reason}"),
-            ),
-        };
-    }
-    if !policy.is_tool_permitted(wire_tool) {
-        return Envelope::ResErr {
-            id,
-            error: ErrorObject::new(
-                ErrorCode::PolicyDenied,
-                format!(
-                    "command '{}' is blocked by active mcp-policy.toml",
-                    parsed.command
-                ),
-            ),
-        };
-    }
-    if tool_invocation_requires_write(wire_tool, &args_val) && policy.tier == PolicyTier::ReadOnly {
-        return Envelope::ResErr {
-            id,
-            error: ErrorObject::new(
-                ErrorCode::PolicyDenied,
-                format!(
-                    "command '{}' requires write access (mode = read-only)",
-                    parsed.command
-                ),
-            ),
-        };
-    }
-
     let approval_verified = if let Some(ref token) = parsed.approval_token {
+        // Pre-check mcp-policy.toml before consuming a single-use approval_token so a token is
+        // never burned against a policy-denied call.
+        let policy = service.effective_policy();
+        if policy.tier == PolicyTier::Off {
+            let reason = policy
+                .fail_closed_reason
+                .as_deref()
+                .unwrap_or("services.maker is disabled (mode = off)");
+            return Envelope::ResErr {
+                id,
+                error: ErrorObject::new(
+                    ErrorCode::PolicyDenied,
+                    format!("maker service disabled fail-closed: {reason}"),
+                ),
+            };
+        }
+        if !policy.is_tool_permitted(wire_tool) {
+            return Envelope::ResErr {
+                id,
+                error: ErrorObject::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "command '{}' is blocked by active mcp-policy.toml",
+                        parsed.command
+                    ),
+                ),
+            };
+        }
+        if tool_invocation_requires_write(wire_tool, &args_val)
+            && policy.tier == PolicyTier::ReadOnly
+        {
+            return Envelope::ResErr {
+                id,
+                error: ErrorObject::new(
+                    ErrorCode::PolicyDenied,
+                    format!(
+                        "command '{}' requires write access (mode = read-only)",
+                        parsed.command
+                    ),
+                ),
+            };
+        }
         if let Err(reason) =
             approval_tokens.verify_and_consume(token, &parsed.command, &args_val, &peer_audit_token)
         {
@@ -1496,6 +1618,9 @@ fn build_run_state_event_envelope(ev: &MakerRunStateEvent) -> Option<Envelope> {
 /// directory (Pillar 1), sharing `(file, blake3)` echo suppression with `config.changed`.
 pub fn run_local_config_watcher(config_path: PathBuf, state: Arc<CtlDaemonState>) {
     set_current_thread_utility_qos();
+    if let Some(bytes) = read_bounded_file_bytes(&config_path, MAX_LOCAL_CONFIG_BYTES) {
+        let _ = state.check_and_record_hash("maker.toml", &blake3_hex(&bytes));
+    }
     let Some(parent) = config_path.parent() else {
         return;
     };
@@ -1505,9 +1630,9 @@ pub fn run_local_config_watcher(config_path: PathBuf, state: Arc<CtlDaemonState>
             watcher = DirWatcher::new(parent).ok();
         }
         let changed = match watcher.as_mut() {
-            Some(w) => w.wait_change(Duration::from_millis(100)).unwrap_or(false),
+            Some(w) => w.wait_change(Duration::from_millis(1_000)).unwrap_or(false),
             None => {
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(1_000));
                 false
             }
         };
@@ -1522,7 +1647,11 @@ fn read_bounded_file_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let file = fs::File::open(path).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
     let mut buf = Vec::new();
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
@@ -1533,17 +1662,20 @@ fn read_bounded_file_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn send_struct_ok<T: serde::Serialize>(tx: &mpsc::SyncSender<Envelope>, id: u64, value: &T) {
+fn send_struct_ok<T: serde::Serialize>(
+    tx: &mpsc::SyncSender<Envelope>,
+    id: u64,
+    value: &T,
+) -> Option<SessionExit> {
     match struct_to_map(value) {
-        Ok(result) => {
-            let _ = tx.send(Envelope::ResOk { id, result });
-        }
-        Err(err) => {
-            let _ = tx.send(Envelope::ResErr {
+        Ok(result) => try_send_or_disconnect(tx, Envelope::ResOk { id, result }),
+        Err(err) => try_send_or_disconnect(
+            tx,
+            Envelope::ResErr {
                 id,
                 error: err.to_error_object(),
-            });
-        }
+            },
+        ),
     }
 }
 

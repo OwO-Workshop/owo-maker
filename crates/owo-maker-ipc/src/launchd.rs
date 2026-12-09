@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::error::IpcError;
 use crate::peer::{PeerCredentials, verify_peer};
-use crate::transport::UnixIpcListener;
+use crate::transport::{UnixIpcListener, verify_private_dir, verify_socket_file};
 
 /// Canonical `launchd` socket key declared in `packaging/launchd/dev.constdecimalserrno.owo-maker.plist`.
 pub const LAUNCHD_CONTROL_SOCKET_NAME: &str = "OwoMakerControlSocket";
@@ -103,10 +103,19 @@ impl ControlSocketListener {
             )));
         }
 
-        set_cloexec(raw_fd)?;
-
         // SAFETY: `raw_fd` is a valid, newly adopted listening AF_UNIX socket descriptor owned by us.
+        // Wrap immediately in `UnixListener` before any fallible checks so `raw_fd` cannot leak on error.
         let listener = unsafe { UnixListener::from_raw_fd(raw_fd) };
+        if let Ok(addr) = listener.local_addr()
+            && let Some(sock_path) = addr.as_pathname()
+        {
+            if let Some(parent) = sock_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                verify_private_dir(parent)?;
+            }
+            verify_socket_file(sock_path)?;
+        }
         Self::from_adopted_listener(listener)
     }
 
@@ -142,17 +151,20 @@ impl ControlSocketListener {
         }
     }
 
-    /// Accepts one connection, sets `SO_NOSIGPIPE`, and verifies peer credentials fail-closed.
+    /// Accepts one connection, restores blocking mode (`accept()` inherits `O_NONBLOCK` on macOS),
+    /// sets `SO_NOSIGPIPE`, and verifies peer credentials fail-closed.
     pub fn accept_verified(&self) -> Result<(UnixStream, PeerCredentials), IpcError> {
-        match self {
-            Self::SelfBound(inner) => inner.accept_verified(),
+        let (stream, peer) = match self {
+            Self::SelfBound(inner) => inner.accept_verified()?,
             Self::Adopted(inner) => {
                 let (stream, _addr) = inner.accept()?;
                 owo_ctl::set_nosigpipe(stream.as_raw_fd())?;
                 let peer = verify_peer(stream.as_raw_fd())?;
-                Ok((stream, peer))
+                (stream, peer)
             }
-        }
+        };
+        stream.set_nonblocking(false)?;
+        Ok((stream, peer))
     }
 
     /// Non-blocking accept returning `Ok(None)` on `WouldBlock`.

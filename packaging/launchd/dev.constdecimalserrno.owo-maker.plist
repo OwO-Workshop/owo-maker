@@ -2,9 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   OwO Maker on-demand launchd LaunchAgent template (ADR-0014 / owo-ctl/v1).
-  Before loading, replace __HOME__ with the user's home directory and verify that
-  the resolved SockPathName is <= 103 bytes (macOS sockaddr_un.sun_path SUN_LEN limit);
-  if longer, substitute <getconf DARWIN_USER_TEMP_DIR>/owo/maker/control.sock.
+  Before loading, replace __OWO_MAKER_BIN__ with the installed owo-maker binary path
+  (e.g. /opt/homebrew/bin/owo-maker) and __CONTROL_SOCK_PATH__ with the resolved control.sock
+  path (verified <= 103 bytes per macOS sockaddr_un.sun_path SUN_LEN limit; if
+  ~/Library/Application Support/owo/maker/control.sock exceeds 103 bytes, substitute
+  <getconf DARWIN_USER_TEMP_DIR>/owo/maker/control.sock).
 -->
 <plist version="1.0">
 <dict>
@@ -13,7 +15,7 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/owo-maker</string>
+    <string>__OWO_MAKER_BIN__</string>
     <string>serve</string>
     <string>--launchd</string>
     <string>--idle-timeout-secs</string>
@@ -31,7 +33,7 @@
       <key>SockPathMode</key>
       <integer>384</integer>
       <key>SockPathName</key>
-      <string>__HOME__/Library/Application Support/owo/maker/control.sock</string>
+      <string>__CONTROL_SOCK_PATH__</string>
     </dict>
   </dict>
 

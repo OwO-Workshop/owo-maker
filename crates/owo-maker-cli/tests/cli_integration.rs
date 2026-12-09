@@ -1099,6 +1099,8 @@ fn launchd_plist_template_matches_ticket_23_contract() -> Result<(), String> {
         .map_err(|e| format!("read {}: {e}", plist_path.display()))?;
     for required in [
         "dev.constdecimalserrno.owo-maker",
+        "__OWO_MAKER_BIN__",
+        "__CONTROL_SOCK_PATH__",
         "OwoMakerControlSocket",
         "<integer>384</integer>",
         "--launchd",

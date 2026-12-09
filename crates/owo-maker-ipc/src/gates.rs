@@ -38,9 +38,11 @@ pub struct DfmGatesReport {
 }
 
 /// Resolves and confines the `release-gates.toml` path fail-closed against symlink escapes and `/tmp`.
+/// When `confine_absolute` is `true` (RPC/MCP path), absolute paths outside `workspace` are also rejected.
 pub fn resolve_confined_gates_path(
     workspace: &Path,
     explicit_path: Option<&Path>,
+    confine_absolute: bool,
 ) -> Result<PathBuf, String> {
     if let Some(p) = explicit_path {
         validate_path_hygiene(p, "gates_path").map_err(|e| e.to_string())?;
@@ -59,7 +61,7 @@ pub fn resolve_confined_gates_path(
     }
 
     let (candidate, confine_to_workspace) = match explicit_path {
-        Some(p) if p.is_absolute() => (p.to_path_buf(), false),
+        Some(p) if p.is_absolute() => (p.to_path_buf(), confine_absolute),
         Some(p) => (canonical_workspace.join(p), true),
         None => (default_gates_path(&canonical_workspace), true),
     };
@@ -106,6 +108,7 @@ pub fn run_dfm_gates_report(
     workspace: &Path,
     explicit_path: Option<&Path>,
     mode: ReleaseMode,
+    confine_absolute: bool,
 ) -> DfmGatesReport {
     let mode_label = match mode {
         ReleaseMode::Prototype => "prototype",
@@ -116,7 +119,7 @@ pub fn run_dfm_gates_report(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_gates_path(workspace));
 
-    let resolved = match resolve_confined_gates_path(workspace, explicit_path) {
+    let resolved = match resolve_confined_gates_path(workspace, explicit_path, confine_absolute) {
         Ok(path) => path,
         Err(err) => return dfm_gates_error_report(fallback_path, mode_label, err),
     };

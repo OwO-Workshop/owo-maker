@@ -1,10 +1,13 @@
 //! Service RPC v1 wire types, synchronous client, and server loop matching `owo-control/crates/owo-ipc`.
 
 use std::io::BufReader;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
+
+use owo_ctl::{PollInterest, wait_ready};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -317,10 +320,42 @@ pub fn serve_rpc_connection<H: ServiceHandler>(
     peer: &PeerCredentials,
     handler: &H,
 ) -> Result<(), IpcError> {
+    let never_shutdown = AtomicBool::new(false);
+    serve_rpc_connection_with_shutdown(stream, peer, handler, &never_shutdown, None)
+}
+
+/// Serves bounded Service RPC v1 frames on an already-verified peer `UnixStream` until EOF or
+/// `shutdown` becomes `true`, polling readiness via `kqueue` so idle clients exit promptly on
+/// `update.drain` within `ExitTimeOut`.
+pub fn serve_rpc_connection_with_shutdown<H: ServiceHandler>(
+    stream: UnixStream,
+    peer: &PeerCredentials,
+    handler: &H,
+    shutdown: &AtomicBool,
+    on_activity: Option<&dyn Fn()>,
+) -> Result<(), IpcError> {
+    let raw_fd = stream.as_raw_fd();
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
 
-    while let Some(raw_bytes) = read_frame_bytes(&mut reader)? {
+    loop {
+        if reader.buffer().is_empty() {
+            loop {
+                if shutdown.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let ready = wait_ready(raw_fd, PollInterest::Readable, Duration::from_millis(100))?;
+                if ready.readable || ready.hangup {
+                    break;
+                }
+            }
+        }
+        let Some(raw_bytes) = read_frame_bytes(&mut reader)? else {
+            break;
+        };
+        if let Some(cb) = on_activity {
+            cb();
+        }
         if raw_bytes.is_empty() {
             write_frame(
                 &mut writer,

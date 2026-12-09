@@ -21,8 +21,9 @@ use owo_ctl::{
 };
 use owo_maker_ipc::{
     ApprovalTokenStore, ControlSocketListener, CtlDaemonConfig, FreecadStatus,
-    MAKER_COMMAND_MAPPINGS, MakerRunStateEvent, MakerService, MakerServiceConfig,
-    build_maker_ability_manifest, command_to_wire_tool, spawn_ctl_daemon, wire_to_command_name,
+    MAKER_COMMAND_MAPPINGS, MakerRunStateEvent, MakerService, MakerServiceConfig, RpcClient,
+    build_maker_ability_manifest, command_to_wire_tool, serve_rpc_connection_with_shutdown,
+    spawn_ctl_daemon, wire_to_command_name,
 };
 use serde_json::{Map, Value, json};
 
@@ -30,6 +31,7 @@ type TestResult = Result<(), String>;
 
 struct MockBackend {
     block_mcad_build: Option<Arc<Barrier>>,
+    large_status_bytes: Option<usize>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -37,6 +39,7 @@ impl MockBackend {
     fn new() -> Self {
         Self {
             block_mcad_build: None,
+            large_status_bytes: None,
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -44,6 +47,15 @@ impl MockBackend {
     fn with_build_barrier(barrier: Arc<Barrier>) -> Self {
         Self {
             block_mcad_build: Some(barrier),
+            large_status_bytes: None,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn with_large_status(bytes: usize) -> Self {
+        Self {
+            block_mcad_build: None,
+            large_status_bytes: Some(bytes),
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -58,6 +70,15 @@ impl CadToolBackend for MockBackend {
     ) -> Result<Value, ToolDomainError> {
         if let Ok(mut calls) = self.calls.lock() {
             calls.push(tool_name.to_owned());
+        }
+        if tool_name == "cad_status"
+            && let Some(len) = self.large_status_bytes
+        {
+            return Ok(json!({
+                "ok": true,
+                "tool": tool_name,
+                "blob": "x".repeat(len),
+            }));
         }
         if tool_name == "mcad_build"
             && let Some(ref barrier) = self.block_mcad_build
@@ -857,6 +878,147 @@ fn adopted_launchd_socket_never_unlinks_on_drop_while_self_bound_does() -> TestR
     assert!(
         !self_path.exists(),
         "self-bound control.sock SHOULD be unlinked on Drop"
+    );
+    Ok(())
+}
+
+#[test]
+fn control_socket_listener_restores_blocking_mode_and_exits_cleanly_on_shutdown() -> TestResult {
+    let temp = new_staged_dir("t23-blk")?;
+    let sock_path = temp.path().join("ctrl").join("control.sock");
+    let listener =
+        ControlSocketListener::bind_self_bound(&sock_path).map_err(|e| format!("bind: {e}"))?;
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let svc_srv = Arc::clone(&service);
+
+    let srv_handle = thread::spawn(move || -> TestResult {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (stream, peer) = loop {
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for accept".to_owned());
+            }
+            match listener.try_accept_verified() {
+                Ok(Some(pair)) => break pair,
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(err) => return Err(format!("accept: {err}")),
+            }
+        };
+        serve_rpc_connection_with_shutdown(stream, &peer, svc_srv.as_ref(), &shutdown_srv, None)
+            .map_err(|e| format!("serve_rpc_connection: {e}"))
+    });
+
+    let mut client = RpcClient::connect(&sock_path, Duration::from_secs(5))
+        .map_err(|e| format!("connect: {e}"))?;
+    // Sleep 50ms before sending so a non-blocking stream would immediately fail with WouldBlock.
+    thread::sleep(Duration::from_millis(50));
+    let p1 = client.ping().map_err(|e| format!("ping 1: {e}"))?;
+    assert!(p1.ok);
+    thread::sleep(Duration::from_millis(50));
+    let p2 = client.ping().map_err(|e| format!("ping 2: {e}"))?;
+    assert!(p2.ok);
+
+    // Keep client connected & idle, then signal shutdown: server thread must exit promptly.
+    shutdown.store(true, Ordering::SeqCst);
+    let join_res = srv_handle
+        .join()
+        .map_err(|_| "server thread panicked".to_owned())?;
+    join_res?;
+    drop(client);
+    Ok(())
+}
+
+#[test]
+fn ctl_daemon_streams_large_command_invoke_response_over_nonblocking_uds() -> TestResult {
+    let temp = new_staged_dir("t23-big")?;
+    let owod_sock = temp.path().join("owod.sock");
+    let listener = CtlUnixListener::bind_with_policy(
+        &owod_sock,
+        PeerAuthPolicy {
+            verify_code_signing: true,
+            ..PeerAuthPolicy::default()
+        },
+    )
+    .map_err(|e| format!("bind owod.sock: {e}"))?;
+
+    let payload_len = 48 * 1024; // > 32 KiB (exceeds macOS 8 KiB AF_UNIX buffer), <= 256 KiB cap
+    let service = build_test_service(
+        temp.path(),
+        "read-only",
+        MockBackend::with_large_status(payload_len),
+    )?;
+    let mut cfg = CtlDaemonConfig::new(owod_sock, None, None);
+    cfg.backoff = BackoffConfig {
+        initial_ms: 50,
+        max_ms: 200,
+        jitter_pct: 0,
+    };
+
+    let handle = spawn_ctl_daemon(Arc::clone(&service), cfg);
+    let (session, _) = accept_hello_and_register(&listener)?;
+    let mut stream = session.into_inner();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+
+    let mut invoke_params = Map::new();
+    invoke_params.insert(
+        "command".to_owned(),
+        Value::String("maker.status".to_owned()),
+    );
+    invoke_params.insert("arguments".to_owned(), json!({}));
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 2,
+            method: "command.invoke".to_owned(),
+            params: invoke_params,
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| format!("write command.invoke: {e}"))?;
+
+    match read_until_res(&mut stream, 2)? {
+        Envelope::ResOk { result, .. } => {
+            let blob = result
+                .get("output")
+                .and_then(|o| o.get("blob"))
+                .and_then(Value::as_str)
+                .ok_or("missing large blob in command.invoke output")?;
+            assert_eq!(blob.len(), payload_len);
+        }
+        other => return Err(format!("expected ResOk for large response, got {other:?}")),
+    }
+
+    handle.shutdown_and_join();
+    Ok(())
+}
+
+#[test]
+fn maker_dfm_gates_rejects_absolute_path_outside_workspace() -> TestResult {
+    let temp = new_staged_dir("t23-gates")?;
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+
+    let outside_dir = temp.path().join("outside");
+    fs::create_dir_all(&outside_dir).map_err(|e| format!("mkdir outside: {e}"))?;
+    let outside_gates = outside_dir.join("release-gates.toml");
+    fs::write(
+        &outside_gates,
+        "schema_version = 1\n\n[[gates]]\nid = \"gate-1\"\nissue = 23\ntitle = \"Outside\"\nstatus = \"closed\"\nblocks_production_release = false\nhold_banner = \"none\"\n",
+    )
+    .map_err(|e| format!("write outside gates: {e}"))?;
+
+    let res = service.invoke_tool(
+        "owo_maker_dfm_gates",
+        &json!({
+            "gates_path": outside_gates.display().to_string(),
+            "mode": "prototype"
+        }),
+    );
+    assert!(
+        res.is_error,
+        "maker.dfm_gates MUST reject absolute paths outside workspace_root: {res:?}"
     );
     Ok(())
 }

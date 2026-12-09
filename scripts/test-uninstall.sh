@@ -138,6 +138,7 @@ make_fake_home() {
   printf 'cache-data\n' > "${dir}/Library/Caches/com.owoworkshop.owo-maker/cache.bin"
   printf 'cache-data\n' > "${dir}/Library/Caches/owo-maker/cache.bin"
   printf '<plist/>\n' > "${dir}/Library/LaunchAgents/com.owoworkshop.owo-maker.plist"
+  printf '<plist/>\n' > "${dir}/Library/LaunchAgents/dev.constdecimalserrno.owo-maker.plist"
 }
 
 echo "==> 1. Checking script existence, permissions, and Bash 3.2 syntax"
@@ -214,6 +215,7 @@ run_uninstall "$T1_HOME" "$T1_LOG" "$T1_STATE" --yes >/dev/null
 [ ! -e "${T1_HOME}/Library/Caches/com.owoworkshop.owo-maker" ] || fail "Tier-1 did not remove bundle cache dir"
 [ ! -e "${T1_HOME}/Library/Caches/owo-maker" ] || fail "Tier-1 did not remove owo-maker cache dir"
 [ ! -e "${T1_HOME}/Library/LaunchAgents/com.owoworkshop.owo-maker.plist" ] || fail "Tier-1 did not remove LaunchAgent plist"
+[ ! -e "${T1_HOME}/Library/LaunchAgents/dev.constdecimalserrno.owo-maker.plist" ] || fail "Tier-1 did not remove launchd LaunchAgent plist"
 
 [ -f "${T1_HOME}/.config/owo/maker.toml" ] || fail "Tier-1 must preserve ~/.config/owo/maker.toml"
 [ -f "${T1_HOME}/.config/owo/owo.toml" ] || fail "Tier-1 must preserve sibling ~/.config/owo/owo.toml"

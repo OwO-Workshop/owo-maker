@@ -297,6 +297,12 @@ impl ConnectionGate {
         }
     }
 
+    /// Returns the number of currently active connections holding permits from this gate.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
+
     /// Attempts to acquire a connection permit, returning `None` if at capacity.
     #[must_use]
     pub fn try_enter(&self) -> Option<ConnectionPermit> {

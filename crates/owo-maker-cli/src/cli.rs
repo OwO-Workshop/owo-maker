@@ -5,7 +5,7 @@ use std::io::{BufRead, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use owo_cad_mcp::{
     CadToolBackend, DispatchOutcome, ServerConfig, ToolDomainError, dispatch_tool_call,
@@ -18,7 +18,7 @@ use owo_maker_ipc::{
     MakerServiceConfig, PollInterest, default_approvals_dir, default_control_socket_path,
     default_policy_path, resolve_socket_path, run_ctl_reconnect_loop_ref, run_dfm_gates_report,
     run_local_config_watcher, run_maker_mcp_socket_bridge, run_maker_mcp_stdio,
-    serve_rpc_connection, wait_ready,
+    serve_rpc_connection_with_shutdown, wait_ready,
 };
 use serde_json::{Map, Value, json};
 
@@ -1404,7 +1404,6 @@ where
             }
 
             let idle_limit = idle_timeout_secs.map(Duration::from_secs);
-            let mut last_activity = Instant::now();
 
             std::thread::scope(|scope| {
                 if let Some(owod_path) = resolved_owod {
@@ -1426,8 +1425,9 @@ where
                 let poll_step = Duration::from_millis(200);
                 while !ctl_state.is_shutdown_requested() {
                     if let Some(limit) = idle_limit
+                        && gate.active_count() == 0
                         && !service.active_jobs().is_busy()
-                        && last_activity.elapsed() >= limit
+                        && ctl_state.idle_duration() >= limit
                     {
                         let _ = writeln!(
                             err_writer,
@@ -1456,7 +1456,7 @@ where
                     loop {
                         match listener.try_accept_verified() {
                             Ok(Some((stream, peer))) => {
-                                last_activity = Instant::now();
+                                ctl_state.touch_activity();
                                 let Some(permit) = gate.try_enter() else {
                                     let _ = writeln!(
                                         err_writer,
@@ -1470,9 +1470,17 @@ where
                                 let _ =
                                     stream.set_write_timeout(Some(DEFAULT_CONNECTION_IO_TIMEOUT));
                                 let svc_ref = &service;
+                                let conn_state = Arc::clone(&ctl_state);
                                 scope.spawn(move || {
                                     let _permit = permit;
-                                    let _ = serve_rpc_connection(stream, &peer, svc_ref);
+                                    let on_activity = || conn_state.touch_activity();
+                                    let _ = serve_rpc_connection_with_shutdown(
+                                        stream,
+                                        &peer,
+                                        svc_ref,
+                                        conn_state.shutdown_flag(),
+                                        Some(&on_activity),
+                                    );
                                 });
                             }
                             Ok(None) => break,
@@ -1531,7 +1539,7 @@ fn run_dfm_gates<W: Write, E: Write>(
     writer: &mut W,
     err_writer: &mut E,
 ) -> i32 {
-    let report = run_dfm_gates_report(workspace, explicit_path, mode);
+    let report = run_dfm_gates_report(workspace, explicit_path, mode, false);
     if !report.passed {
         if json_output {
             let _ = write_pretty_json(writer, &report.payload);

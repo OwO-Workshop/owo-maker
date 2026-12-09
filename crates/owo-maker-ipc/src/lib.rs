@@ -50,7 +50,7 @@ pub use policy::{
 pub use rpc::{
     HealthResult, HealthStatus, PingResult, RpcClient, RpcErrorObj, RpcRequest, RpcResponse,
     SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams,
-    ToolCallResult, ToolContent, serve_rpc_connection,
+    ToolCallResult, ToolContent, serve_rpc_connection, serve_rpc_connection_with_shutdown,
 };
 pub use security::{
     ApprovalTokenStore, DEFAULT_APPROVAL_TOKEN_TTL_SECS, audit_token_sha256, blake3_hash_bytes,

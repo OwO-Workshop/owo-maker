@@ -643,7 +643,12 @@ impl<B: CadToolBackend> MakerService<B> {
             .map(PathBuf::from);
         let _job = self.active_jobs.begin("maker.dfm_gates");
         self.emit_run_event("owo_maker_dfm_gates", "running", "evaluating release gates");
-        let report = run_dfm_gates_report(&self.config.workspace_root, gates_path.as_deref(), mode);
+        let report = run_dfm_gates_report(
+            &self.config.workspace_root,
+            gates_path.as_deref(),
+            mode,
+            true,
+        );
         if report.passed {
             self.record_run(
                 "owo_maker_dfm_gates",

@@ -5,14 +5,14 @@
 //! - `RULE-036` recursive JSON secret scanner (`scan_json_for_secrets`)
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use owo_cad_fs::{atomic_write_private, read_bounded_private};
+use owo_cad_fs::{atomic_write_private, ensure_private_dir, read_bounded_private};
 use owo_ctl::{AuditToken, is_valid_approval_id};
 use owo_fab_pack::sha256_hex_bytes;
 use serde::{Deserialize, Serialize};
@@ -445,6 +445,7 @@ impl ApprovalTokenStore {
         };
 
         let mut guard = self.tokens.lock().map_err(|_| IpcError::LockPoisoned)?;
+        guard.retain(|_, rec| !rec.consumed && now < rec.expires_at_unix);
         guard.insert(token.clone(), record);
         Ok(token)
     }
@@ -462,7 +463,9 @@ impl ApprovalTokenStore {
             ));
         };
         validate_path_hygiene(dir, "approvals_dir")?;
-        ensure_private_dir(dir)?;
+        ensure_private_dir(dir)
+            .map_err(|err| IpcError::Approval(format!("failed ensuring approvals_dir: {err}")))?;
+        verify_private_dir(dir)?;
 
         let mut raw = [0u8; 16];
         getrandom::fill(&mut raw)
@@ -622,20 +625,6 @@ fn validate_and_mark_consumed(
     Ok(())
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), IpcError> {
-    if !dir.exists() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|source| IpcError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-    }
-    verify_private_dir(dir)
-}
-
 fn acquire_token_lock(dir: &Path) -> Result<TokenLockGuard, IpcError> {
     let lock_path = dir.join(".tokens.lock");
     let file = OpenOptions::new()
@@ -696,6 +685,7 @@ fn scan_value(value: &Value, depth: usize) -> Result<(), String> {
         }
         Value::Object(map) => {
             for (key, val) in map {
+                scan_string_value(key)?;
                 if is_sensitive_key_name(key)
                     && let Value::String(s) = val
                     && !s.trim().is_empty()
@@ -805,8 +795,8 @@ fn scan_string_value(s: &str) -> Result<(), String> {
         return Err("RULE-036 secret rejected: AWS access key pattern detected".to_owned());
     }
 
-    // Authorization header tokens (`Bearer <token>` / `Basic <token>`).
-    if contains_auth_header_token(s, "Bearer ") || contains_auth_header_token(s, "Basic ") {
+    // Authorization header tokens (`Bearer <token>` / `Basic <base64(user:pass)>`), case-insensitive.
+    if contains_bearer_token(s) || contains_basic_auth_token(s) {
         return Err("RULE-036 secret rejected: authorization header token detected".to_owned());
     }
 
@@ -818,76 +808,172 @@ fn scan_string_value(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn has_left_boundary(haystack: &str, byte_pos: usize) -> bool {
+    if byte_pos == 0 {
+        return true;
+    }
+    let prev = haystack.as_bytes()[byte_pos - 1];
+    !(prev.is_ascii_alphanumeric() || prev == b'_')
+}
+
 fn has_token_after_prefix(haystack: &str, prefix: &str, min_tail_len: usize) -> bool {
-    let mut rest = haystack;
-    while let Some(pos) = rest.find(prefix) {
-        let after = &rest[pos + prefix.len()..];
-        let count = after
-            .bytes()
-            .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            .count();
-        if count >= min_tail_len {
-            return true;
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(prefix) {
+        let pos = offset + rel;
+        if has_left_boundary(haystack, pos) {
+            let after = &haystack[pos + prefix.len()..];
+            let count = after
+                .bytes()
+                .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                .count();
+            if count >= min_tail_len {
+                return true;
+            }
         }
-        rest = &rest[pos + prefix.len()..];
+        offset = pos + prefix.len();
     }
     false
 }
 
 fn contains_aws_key_id(haystack: &str) -> bool {
     for prefix in ["AKIA", "ASIA"] {
-        let mut rest = haystack;
-        while let Some(pos) = rest.find(prefix) {
-            let after = &rest[pos + prefix.len()..];
-            let bytes = after.as_bytes();
-            if bytes.len() >= 16
-                && bytes[..16]
-                    .iter()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            {
-                return true;
+        let mut offset = 0;
+        while let Some(rel) = haystack[offset..].find(prefix) {
+            let pos = offset + rel;
+            if has_left_boundary(haystack, pos) {
+                let after = &haystack[pos + prefix.len()..];
+                let bytes = after.as_bytes();
+                if bytes.len() >= 16
+                    && bytes[..16]
+                        .iter()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                {
+                    return true;
+                }
             }
-            rest = &rest[pos + prefix.len()..];
+            offset = pos + prefix.len();
         }
     }
     false
 }
 
-fn contains_auth_header_token(haystack: &str, scheme: &str) -> bool {
-    let mut rest = haystack;
-    while let Some(pos) = rest.find(scheme) {
-        let after = &rest[pos + scheme.len()..];
-        let count = after
-            .bytes()
-            .take_while(|&b| !b.is_ascii_whitespace())
-            .count();
-        if count >= 8 {
-            return true;
+fn contains_bearer_token(haystack: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let scheme = "bearer ";
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(scheme) {
+        let pos = offset + rel;
+        if has_left_boundary(&lower, pos) {
+            let after = &haystack[pos + scheme.len()..];
+            let count = after
+                .bytes()
+                .take_while(|&b| !b.is_ascii_whitespace())
+                .count();
+            if count >= 8 {
+                return true;
+            }
         }
-        rest = &rest[pos + scheme.len()..];
+        offset = pos + scheme.len();
     }
     false
+}
+
+fn contains_basic_auth_token(haystack: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let scheme = "basic ";
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(scheme) {
+        let pos = offset + rel;
+        if has_left_boundary(&lower, pos) {
+            let after = &haystack[pos + scheme.len()..];
+            let token_len = after
+                .bytes()
+                .take_while(|&b| !b.is_ascii_whitespace())
+                .count();
+            let token = &after[..token_len];
+            if is_basic_auth_base64(token) {
+                return true;
+            }
+        }
+        offset = pos + scheme.len();
+    }
+    false
+}
+
+/// Validates RFC 7617 HTTP Basic base64 credentials (`>= 8` chars, valid base64 syntax, and
+/// decodes to UTF-8 containing `:`) so plain-English phrases like `"Basic geometry"` never trigger.
+fn is_basic_auth_base64(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() < 8 || !bytes.len().is_multiple_of(4) {
+        return false;
+    }
+    let mut decoded = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if !is_last || i < 2 {
+                    return false;
+                }
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                if pad > 0 {
+                    return false;
+                }
+                let Some(v) = b64_val(b) else {
+                    return false;
+                };
+                vals[i] = v;
+            }
+        }
+        decoded.push((vals[0] << 2) | (vals[1] >> 4));
+        if pad < 2 {
+            decoded.push((vals[1] << 4) | (vals[2] >> 2));
+        }
+        if pad == 0 {
+            decoded.push((vals[2] << 6) | vals[3]);
+        }
+    }
+    std::str::from_utf8(&decoded).is_ok_and(|s| s.contains(':'))
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
 }
 
 fn contains_jwt(haystack: &str) -> bool {
-    let mut rest = haystack;
-    while let Some(pos) = rest.find("eyJ") {
-        let candidate = &rest[pos..];
-        let token_len = candidate
-            .bytes()
-            .take_while(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-            .count();
-        let token = &candidate[..token_len];
-        let mut parts = token.split('.');
-        if let (Some(h), Some(p), Some(sig), None) =
-            (parts.next(), parts.next(), parts.next(), parts.next())
-            && h.len() >= 6
-            && p.len() >= 6
-            && sig.len() >= 6
-        {
-            return true;
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find("eyJ") {
+        let pos = offset + rel;
+        if has_left_boundary(haystack, pos) {
+            let candidate = &haystack[pos..];
+            let token_len = candidate
+                .bytes()
+                .take_while(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+                .count();
+            let token = &candidate[..token_len];
+            let mut parts = token.split('.');
+            if let (Some(h), Some(p), Some(sig), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && h.len() >= 6
+                && p.len() >= 6
+                && sig.len() >= 6
+            {
+                return true;
+            }
         }
-        rest = &rest[pos + 3..];
+        offset = pos + 3;
     }
     false
 }
@@ -1000,7 +1086,10 @@ mod tests {
             "approval_token": "apr_0123456789abcdef0123456789abcdef",
             "session_id": "ses_0123456789abcdef0123456789abcdef",
             "blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
-            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "gerber": "mask-bottom-copper-2026.gbr",
+            "step": "desk-enclosure-rev01.step",
+            "description": "Basic geometry checks passed"
         });
         assert!(scan_json_for_secrets(&safe).is_ok());
 
@@ -1010,6 +1099,15 @@ mod tests {
         if let Err(msg) = err {
             assert!(!msg.contains(gh));
         }
+
+        // Secret embedded in a JSON object key must also be rejected.
+        let mut key_secret = serde_json::Map::new();
+        key_secret.insert(gh.to_owned(), Value::Bool(true));
+        assert!(scan_json_for_secrets(&Value::Object(key_secret)).is_err());
+
+        // Case-insensitive Bearer and valid RFC 7617 Basic auth must be rejected.
+        assert!(scan_json_for_secrets(&json!({"note": "bearer supersecrettoken123"})).is_err());
+        assert!(scan_json_for_secrets(&json!({"note": "basic dXNlcjpwYXNz"})).is_err());
 
         let aws = "AKIA1234567890ABCDEF";
         assert!(scan_json_for_secrets(&json!({"note": aws})).is_err());
