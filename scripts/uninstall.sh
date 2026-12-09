@@ -333,22 +333,19 @@ if [ "${OWO_UNINSTALL_HOME_ONLY:-0}" != "1" ]; then
         esac
       else
         has_hb_link=0
-        for ui_entry in "${ui_dir}"/*; do
-          [ -e "$ui_entry" ] || [ -L "$ui_entry" ] || continue
-          if [ -L "$ui_entry" ]; then
-            entry_target="$(readlink -- "$ui_entry" || true)"
-            case "$entry_target" in
-              *Cellar/owo-maker/*)
-                has_hb_link=1
-                SYSTEM_BINS_HOMEBREW+=("${ui_entry} -> ${entry_target}")
-                ;;
-              *)
-                echo "ERROR: refusing to remove unexpected symlink in UI bundle dir: ${ui_entry} -> ${entry_target}" >&2
-                exit 1
-                ;;
-            esac
-          fi
-        done
+        while IFS= read -r -d '' ui_entry; do
+          entry_target="$(readlink -- "$ui_entry" || true)"
+          case "$entry_target" in
+            *Cellar/owo-maker/*)
+              has_hb_link=1
+              SYSTEM_BINS_HOMEBREW+=("${ui_entry} -> ${entry_target}")
+              ;;
+            *)
+              echo "ERROR: refusing to remove unexpected symlink in UI bundle dir: ${ui_entry} -> ${entry_target}" >&2
+              exit 1
+              ;;
+          esac
+        done < <(find "$ui_dir" -mindepth 1 -type l -print0)
         if [ "$has_hb_link" -eq 0 ]; then
           SYSTEM_DIRS_TO_REMOVE+=("$ui_dir")
         fi

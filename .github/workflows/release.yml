@@ -236,22 +236,8 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           rm -f -- "$CERT_P12_PATH"
 
-          identities="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH")"
-          identity_matched=0
-          if [[ "$MACOS_SIGN_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
-            if printf '%s\n' "$identities" | grep -Eiq -- "^[[:space:]]*[0-9]+\\)[[:space:]]+${MACOS_SIGN_IDENTITY}[[:space:]]"; then
-              identity_matched=1
-            fi
-          elif printf '%s\n' "$identities" | grep -Fq -- "\"${MACOS_SIGN_IDENTITY}\""; then
-            identity_matched=1
-          fi
-          if [ "$identity_matched" -ne 1 ]; then
-            echo "ERROR: imported certificate keychain does not contain configured MACOS_SIGN_IDENTITY" >&2
-            exit 1
-          fi
-
           BIN="target/aarch64-apple-darwin/release/owo-maker"
-          codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$BIN"
+          codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$MACOS_SIGN_IDENTITY" "$BIN"
           codesign --verify --deep --strict --verbose=2 "$BIN"
 
           CS_INFO="$(codesign -dvv "$BIN" 2>&1)"
@@ -284,15 +270,16 @@ jobs:
           # binary to Apple Notary so Gatekeeper validates the notarization ticket online via CDHash.
           rm -f -- "$NOTARY_ZIP"
           ditto -c -k --keepParent -- "$BIN" "$NOTARY_ZIP"
+          NOTARY_RC=0
           NOTARY_OUT="$(xcrun notarytool submit "$NOTARY_ZIP" \
             --key "$NOTARY_KEY_PATH" \
             --key-id "$APPLE_NOTARY_KEY_ID" \
             --issuer "$APPLE_NOTARY_ISSUER_ID" \
-            --wait 2>&1)"
+            --wait 2>&1)" || NOTARY_RC=$?
           printf '%s\n' "$NOTARY_OUT"
           rm -f -- "$NOTARY_ZIP"
-          if ! printf '%s\n' "$NOTARY_OUT" | grep -q "status: Accepted"; then
-            echo "ERROR: Apple Notarization did not succeed (expected status: Accepted)" >&2
+          if [ "$NOTARY_RC" -ne 0 ] || ! printf '%s\n' "$NOTARY_OUT" | grep -q "status: Accepted"; then
+            echo "ERROR: Apple Notarization failed (exit ${NOTARY_RC}; expected status: Accepted)" >&2
             exit 1
           fi
 
@@ -328,9 +315,25 @@ jobs:
 
       - name: Verify non-release dry-run package
         if: ${{ needs.verify-version-sync.outputs.is_release != 'true' }}
+        env:
+          VERSION: ${{ needs.verify-version-sync.outputs.version }}
+          ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
         run: |
           set -euo pipefail
-          ./scripts/test-packaging.sh
+          DRY_EXTRACT="${RUNNER_TEMP}/dry-run-extract"
+          rm -rf "$DRY_EXTRACT"
+          mkdir -p "$DRY_EXTRACT"
+          tar -C "$DRY_EXTRACT" -xzf "dist/${ARTIFACT}"
+          STAGED_DIR="${DRY_EXTRACT}/owo-maker-${VERSION}-aarch64-apple-darwin"
+          BIN="${STAGED_DIR}/libexec/owo-maker"
+          [ -x "$BIN" ]
+          [ -f "${STAGED_DIR}/share/owo/components/maker.json" ]
+          [ -f "${STAGED_DIR}/share/owo/components/schemas/maker.schema.json" ]
+          [ -f "${STAGED_DIR}/share/owo/components/ui/maker/index.html" ]
+          [ -f "${STAGED_DIR}/share/owo/components/ui/maker/maker.css" ]
+          [ -f "${STAGED_DIR}/share/owo/components/ui/maker/maker.js" ]
+          ./scripts/audit-zero-network.sh "$BIN"
+          "$BIN" --version | grep -qF "$VERSION"
 
       - name: Attest release tarball (Sigstore SLSA provenance)
         id: attest_tarball
@@ -479,15 +482,14 @@ jobs:
           python3 - \
             ".owo-spec/schemas/v1/component-manifest.schema.json" \
             "$MANIFEST" \
-            ".owo-spec/schemas/v1/maker.schema.json" \
-            "$STAGED_DIR" <<'PY'
+            ".owo-spec/schemas/v1/maker.schema.json" <<'PY'
           import json
           import pathlib
           import re
           import sys
 
-          schema_path, manifest_path, spec_maker_schema_path, staged_dir = (
-              pathlib.Path(p) for p in sys.argv[1:5]
+          schema_path, manifest_path, spec_maker_schema_path = (
+              pathlib.Path(p) for p in sys.argv[1:4]
           )
           repo_root = pathlib.Path.cwd()
 
