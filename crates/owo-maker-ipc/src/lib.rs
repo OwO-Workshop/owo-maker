@@ -5,11 +5,16 @@
 compile_error!("owo-maker-ipc only supports Apple Silicon macOS (aarch64-apple-darwin)");
 
 mod approvals;
+mod ctl_daemon;
+mod doctor;
 mod error;
 mod framing;
+mod gates;
+mod launchd;
 mod peer;
 mod policy;
 mod rpc;
+mod security;
 mod service;
 mod stdio;
 mod transport;
@@ -18,8 +23,22 @@ pub use approvals::{
     ApprovalAction, ApprovalDecision, ApprovalStatus, ApprovalStore, DEFAULT_APPROVAL_TTL_SECS,
     MicroApprovalCard,
 };
+pub use ctl_daemon::{
+    CtlDaemonConfig, CtlDaemonHandle, CtlDaemonState, DEFAULT_HEALTH_REPORT_INTERVAL,
+    build_maker_ability_manifest, maker_capabilities, run_ctl_reconnect_loop_ref,
+    run_local_config_watcher, set_current_thread_utility_qos, spawn_ctl_daemon,
+};
+pub use doctor::{
+    BINARY_NAME, DEFAULT_MACOS_FREECAD_BIN, DEFAULT_MACOS_FREECAD_CMD, ENV_OWO_FREECAD_BIN,
+    FREECAD_PATH_NAMES, FREECAD_PROBE_MAX_OUTPUT_BYTES, FREECAD_PROBE_TIMEOUT, FreecadStatus,
+    build_doctor_payload, probe_freecad, resolve_freecad_binary, resolve_freecad_binary_with_seams,
+    write_human_doctor,
+};
 pub use error::IpcError;
 pub use framing::{MAX_FRAME_BYTES, read_frame, read_frame_bytes, write_frame};
+pub use gates::{DfmGatesReport, resolve_confined_gates_path, run_dfm_gates_report};
+pub use launchd::{ControlSocketListener, LAUNCHD_CONTROL_SOCKET_NAME};
+pub use owo_ctl::{PollInterest, PollReady, resolve_socket_path, wait_ready};
 pub use peer::{
     AuditToken, INVALID_AUDIT_TOKEN, PeerCodeSigningIdentity, PeerCredentials,
     validate_audit_token_fields, verify_peer, verify_peer_with_expected_uid,
@@ -31,14 +50,19 @@ pub use policy::{
 pub use rpc::{
     HealthResult, HealthStatus, PingResult, RpcClient, RpcErrorObj, RpcRequest, RpcResponse,
     SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams,
-    ToolCallResult, ToolContent, serve_rpc_connection,
+    ToolCallResult, ToolContent, serve_rpc_connection, serve_rpc_connection_with_shutdown,
+};
+pub use security::{
+    ApprovalTokenStore, DEFAULT_APPROVAL_TOKEN_TTL_SECS, audit_token_sha256, blake3_hash_bytes,
+    blake3_hex, canonical_json_bytes, canonical_json_sha256, scan_json_for_secrets,
 };
 pub use service::{
-    ERROR_CODE_INVALID_PARAMS, ERROR_CODE_POLICY_DENIED, ERROR_CODE_POLICY_OFF,
-    ERROR_CODE_READ_ONLY_MODE, ERROR_CODE_UNKNOWN_TOOL, MAX_RECENT_RUNS, MakerService,
-    MakerServiceConfig, RunRecord, SERVICE_NAME, WIRE_PREFIX, all_service_tool_defs,
-    internal_to_wire_tool, is_known_wire_tool, tool_invocation_requires_write,
-    wire_to_internal_tool,
+    ActiveJobGuard, ActiveJobs, ERROR_CODE_INVALID_PARAMS, ERROR_CODE_POLICY_DENIED,
+    ERROR_CODE_POLICY_OFF, ERROR_CODE_READ_ONLY_MODE, ERROR_CODE_UNKNOWN_TOOL,
+    MAKER_COMMAND_MAPPINGS, MAX_RECENT_RUNS, MakerRunStateEvent, MakerService, MakerServiceConfig,
+    RunEventSink, RunRecord, SERVICE_NAME, WIRE_PREFIX, all_service_tool_defs,
+    command_to_wire_tool, internal_to_wire_tool, is_known_wire_tool,
+    tool_invocation_requires_write, wire_to_command_name, wire_to_internal_tool,
 };
 pub use stdio::{
     DEFAULT_MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, run_maker_mcp_socket_bridge, run_maker_mcp_stdio,

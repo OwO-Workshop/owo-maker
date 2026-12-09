@@ -4,19 +4,21 @@ use std::fs;
 use std::io::{BufRead, ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
 
 use owo_cad_mcp::{
     CadToolBackend, DispatchOutcome, ServerConfig, ToolDomainError, dispatch_tool_call,
 };
-use owo_fab_pack::{
-    DfmCheckRequest, DfmProfile, DfmRuleStatus, ReleaseMode, default_gates_path,
-    evaluate_release_gates, load_release_gates, run_dfm_check,
-};
+use owo_fab_pack::{DfmCheckRequest, DfmProfile, DfmRuleStatus, ReleaseMode, run_dfm_check};
 use owo_maker_config::{MakerConfig, MakerConfigError, default_config_path, load_from_path};
 use owo_maker_ipc::{
-    ConnectionGate, DEFAULT_CONNECTION_IO_TIMEOUT, MAX_CONNECTIONS, MakerService,
-    MakerServiceConfig, UnixIpcListener, default_approvals_dir, default_control_socket_path,
-    default_policy_path, run_maker_mcp_socket_bridge, run_maker_mcp_stdio, serve_rpc_connection,
+    ConnectionGate, ControlSocketListener, CtlDaemonConfig, CtlDaemonState,
+    DEFAULT_CONNECTION_IO_TIMEOUT, LAUNCHD_CONTROL_SOCKET_NAME, MAX_CONNECTIONS, MakerService,
+    MakerServiceConfig, PollInterest, default_approvals_dir, default_control_socket_path,
+    default_policy_path, resolve_socket_path, run_ctl_reconnect_loop_ref, run_dfm_gates_report,
+    run_local_config_watcher, run_maker_mcp_socket_bridge, run_maker_mcp_stdio,
+    serve_rpc_connection_with_shutdown, wait_ready,
 };
 use serde_json::{Map, Value, json};
 
@@ -122,7 +124,8 @@ pub enum CliCommand {
         /// Clamp policy to read-only (`--read-only`).
         read_only: bool,
     },
-    /// Serve Pillar 5 `owo_maker_*` Service RPC v1 over a `0600` `AF_UNIX` `control.sock`.
+    /// Serve Pillar 5 `owo_maker_*` Service RPC v1 over a `0600` `AF_UNIX` `control.sock`
+    /// and connect to `owod.sock` (`owo-ctl/v1`) in the background.
     Serve {
         /// Workspace root directory (`--workspace <dir>`, defaults to `.`).
         workspace: PathBuf,
@@ -138,6 +141,12 @@ pub enum CliCommand {
         approvals_dir: Option<PathBuf>,
         /// Clamp policy to read-only (`--read-only`).
         read_only: bool,
+        /// Adopt `OwoMakerControlSocket` via `launch_activate_socket(3)` (`--launchd`).
+        launchd: bool,
+        /// Exit cleanly after this many idle seconds (`--idle-timeout-secs <N>`, default 120 with `--launchd`).
+        idle_timeout_secs: Option<u64>,
+        /// Optional explicit `owod.sock` path (`--owod-socket <path>`).
+        owod_socket_path: Option<PathBuf>,
     },
     /// Launch the local `owo ui maker` surface via `owo-control` (Mux `owo-ui://` or loopback fallback).
     Ui {
@@ -1009,19 +1018,93 @@ fn parse_mcp_args(args: &[String]) -> Result<CliCommand, String> {
     })
 }
 
-/// Parses `owo-maker serve [--workspace <dir>] [--socket <path>] [--policy <path>] [--profile <name>] [--config <path>] [--approvals-dir <dir>] [--read-only]`.
+/// Parses `owo-maker serve [--workspace <dir>] [--socket <path>] [--policy <path>] [--profile <name>] [--config <path>] [--approvals-dir <dir>] [--read-only] [--launchd] [--idle-timeout-secs <N>] [--owod-socket <path>]`.
 fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
-    let Some(flags) = parse_service_flags(args, "serve")? else {
-        return Ok(CliCommand::Help(HelpTopic::Serve));
-    };
+    let mut workspace = PathBuf::from(".");
+    let mut socket_path: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut profile: Option<String> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut approvals_dir: Option<PathBuf> = None;
+    let mut read_only = false;
+    let mut launchd = false;
+    let mut idle_timeout_secs: Option<u64> = None;
+    let mut owod_socket_path: Option<PathBuf> = None;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--workspace" => {
+                workspace = PathBuf::from(take_path_flag(args, &mut idx, "--workspace")?)
+            }
+            "--policy" => {
+                policy_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--policy")?))
+            }
+            "--profile" => {
+                let val = take_flag_value(args, &mut idx, "--profile", true)?;
+                profile = Some(val.to_owned());
+            }
+            "--socket" => {
+                socket_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--socket")?))
+            }
+            "--config" => {
+                config_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--config")?))
+            }
+            "--approvals-dir" => {
+                approvals_dir = Some(PathBuf::from(take_path_flag(
+                    args,
+                    &mut idx,
+                    "--approvals-dir",
+                )?))
+            }
+            "--read-only" => read_only = true,
+            "--launchd" => launchd = true,
+            "--idle-timeout-secs" => {
+                let raw = take_flag_value(args, &mut idx, "--idle-timeout-secs", true)?;
+                let secs: u64 = raw.parse().map_err(|_| {
+                    format!("invalid --idle-timeout-secs '{raw}' (expected positive integer)")
+                })?;
+                if secs == 0 || secs > MAX_TIMEOUT_SECS {
+                    return Err(format!(
+                        "--idle-timeout-secs must be between 1 and {MAX_TIMEOUT_SECS}"
+                    ));
+                }
+                idle_timeout_secs = Some(secs);
+            }
+            "--owod-socket" => {
+                owod_socket_path = Some(PathBuf::from(take_path_flag(
+                    args,
+                    &mut idx,
+                    "--owod-socket",
+                )?))
+            }
+            "-h" | "--help" => return Ok(CliCommand::Help(HelpTopic::Serve)),
+            other => return Err(format!("unknown flag '{other}' for serve")),
+        }
+        idx += 1;
+    }
+
+    if launchd && socket_path.is_some() {
+        return Err(
+            "serve --launchd cannot be combined with --socket (launchd owns OwoMakerControlSocket)"
+                .to_owned(),
+        );
+    }
+    if launchd && idle_timeout_secs.is_none() {
+        idle_timeout_secs = Some(120);
+    }
+
     Ok(CliCommand::Serve {
-        workspace: flags.workspace,
-        socket_path: flags.socket_path,
-        policy_path: flags.policy_path,
-        profile: flags.profile,
-        config_path: flags.config_path,
-        approvals_dir: flags.approvals_dir,
-        read_only: flags.read_only,
+        workspace,
+        socket_path,
+        policy_path,
+        profile,
+        config_path,
+        approvals_dir,
+        read_only,
+        launchd,
+        idle_timeout_secs,
+        owod_socket_path,
     })
 }
 
@@ -1254,24 +1337,41 @@ where
             config_path,
             approvals_dir,
             read_only,
+            launchd,
+            idle_timeout_secs,
+            owod_socket_path,
         } => {
-            let sock = match socket_path {
-                Some(path) => path,
-                None => match default_control_socket_path() {
-                    Ok(path) => path,
+            let listener = if launchd {
+                match ControlSocketListener::adopt_launchd(LAUNCHD_CONTROL_SOCKET_NAME) {
+                    Ok(l) => l,
                     Err(err) => {
-                        let _ = writeln!(err_writer, "error: {err}");
+                        let _ = writeln!(
+                            err_writer,
+                            "error: failed adopting launchd socket '{LAUNCHD_CONTROL_SOCKET_NAME}': {err}"
+                        );
                         return 1;
                     }
-                },
-            };
-            let listener = match UnixIpcListener::bind(&sock) {
-                Ok(l) => l,
-                Err(err) => {
-                    let _ = writeln!(err_writer, "error: failed binding control.sock: {err}");
-                    return 1;
+                }
+            } else {
+                let sock = match socket_path {
+                    Some(path) => path,
+                    None => match default_control_socket_path() {
+                        Ok(path) => path,
+                        Err(err) => {
+                            let _ = writeln!(err_writer, "error: {err}");
+                            return 1;
+                        }
+                    },
+                };
+                match ControlSocketListener::bind_self_bound(&sock) {
+                    Ok(l) => l,
+                    Err(err) => {
+                        let _ = writeln!(err_writer, "error: failed binding control.sock: {err}");
+                        return 1;
+                    }
                 }
             };
+
             let service_cfg = build_maker_service_config(
                 workspace,
                 policy_path,
@@ -1280,39 +1380,122 @@ where
                 approvals_dir,
                 read_only,
             );
+            let maker_config_path = service_cfg.maker_config_path.clone();
+            let approvals_dir_opt = (!service_cfg.approvals_dir.as_os_str().is_empty())
+                .then(|| service_cfg.approvals_dir.clone());
             let service = MakerService::new(BorrowedBackend(backend), service_cfg);
             let gate = ConnectionGate::new(MAX_CONNECTIONS);
-            let _ = writeln!(
-                err_writer,
-                "owo-maker serve: listening on {}",
-                listener.path().display()
-            );
+            let ctl_state = Arc::new(CtlDaemonState::new());
+
+            let resolved_owod = owod_socket_path.or_else(|| resolve_socket_path().ok());
+            let direct_socket = listener.path().map(Path::to_path_buf);
+
+            if let Some(path) = listener.path() {
+                let _ = writeln!(
+                    err_writer,
+                    "owo-maker serve: listening on {}",
+                    path.display()
+                );
+            } else {
+                let _ = writeln!(
+                    err_writer,
+                    "owo-maker serve: adopted launchd socket '{LAUNCHD_CONTROL_SOCKET_NAME}'"
+                );
+            }
+
+            let idle_limit = idle_timeout_secs.map(Duration::from_secs);
+
             std::thread::scope(|scope| {
-                loop {
-                    match listener.accept_verified() {
-                        Ok((stream, peer)) => {
-                            let Some(permit) = gate.try_enter() else {
+                if let Some(owod_path) = resolved_owod {
+                    let ctl_cfg = CtlDaemonConfig::new(owod_path, direct_socket, approvals_dir_opt);
+                    let svc_ref = &service;
+                    let state_ref = Arc::clone(&ctl_state);
+                    scope.spawn(move || {
+                        run_ctl_reconnect_loop_ref(svc_ref, ctl_cfg, state_ref);
+                    });
+                }
+
+                {
+                    let watcher_state = Arc::clone(&ctl_state);
+                    scope.spawn(move || {
+                        run_local_config_watcher(maker_config_path, watcher_state);
+                    });
+                }
+
+                let poll_step = Duration::from_millis(200);
+                while !ctl_state.is_shutdown_requested() {
+                    if let Some(limit) = idle_limit
+                        && gate.active_count() == 0
+                        && !service.active_jobs().is_busy()
+                        && ctl_state.idle_duration() >= limit
+                    {
+                        let _ = writeln!(
+                            err_writer,
+                            "owo-maker serve: idle timeout ({}s) elapsed; exiting cleanly",
+                            limit.as_secs()
+                        );
+                        ctl_state.request_shutdown();
+                        break;
+                    }
+
+                    let ready =
+                        match wait_ready(listener.as_raw_fd(), PollInterest::Readable, poll_step) {
+                            Ok(r) => r,
+                            Err(err) => {
                                 let _ = writeln!(
                                     err_writer,
-                                    "owo-maker serve: refused peer pid={:?} (connection limit reached)",
-                                    peer.pid
+                                    "owo-maker serve: listener poll error: {err}"
                                 );
                                 continue;
-                            };
-                            let _ = stream.set_read_timeout(Some(DEFAULT_CONNECTION_IO_TIMEOUT));
-                            let _ = stream.set_write_timeout(Some(DEFAULT_CONNECTION_IO_TIMEOUT));
-                            let svc_ref = &service;
-                            scope.spawn(move || {
-                                let _permit = permit;
-                                let _ = serve_rpc_connection(stream, &peer, svc_ref);
-                            });
-                        }
-                        Err(err) => {
-                            let _ = writeln!(err_writer, "owo-maker serve: peer rejected: {err}");
+                            }
+                        };
+                    if !ready.readable {
+                        continue;
+                    }
+
+                    loop {
+                        match listener.try_accept_verified() {
+                            Ok(Some((stream, peer))) => {
+                                ctl_state.touch_activity();
+                                let Some(permit) = gate.try_enter() else {
+                                    let _ = writeln!(
+                                        err_writer,
+                                        "owo-maker serve: refused peer pid={:?} (connection limit reached)",
+                                        peer.pid
+                                    );
+                                    continue;
+                                };
+                                let _ =
+                                    stream.set_read_timeout(Some(DEFAULT_CONNECTION_IO_TIMEOUT));
+                                let _ =
+                                    stream.set_write_timeout(Some(DEFAULT_CONNECTION_IO_TIMEOUT));
+                                let svc_ref = &service;
+                                let conn_state = Arc::clone(&ctl_state);
+                                scope.spawn(move || {
+                                    let _permit = permit;
+                                    let on_activity = || conn_state.touch_activity();
+                                    let _ = serve_rpc_connection_with_shutdown(
+                                        stream,
+                                        &peer,
+                                        svc_ref,
+                                        conn_state.shutdown_flag(),
+                                        Some(&on_activity),
+                                    );
+                                });
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                let _ =
+                                    writeln!(err_writer, "owo-maker serve: peer rejected: {err}");
+                                break;
+                            }
                         }
                     }
                 }
-            })
+
+                ctl_state.request_shutdown();
+            });
+            0
         }
         CliCommand::Ui {
             subpath,
@@ -1347,92 +1530,7 @@ fn is_forbidden_temp_path(path: &Path) -> bool {
         .any(|forbidden| path.starts_with(Path::new(forbidden)))
 }
 
-/// Resolves and confines the `release-gates.toml` path fail-closed against symlink escapes and `/tmp`.
-fn resolve_confined_gates_path(
-    workspace: &Path,
-    explicit_path: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let canonical_workspace = fs::canonicalize(workspace).map_err(|err| {
-        format!(
-            "failed to canonicalize workspace `{}`: {err}",
-            workspace.display()
-        )
-    })?;
-    if is_forbidden_temp_path(&canonical_workspace) {
-        return Err(format!(
-            "workspace `{}` resolves inside forbidden shared temp root",
-            canonical_workspace.display()
-        ));
-    }
-
-    let (candidate, confine_to_workspace) = match explicit_path {
-        Some(p) if p.is_absolute() => (p.to_path_buf(), false),
-        Some(p) => (canonical_workspace.join(p), true),
-        None => (default_gates_path(&canonical_workspace), true),
-    };
-
-    let Some(parent) = candidate.parent() else {
-        return Err(format!(
-            "release gates path `{}` has no parent directory",
-            candidate.display()
-        ));
-    };
-    let Some(file_name) = candidate.file_name() else {
-        return Err(format!(
-            "release gates path `{}` has no file name",
-            candidate.display()
-        ));
-    };
-
-    let canonical_parent = fs::canonicalize(parent).map_err(|err| {
-        format!(
-            "failed to canonicalize release gates directory `{}`: {err}",
-            parent.display()
-        )
-    })?;
-    if is_forbidden_temp_path(&canonical_parent) {
-        return Err(format!(
-            "release gates path `{}` resolves inside forbidden shared temp root",
-            canonical_parent.display()
-        ));
-    }
-    if confine_to_workspace && !canonical_parent.starts_with(&canonical_workspace) {
-        return Err(format!(
-            "release gates path `{}` escapes workspace `{}` via symlink",
-            candidate.display(),
-            canonical_workspace.display()
-        ));
-    }
-
-    Ok(canonical_parent.join(file_name))
-}
-
-/// Emits a `dfm gates` failure in either JSON or plain stderr form.
-fn emit_dfm_gates_error<W: Write, E: Write>(
-    gates_path: &Path,
-    mode_label: &str,
-    err_msg: &str,
-    json_output: bool,
-    writer: &mut W,
-    err_writer: &mut E,
-) -> i32 {
-    if json_output {
-        let payload = json!({
-            "local_only": true,
-            "allow_cloud_upload": false,
-            "gates_path": gates_path.display().to_string(),
-            "mode": mode_label,
-            "passed": false,
-            "error": err_msg,
-        });
-        let _ = write_pretty_json(writer, &payload);
-    } else {
-        let _ = writeln!(err_writer, "error: {err_msg}");
-    }
-    1
-}
-
-/// Evaluates `release-gates.toml` offline via `owo-fab-pack`.
+/// Evaluates `release-gates.toml` offline via the shared `owo-maker-ipc` evaluator.
 fn run_dfm_gates<W: Write, E: Write>(
     workspace: &Path,
     explicit_path: Option<&Path>,
@@ -1441,88 +1539,42 @@ fn run_dfm_gates<W: Write, E: Write>(
     writer: &mut W,
     err_writer: &mut E,
 ) -> i32 {
-    let mode_label = match mode {
-        ReleaseMode::Prototype => "prototype",
-        ReleaseMode::Production => "production",
-    };
-
-    let fallback_path = explicit_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_gates_path(workspace));
-
-    let resolved = match resolve_confined_gates_path(workspace, explicit_path) {
-        Ok(path) => path,
-        Err(err) => {
-            return emit_dfm_gates_error(
-                &fallback_path,
-                mode_label,
-                &err,
-                json_output,
-                writer,
-                err_writer,
-            );
+    let report = run_dfm_gates_report(workspace, explicit_path, mode, false);
+    if !report.passed {
+        if json_output {
+            let _ = write_pretty_json(writer, &report.payload);
+        } else {
+            let msg = report
+                .error
+                .as_deref()
+                .unwrap_or("release gates evaluation failed");
+            let _ = writeln!(err_writer, "error: {msg}");
         }
-    };
+        return 1;
+    }
 
-    let cfg = match load_release_gates(&resolved) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            return emit_dfm_gates_error(
-                &resolved,
-                mode_label,
-                &format!("failed to load release gates: {err}"),
-                json_output,
-                writer,
-                err_writer,
-            );
-        }
-    };
-
-    match evaluate_release_gates(&cfg, mode, resolved.display().to_string()) {
-        Ok(eval) => {
-            let payload = json!({
-                "local_only": true,
-                "allow_cloud_upload": false,
-                "gates_path": resolved.display().to_string(),
-                "mode": mode_label,
-                "passed": true,
-                "hold_banner": eval.hold_banner,
-                "open_blocking_count": eval.snapshot.open_blocking_gate_ids.len(),
-                "open_blocking_ids": eval.snapshot.open_blocking_gate_ids,
-                "gates": eval.snapshot.gates,
-            });
-
-            if json_output {
-                write_pretty_json(writer, &payload)
-            } else {
-                let status = if eval.snapshot.all_blocking_gates_closed {
-                    "PASS"
-                } else {
-                    "PROTOTYPE-HOLD"
-                };
-                if writeln!(
-                    writer,
-                    "dfm gates [{status}] mode={mode_label} path={} open_blocking={}",
-                    resolved.display(),
-                    eval.snapshot.open_blocking_gate_ids.len()
-                )
-                .is_ok()
-                    && writer.flush().is_ok()
-                {
-                    0
-                } else {
-                    1
-                }
-            }
-        }
-        Err(err) => emit_dfm_gates_error(
-            &resolved,
-            mode_label,
-            &err.to_string(),
-            json_output,
+    if json_output {
+        write_pretty_json(writer, &report.payload)
+    } else {
+        let status = if report.all_blocking_gates_closed {
+            "PASS"
+        } else {
+            "PROTOTYPE-HOLD"
+        };
+        if writeln!(
             writer,
-            err_writer,
-        ),
+            "dfm gates [{status}] mode={} path={} open_blocking={}",
+            report.mode_label,
+            report.gates_path.display(),
+            report.open_blocking_count
+        )
+        .is_ok()
+            && writer.flush().is_ok()
+        {
+            0
+        } else {
+            1
+        }
     }
 }
 
@@ -1839,7 +1891,7 @@ USAGE:\n  \
   owo-maker blender <verify|render> [options]\n  \
   owo-maker dfm <check|pcbway|bambu|gates> [options]\n  \
   owo-maker mcp [--workspace <dir>] [--policy <path>] [--profile <name>] [--socket <path>] [--read-only]\n  \
-  owo-maker serve [--workspace <dir>] [--socket <path>] [--policy <path>] [--profile <name>] [--read-only]\n  \
+  owo-maker serve [--workspace <dir>] [--socket <path>] [--launchd] [--idle-timeout-secs <n>] [--owod-socket <path>] [--policy <path>] [--profile <name>] [--read-only]\n  \
   owo-maker ui [--path <subpath>] [--browser] [--detach] [--json] [--no-open]\n  \
   owo-maker --help | --version\n"
         }
@@ -1884,9 +1936,9 @@ USAGE:\n  \
   owo-maker mcp [--workspace <dir>] [--policy <path>] [--profile <name>] [--socket <path>] [--config <path>] [--approvals-dir <dir>] [--read-only]\n"
         }
         HelpTopic::Serve => {
-            "owo-maker serve — Serve Pillar 5 owo_maker_* Service RPC v1 over 0600 AF_UNIX control.sock\n\n\
+            "owo-maker serve — Serve Pillar 5 owo_maker_* Service RPC v1 over 0600 AF_UNIX control.sock and connect to owod.sock (owo-ctl/v1)\n\n\
 USAGE:\n  \
-  owo-maker serve [--workspace <dir>] [--socket <path>] [--policy <path>] [--profile <name>] [--config <path>] [--approvals-dir <dir>] [--read-only]\n"
+  owo-maker serve [--workspace <dir>] [--socket <path>] [--launchd] [--idle-timeout-secs <n>] [--owod-socket <path>] [--policy <path>] [--profile <name>] [--config <path>] [--approvals-dir <dir>] [--read-only]\n"
         }
         HelpTopic::Ui => {
             "owo-maker ui — Launch the local OwO Maker WebView via owo-control (OwO Mux owo-ui:// or loopback browser)\n\n\

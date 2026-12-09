@@ -7,6 +7,7 @@
 set -euo pipefail
 
 BUNDLE_ID="com.owoworkshop.owo-maker"
+LAUNCHD_LABEL="dev.constdecimalserrno.owo-maker"
 KEYCHAIN_SERVICES=("$BUNDLE_ID" "owo-maker")
 SYSTEM_BINS=("/opt/homebrew/bin/owo-maker" "/usr/local/bin/owo-maker")
 
@@ -263,7 +264,7 @@ fi
 # Collect LaunchAgent plists safely (nullglob-free for Bash 3.2).
 LAUNCH_PLISTS=()
 if [ -d "$LAUNCH_AGENTS_DIR" ]; then
-  for plist in "${LAUNCH_AGENTS_DIR}/${BUNDLE_ID}"*.plist; do
+  for plist in "${LAUNCH_AGENTS_DIR}/${BUNDLE_ID}"*.plist "${LAUNCH_AGENTS_DIR}/${LAUNCHD_LABEL}"*.plist; do
     [ -e "$plist" ] || [ -L "$plist" ] || continue
     assert_safe_subpath "$HOME_ROOT" "$plist" "LaunchAgent plist"
     LAUNCH_PLISTS+=("$plist")

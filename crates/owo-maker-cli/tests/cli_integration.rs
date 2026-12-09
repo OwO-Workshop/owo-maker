@@ -1024,3 +1024,102 @@ fn dfm_check_cli_and_mcp_tool_emit_identical_json_across_profiles() -> Result<()
 
     Ok(())
 }
+
+#[test]
+fn serve_parses_launchd_idle_timeout_and_owod_socket_flags() -> Result<(), String> {
+    let args = vec!["serve".to_owned(), "--launchd".to_owned()];
+    match owo_maker_cli::parse_cli_args(&args)? {
+        owo_maker_cli::CliCommand::Serve {
+            launchd,
+            idle_timeout_secs,
+            owod_socket_path,
+            ..
+        } => {
+            assert!(launchd);
+            assert_eq!(idle_timeout_secs, Some(120));
+            assert!(owod_socket_path.is_none());
+        }
+        other => return Err(format!("expected CliCommand::Serve, got {other:?}")),
+    }
+
+    let custom = vec![
+        "serve".to_owned(),
+        "--launchd".to_owned(),
+        "--idle-timeout-secs".to_owned(),
+        "45".to_owned(),
+        "--owod-socket".to_owned(),
+        "/var/owo-example/owod.sock".to_owned(),
+    ];
+    match owo_maker_cli::parse_cli_args(&custom)? {
+        owo_maker_cli::CliCommand::Serve {
+            launchd,
+            idle_timeout_secs,
+            owod_socket_path,
+            ..
+        } => {
+            assert!(launchd);
+            assert_eq!(idle_timeout_secs, Some(45));
+            assert_eq!(
+                owod_socket_path.as_deref(),
+                Some(Path::new("/var/owo-example/owod.sock"))
+            );
+        }
+        other => return Err(format!("expected CliCommand::Serve, got {other:?}")),
+    }
+
+    // --launchd + --socket must fail closed.
+    let conflict = vec![
+        "serve".to_owned(),
+        "--launchd".to_owned(),
+        "--socket".to_owned(),
+        "/var/owo-example/control.sock".to_owned(),
+    ];
+    assert!(owo_maker_cli::parse_cli_args(&conflict).is_err());
+
+    // --idle-timeout-secs 0 must fail closed.
+    let zero_idle = vec![
+        "serve".to_owned(),
+        "--idle-timeout-secs".to_owned(),
+        "0".to_owned(),
+    ];
+    assert!(owo_maker_cli::parse_cli_args(&zero_idle).is_err());
+    Ok(())
+}
+
+#[test]
+fn launchd_plist_template_matches_ticket_23_contract() -> Result<(), String> {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plist_path = manifest_dir
+        .join("..")
+        .join("..")
+        .join("packaging")
+        .join("launchd")
+        .join("dev.constdecimalserrno.owo-maker.plist");
+    let raw = fs::read_to_string(&plist_path)
+        .map_err(|e| format!("read {}: {e}", plist_path.display()))?;
+    for required in [
+        "dev.constdecimalserrno.owo-maker",
+        "__OWO_MAKER_BIN__",
+        "__CONTROL_SOCK_PATH__",
+        "OwoMakerControlSocket",
+        "<integer>384</integer>",
+        "--launchd",
+        "--idle-timeout-secs",
+        "120",
+        "<key>KeepAlive</key>",
+        "<false/>",
+        "<key>RunAtLoad</key>",
+        "<key>ProcessType</key>",
+        "<string>Standard</string>",
+        "<key>ExitTimeOut</key>",
+        "<integer>5</integer>",
+        "<key>ThrottleInterval</key>",
+        "<integer>1</integer>",
+    ] {
+        assert!(
+            raw.contains(required),
+            "launchd plist missing required entry: {required}"
+        );
+    }
+    Ok(())
+}
