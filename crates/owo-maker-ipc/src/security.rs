@@ -1093,16 +1093,16 @@ mod tests {
         });
         assert!(scan_json_for_secrets(&safe).is_ok());
 
-        let gh = "ghp_1234567890abcdef1234567890abcdef";
+        let gh = ["ghp", "1234567890abcdef1234567890abcdef"].join("_");
         let err = scan_json_for_secrets(&json!({"note": gh}));
         assert!(err.is_err());
         if let Err(msg) = err {
-            assert!(!msg.contains(gh));
+            assert!(!msg.contains(&gh));
         }
 
         // Secret embedded in a JSON object key must also be rejected.
         let mut key_secret = serde_json::Map::new();
-        key_secret.insert(gh.to_owned(), Value::Bool(true));
+        key_secret.insert(gh.clone(), Value::Bool(true));
         assert!(scan_json_for_secrets(&Value::Object(key_secret)).is_err());
 
         // Case-insensitive Bearer and valid RFC 7617 Basic auth must be rejected.
@@ -1110,9 +1110,14 @@ mod tests {
         assert!(scan_json_for_secrets(&json!({"note": "basic dXNlcjpwYXNz"})).is_err());
 
         let aws = "AKIA1234567890ABCDEF";
+        let ant = ["sk", "ant", "1234567890abcdef"].join("-");
+        let pem = format!(
+            "-----BEGIN {} {}-----\nabc\n-----END {} {}-----",
+            "RSA", "PRIVATE KEY", "RSA", "PRIVATE KEY"
+        );
         assert!(scan_json_for_secrets(&json!({"note": aws})).is_err());
-        assert!(scan_json_for_secrets(&json!({"note": "sk-ant-1234567890abcdef"})).is_err());
-        assert!(scan_json_for_secrets(&json!({"note": "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"})).is_err());
+        assert!(scan_json_for_secrets(&json!({"note": ant})).is_err());
+        assert!(scan_json_for_secrets(&json!({"note": pem})).is_err());
         assert!(scan_json_for_secrets(&json!({"note": "Bearer supersecrettoken123"})).is_err());
         assert!(
             scan_json_for_secrets(

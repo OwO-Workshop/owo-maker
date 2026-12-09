@@ -68,34 +68,37 @@ impl ControlSocketListener {
             )));
         }
 
-        if fds_ptr.is_null() {
+        let Some(fds_nonnull) = std::ptr::NonNull::new(fds_ptr) else {
             return Err(IpcError::Protocol(format!(
                 "launch_activate_socket('{socket_name}') succeeded with null fd array (cnt={cnt})"
             )));
-        }
+        };
 
-        if cnt != 1 {
-            // SAFETY: `fds_ptr` points to `cnt` `c_int` descriptors allocated by libSystem's malloc.
+        // SAFETY: `launch_activate_socket` returned 0 with a non-null `malloc`-allocated array of
+        // `cnt` `c_int` descriptors. Copy them out into a `Vec` and free the buffer immediately.
+        let fds: Vec<libc::c_int> = unsafe {
+            let slice = std::slice::from_raw_parts(fds_nonnull.as_ptr(), cnt);
+            let copied = slice.to_vec();
+            libc::free(fds_nonnull.as_ptr().cast::<libc::c_void>());
+            copied
+        };
+
+        if fds.len() != 1 {
+            // SAFETY: Every non-negative descriptor in `fds` was handed to us by `launch_activate_socket`.
             unsafe {
-                for idx in 0..cnt {
-                    let fd = *fds_ptr.add(idx);
+                for &fd in &fds {
                     if fd >= 0 {
                         libc::close(fd);
                     }
                 }
-                libc::free(fds_ptr.cast::<libc::c_void>());
             }
             return Err(IpcError::Protocol(format!(
-                "launch_activate_socket('{socket_name}') expected exactly 1 fd, got {cnt}"
+                "launch_activate_socket('{socket_name}') expected exactly 1 fd, got {}",
+                fds.len()
             )));
         }
 
-        // SAFETY: `fds_ptr` is non-null and `cnt == 1`, so index 0 is valid; freed immediately after reading.
-        let raw_fd = unsafe {
-            let fd = *fds_ptr;
-            libc::free(fds_ptr.cast::<libc::c_void>());
-            fd
-        };
+        let raw_fd = fds[0];
 
         if raw_fd < 0 {
             return Err(IpcError::Protocol(format!(

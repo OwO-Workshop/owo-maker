@@ -1048,7 +1048,7 @@ fn serve_parses_launchd_idle_timeout_and_owod_socket_flags() -> Result<(), Strin
         "--idle-timeout-secs".to_owned(),
         "45".to_owned(),
         "--owod-socket".to_owned(),
-        "/Users/example/owod.sock".to_owned(),
+        "/var/owo-example/owod.sock".to_owned(),
     ];
     match owo_maker_cli::parse_cli_args(&custom)? {
         owo_maker_cli::CliCommand::Serve {
@@ -1061,7 +1061,7 @@ fn serve_parses_launchd_idle_timeout_and_owod_socket_flags() -> Result<(), Strin
             assert_eq!(idle_timeout_secs, Some(45));
             assert_eq!(
                 owod_socket_path.as_deref(),
-                Some(Path::new("/Users/example/owod.sock"))
+                Some(Path::new("/var/owo-example/owod.sock"))
             );
         }
         other => return Err(format!("expected CliCommand::Serve, got {other:?}")),
@@ -1072,7 +1072,7 @@ fn serve_parses_launchd_idle_timeout_and_owod_socket_flags() -> Result<(), Strin
         "serve".to_owned(),
         "--launchd".to_owned(),
         "--socket".to_owned(),
-        "/Users/example/control.sock".to_owned(),
+        "/var/owo-example/control.sock".to_owned(),
     ];
     assert!(owo_maker_cli::parse_cli_args(&conflict).is_err());
 

@@ -560,7 +560,7 @@ fn ctl_daemon_secret_rejection_and_approval_token_single_use_binding() -> TestRe
         .map_err(|e| e.to_string())?;
 
     // 1. Secret in arguments -> SECRET_REJECTED without echoing secret.
-    let secret = "ghp_1234567890abcdef1234567890abcdef";
+    let secret = ["ghp", "1234567890abcdef1234567890abcdef"].join("_");
     let mut secret_params = Map::new();
     secret_params.insert(
         "command".to_owned(),
@@ -583,7 +583,7 @@ fn ctl_daemon_secret_rejection_and_approval_token_single_use_binding() -> TestRe
     match read_until_res(&mut stream, 2)? {
         Envelope::ResErr { error, .. } => {
             assert_eq!(error.code, ErrorCode::SecretRejected);
-            assert!(!error.message.contains(secret));
+            assert!(!error.message.contains(&secret));
         }
         other => return Err(format!("expected SECRET_REJECTED, got {other:?}")),
     }
