@@ -226,14 +226,14 @@ impl ActiveJobs {
         }
     }
 
-    /// Returns a bounded snapshot of currently active job labels.
+    /// Returns an atomic `(count, bounded_labels)` snapshot of currently active jobs.
     #[must_use]
-    pub fn snapshot_labels(&self) -> Vec<String> {
+    pub fn snapshot(&self) -> (usize, Vec<String>) {
         let guard = self
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.iter().take(8).cloned().collect()
+        (guard.len(), guard.iter().take(8).cloned().collect())
     }
 
     /// Returns the number of currently active long-running jobs.
@@ -512,9 +512,10 @@ impl<B: CadToolBackend> MakerService<B> {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if err_slot.is_none()
-                && cached
-                    .as_ref()
-                    .is_some_and(|c| c.blake3 == blake3 && c.generation == generation)
+                && cached.as_ref().is_some_and(|c| {
+                    (c.blake3 == blake3 && c.generation == generation)
+                        || (generation > 0 && c.generation > generation)
+                })
             {
                 return Ok(false);
             }
@@ -602,6 +603,29 @@ impl<B: CadToolBackend> MakerService<B> {
             .is_some()
     }
 
+    /// Returns `true` when a brokered config sync error (`alert` state) is currently active.
+    #[must_use]
+    pub fn has_brokered_config_error(&self) -> bool {
+        self.brokered_config_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// Returns `true` iff `blake3` matches the currently cached brokered config with no active error.
+    #[must_use]
+    pub fn matches_clean_brokered_config_hash(&self, blake3: &str) -> bool {
+        let cached = self
+            .brokered_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let err_slot = self
+            .brokered_config_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        err_slot.is_none() && cached.as_ref().is_some_and(|c| c.blake3 == blake3)
+    }
+
     /// Returns the monotonic live state revision counter bumped on job, run, approval, or config changes.
     #[must_use]
     pub fn state_revision(&self) -> u64 {
@@ -635,8 +659,7 @@ impl<B: CadToolBackend> MakerService<B> {
                     .count()
             })
             .unwrap_or(0);
-        let active_labels = self.active_jobs.snapshot_labels();
-        let active_count = self.active_jobs.active_count();
+        let (active_count, active_labels) = self.active_jobs.snapshot();
         let latest_run = self
             .recent_runs
             .lock()

@@ -6,7 +6,6 @@ use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use owo_cad_fs::{atomic_write_private, read_bounded_private};
@@ -176,11 +175,28 @@ impl ApprovalStore {
         diff_preview: impl Into<String>,
         action: ApprovalAction,
     ) -> Result<MicroApprovalCard, IpcError> {
+        self.stage_with_prefix("", wire_tool, summary, target_paths, diff_preview, action)
+    }
+
+    fn stage_with_prefix(
+        &self,
+        prefix: &str,
+        wire_tool: impl Into<String>,
+        summary: impl Into<String>,
+        target_paths: Vec<String>,
+        diff_preview: impl Into<String>,
+        action: ApprovalAction,
+    ) -> Result<MicroApprovalCard, IpcError> {
         self.ensure_verified_dir()?;
         let now = unix_now_secs()?;
-        let approval_id = generate_approval_id()?;
+        let raw_id = generate_approval_id()?;
+        let approval_id = if prefix.is_empty() {
+            raw_id
+        } else {
+            format!("{prefix}{raw_id}")
+        };
         let card = MicroApprovalCard {
-            approval_id: approval_id.clone(),
+            approval_id,
             service: "maker".to_owned(),
             wire_tool: wire_tool.into(),
             summary: summary.into(),
@@ -240,6 +256,10 @@ impl ApprovalStore {
 
     /// Lists all Micro-Approval Cards stored in `self.dir`, sorted by creation time ascending.
     pub fn list(&self) -> Result<Vec<MicroApprovalCard>, IpcError> {
+        self.list_inner(false)
+    }
+
+    fn list_inner(&self, ignore_foreign: bool) -> Result<Vec<MicroApprovalCard>, IpcError> {
         match fs::symlink_metadata(&self.dir) {
             Ok(_) => verify_private_dir(&self.dir)?,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -264,10 +284,54 @@ impl ApprovalStore {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && validate_approval_id(stem).is_ok()
-                && let Some(card) = self.get(stem)?
-            {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_approval_id(stem).is_err() {
+                continue;
+            }
+            if ignore_foreign {
+                // Reject symlinks fail-closed even for non-maker files in the shared directory,
+                // while tolerating concurrent removal of sibling service cards.
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(IpcError::SymlinkRefused(path));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(source) => return Err(IpcError::Io { path, source }),
+                }
+                let filename = format!("{stem}.json");
+                let bytes = match read_bounded_private(
+                    &self.dir,
+                    Path::new(&filename),
+                    MAX_APPROVAL_CARD_BYTES as u64,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(owo_cad_fs::CadFsError::Io { ref source, .. })
+                        if source.kind() == ErrorKind::NotFound =>
+                    {
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(IpcError::Approval(format!(
+                            "failed reading approval card: {err}"
+                        )));
+                    }
+                };
+                let Ok(mut card) = serde_json::from_slice::<MicroApprovalCard>(&bytes) else {
+                    continue;
+                };
+                if card.approval_id != stem || card.service != "maker" {
+                    continue;
+                }
+                if card.status == ApprovalStatus::Pending
+                    && unix_now_secs()? >= card.expires_at_unix
+                {
+                    card.status = ApprovalStatus::Expired;
+                }
+                cards.push(card);
+            } else if let Some(card) = self.get(stem)? {
                 cards.push(card);
             }
         }
@@ -426,19 +490,9 @@ impl ApprovalBackend for ApprovalStore {
 /// Coexists safely with cards written by `owod` or other OwO products (ignoring non-`maker`
 /// JSON records on [`Self::list`]) while preserving every Pillar 5 invariant: single-use
 /// `flock(LOCK_EX)` resolution, replay rejection, and fail-closed TTL expiry.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct OwodApprovalBackend {
     inner: ApprovalStore,
-    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
-impl std::fmt::Debug for OwodApprovalBackend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OwodApprovalBackend")
-            .field("dir", &self.inner.dir)
-            .field("ttl_secs", &self.inner.ttl_secs)
-            .finish()
-    }
 }
 
 impl OwodApprovalBackend {
@@ -447,7 +501,6 @@ impl OwodApprovalBackend {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             inner: ApprovalStore::new(dir),
-            on_change: None,
         }
     }
 
@@ -456,20 +509,6 @@ impl OwodApprovalBackend {
     pub fn with_ttl(dir: PathBuf, ttl_secs: u64) -> Self {
         Self {
             inner: ApprovalStore::with_ttl(dir, ttl_secs),
-            on_change: None,
-        }
-    }
-
-    /// Registers a notification callback invoked after staging or resolving a card.
-    #[must_use]
-    pub fn with_on_change(mut self, callback: Arc<dyn Fn() + Send + Sync>) -> Self {
-        self.on_change = Some(callback);
-        self
-    }
-
-    fn notify_change(&self) {
-        if let Some(ref cb) = self.on_change {
-            cb();
         }
     }
 }
@@ -483,25 +522,14 @@ impl ApprovalBackend for OwodApprovalBackend {
         diff_preview: &str,
         action: ApprovalAction,
     ) -> Result<MicroApprovalCard, IpcError> {
-        self.inner.ensure_verified_dir()?;
-        let now = unix_now_secs()?;
-        let approval_id = format!("apr_{}", generate_approval_id()?);
-        let card = MicroApprovalCard {
-            approval_id,
-            service: "maker".to_owned(),
-            wire_tool: wire_tool.to_owned(),
-            summary: summary.to_owned(),
+        self.inner.stage_with_prefix(
+            "apr_",
+            wire_tool,
+            summary,
             target_paths,
-            diff_preview: diff_preview.to_owned(),
+            diff_preview,
             action,
-            status: ApprovalStatus::Pending,
-            created_at_unix: now,
-            expires_at_unix: now.saturating_add(self.inner.ttl_secs),
-            resolved_at_unix: None,
-        };
-        self.inner.persist_card(&card)?;
-        self.notify_change();
-        Ok(card)
+        )
     }
 
     fn get(&self, approval_id: &str) -> Result<Option<MicroApprovalCard>, IpcError> {
@@ -509,65 +537,7 @@ impl ApprovalBackend for OwodApprovalBackend {
     }
 
     fn list(&self) -> Result<Vec<MicroApprovalCard>, IpcError> {
-        match fs::symlink_metadata(&self.inner.dir) {
-            Ok(_) => verify_private_dir(&self.inner.dir)?,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(source) => {
-                return Err(IpcError::Io {
-                    path: self.inner.dir.clone(),
-                    source,
-                });
-            }
-        }
-        let entries = fs::read_dir(&self.inner.dir).map_err(|source| IpcError::Io {
-            path: self.inner.dir.clone(),
-            source,
-        })?;
-        let mut cards = Vec::new();
-        for entry_res in entries {
-            let entry = entry_res.map_err(|source| IpcError::Io {
-                path: self.inner.dir.clone(),
-                source,
-            })?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if validate_approval_id(stem).is_err() {
-                continue;
-            }
-            // Reject symlinks fail-closed even for non-maker files in the shared directory.
-            let meta = fs::symlink_metadata(&path).map_err(|source| IpcError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            if meta.file_type().is_symlink() {
-                return Err(IpcError::SymlinkRefused(path));
-            }
-            let filename = format!("{stem}.json");
-            let bytes = read_bounded_private(
-                &self.inner.dir,
-                Path::new(&filename),
-                MAX_APPROVAL_CARD_BYTES as u64,
-            )
-            .map_err(|err| IpcError::Approval(format!("failed reading approval card: {err}")))?;
-            // Coexist with cards written by `owod` or other services: only include valid Maker cards.
-            let Ok(mut card) = serde_json::from_slice::<MicroApprovalCard>(&bytes) else {
-                continue;
-            };
-            if card.approval_id != stem || card.service != "maker" {
-                continue;
-            }
-            if card.status == ApprovalStatus::Pending && unix_now_secs()? >= card.expires_at_unix {
-                card.status = ApprovalStatus::Expired;
-            }
-            cards.push(card);
-        }
-        cards.sort_by_key(|c| (c.created_at_unix, c.approval_id.clone()));
-        Ok(cards)
+        self.inner.list_inner(true)
     }
 
     fn resolve(
@@ -575,9 +545,7 @@ impl ApprovalBackend for OwodApprovalBackend {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<MicroApprovalCard, IpcError> {
-        let card = self.inner.resolve(approval_id, decision)?;
-        self.notify_change();
-        Ok(card)
+        self.inner.resolve(approval_id, decision)
     }
 
     fn backend_name(&self) -> &'static str {

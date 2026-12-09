@@ -15,7 +15,7 @@
 //!   `mcp-policy.toml`, Pillar 5 single-use `approval_token` binding, and `(file, blake3)` echo
 //!   suppression shared with the standalone local `kqueue` `maker.toml` watcher.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
@@ -377,7 +377,6 @@ pub struct CtlDaemonState {
     last_hashes: Mutex<HashMap<String, String>>,
     config_reload_count: AtomicUsize,
     theme_update_count: AtomicUsize,
-    state_publish_count: AtomicUsize,
 }
 
 impl Default for CtlDaemonState {
@@ -401,7 +400,6 @@ impl CtlDaemonState {
             last_hashes: Mutex::new(HashMap::new()),
             config_reload_count: AtomicUsize::new(0),
             theme_update_count: AtomicUsize::new(0),
-            state_publish_count: AtomicUsize::new(0),
         }
     }
 
@@ -414,12 +412,6 @@ impl CtlDaemonState {
     #[must_use]
     pub fn is_sleeping(&self) -> bool {
         self.sleeping.load(Ordering::SeqCst) || self.draining.load(Ordering::SeqCst)
-    }
-
-    /// Returns the number of `state.publish` frames emitted across sessions.
-    #[must_use]
-    pub fn state_publish_count(&self) -> usize {
-        self.state_publish_count.load(Ordering::SeqCst)
     }
 
     /// Returns `true` if `(key, blake3)` is already recorded in the echo-suppression table.
@@ -829,18 +821,14 @@ fn write_frame_nonblocking(
 
 struct SessionBrokerState {
     next_req_id: u64,
-    pending_subscribes: HashSet<u64>,
-    pending_config_gets: HashMap<u64, bool>,
-    inflight_config_blake3: Option<String>,
+    pending_config_gets: HashMap<u64, (bool, Option<String>)>,
 }
 
 impl SessionBrokerState {
     fn new() -> Self {
         Self {
             next_req_id: 1_000,
-            pending_subscribes: HashSet::new(),
             pending_config_gets: HashMap::new(),
-            inflight_config_blake3: None,
         }
     }
 
@@ -850,22 +838,23 @@ impl SessionBrokerState {
         id
     }
 
+    fn has_inflight_blake3(&self, blake3: &str) -> bool {
+        self.pending_config_gets
+            .values()
+            .any(|(_, expected)| expected.as_deref() == Some(blake3))
+    }
+
     fn send_subscribe(&mut self, tx: &mpsc::SyncSender<Envelope>) {
         let params = EventSubscribeParams {
             topics: vec!["config.maker.changed".to_owned()],
         };
         if let Ok(map) = struct_to_map(&params) {
             let id = self.alloc_req_id();
-            if tx
-                .try_send(Envelope::Req {
-                    id,
-                    method: "event.subscribe".to_owned(),
-                    params: map,
-                })
-                .is_ok()
-            {
-                self.pending_subscribes.insert(id);
-            }
+            let _ = tx.try_send(Envelope::Req {
+                id,
+                method: "event.subscribe".to_owned(),
+                params: map,
+            });
         }
     }
 
@@ -888,8 +877,8 @@ impl SessionBrokerState {
                 })
                 .is_ok()
             {
-                self.pending_config_gets.insert(id, is_initial);
-                self.inflight_config_blake3 = expected_blake3;
+                self.pending_config_gets
+                    .insert(id, (is_initial, expected_blake3));
             }
         }
     }
@@ -1027,10 +1016,8 @@ where
         let mut last_state_published_at = Instant::now();
         let _ = tx.try_send(build_health_report_envelope(service));
         let _ = tx.try_send(build_readiness_envelope(service, last_draining));
-        if let Some(env) = build_state_publish_envelope(service, last_published_sleeping)
-            && tx.try_send(env).is_ok()
-        {
-            state.state_publish_count.fetch_add(1, Ordering::SeqCst);
+        if let Some(env) = build_state_publish_envelope(service, last_published_sleeping) {
+            let _ = tx.try_send(env);
         }
 
         let inflight = Arc::new(AtomicUsize::new(0));
@@ -1060,14 +1047,15 @@ where
             if sleeping_changed
                 || (state_dirty && last_state_published_at.elapsed() >= config.state_debounce)
             {
-                if let Some(env) = build_state_publish_envelope(service, cur_sleeping)
-                    && tx.try_send(env).is_ok()
-                {
-                    state.state_publish_count.fetch_add(1, Ordering::SeqCst);
+                let sent = match build_state_publish_envelope(service, cur_sleeping) {
+                    Some(env) => tx.try_send(env).is_ok(),
+                    None => true,
+                };
+                if sent {
+                    last_published_rev = cur_rev;
+                    last_published_sleeping = cur_sleeping;
+                    last_state_published_at = Instant::now();
                 }
-                last_published_rev = cur_rev;
-                last_published_sleeping = cur_sleeping;
-                last_state_published_at = Instant::now();
             }
 
             let debounce_remaining = if cur_rev != last_published_rev {
@@ -1155,9 +1143,8 @@ where
             && !last_published_sleeping
             && !writer_dead.load(Ordering::SeqCst)
             && let Some(env) = build_state_publish_envelope(service, true)
-            && tx.try_send(env).is_ok()
         {
-            state.state_publish_count.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.try_send(env);
         }
 
         if state.is_shutdown_requested() {
@@ -1229,11 +1216,7 @@ fn handle_inbound_res_ok<B: CadToolBackend>(
     state: &Arc<CtlDaemonState>,
     broker: &mut SessionBrokerState,
 ) {
-    if broker.pending_subscribes.remove(&id) {
-        return;
-    }
-    if let Some(is_initial) = broker.pending_config_gets.remove(&id) {
-        broker.inflight_config_blake3 = None;
+    if let Some((is_initial, _)) = broker.pending_config_gets.remove(&id) {
         match serde_json::from_value::<ConfigGetResult>(Value::Object(result)) {
             Ok(parsed) => {
                 if let Err(err) = parsed.validate() {
@@ -1269,17 +1252,11 @@ fn handle_inbound_res_err<B: CadToolBackend>(
     service: &MakerService<B>,
     broker: &mut SessionBrokerState,
 ) {
-    if broker.pending_subscribes.remove(&id) {
-        return;
-    }
-    if broker.pending_config_gets.remove(&id).is_some() {
-        broker.inflight_config_blake3 = None;
-        if error.code != ErrorCode::MethodNotFound {
-            service.record_brokered_config_error(format!(
-                "owod config.get failed ({:?}): {}",
-                error.code, error.message
-            ));
-        }
+    if broker.pending_config_gets.remove(&id).is_some() && error.code != ErrorCode::MethodNotFound {
+        service.record_brokered_config_error(format!(
+            "owod config.get failed ({:?}): {}",
+            error.code, error.message
+        ));
     }
 }
 
@@ -1432,11 +1409,6 @@ where
                     }
                     let force = parsed.force.unwrap_or(false);
                     state.draining.store(true, Ordering::SeqCst);
-                    if let Some(env) = build_state_publish_envelope(service, true)
-                        && tx.try_send(env).is_ok()
-                    {
-                        state.state_publish_count.fetch_add(1, Ordering::SeqCst);
-                    }
                     if tx
                         .try_send(build_readiness_envelope(service, true))
                         .is_err()
@@ -1570,9 +1542,16 @@ fn handle_config_changed_notification<B: CadToolBackend>(
         let _ = state.check_and_record_hash(&parsed.file, &parsed.blake3);
         return;
     }
-    if state.has_recorded_hash("maker.toml", &parsed.blake3)
-        || broker.inflight_config_blake3.as_deref() == Some(parsed.blake3.as_str())
-    {
+    if broker.has_inflight_blake3(&parsed.blake3) {
+        return;
+    }
+    let suppressed = if service.has_brokered_config() {
+        service.matches_clean_brokered_config_hash(&parsed.blake3)
+    } else {
+        !service.has_brokered_config_error()
+            && state.has_recorded_hash("maker.toml", &parsed.blake3)
+    };
+    if suppressed {
         return;
     }
     broker.send_config_get(tx, false, Some(parsed.blake3.clone()));

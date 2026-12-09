@@ -681,6 +681,180 @@ fn brokered_config_sync_hydrates_updates_echo_suppresses_and_rejects_invalid_fai
         Some(false)
     );
 
+    // Reverting back to LKG hash_v1 while in Alert state must NOT be echo-suppressed;
+    // it must fetch config.get and clear Alert (summary_state = idle, config_sync.valid = true).
+    let mut revert_params = Map::new();
+    revert_params.insert("topic".to_owned(), json!("config.maker.changed"));
+    revert_params.insert("source_service".to_owned(), json!("control"));
+    revert_params.insert(
+        "payload".to_owned(),
+        json!({
+            "file": "maker.toml",
+            "generation": 3,
+            "blake3": hash_v1,
+            "changed_keys": ["local_only"]
+        }),
+    );
+    write_frame(
+        &mut stream,
+        &Envelope::Notify {
+            method: "event.emit".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: revert_params,
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut v3_req_id = None;
+    let deadline3 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline3 && v3_req_id.is_none() {
+        if let Ok(Envelope::Req { id, method, .. }) =
+            read_frame(&mut stream, owo_ctl::MAX_FRAME_BYTES)
+            && method == "config.get"
+        {
+            v3_req_id = Some(id);
+        }
+    }
+    let v3_id = v3_req_id.ok_or_else(|| {
+        "expected config.get when reverting invalid config back to LKG".to_owned()
+    })?;
+    let recovered_cfg = ConfigGetResult {
+        file: "maker.toml".to_owned(),
+        generation: 3,
+        blake3: hash_v1.clone(),
+        config: serde_json::from_value(json!({
+            "schema_version": 1,
+            "local_only": true,
+            "dfm": { "enabled": false, "allow_cloud_upload": false }
+        }))
+        .map_err(|e| e.to_string())?,
+    };
+    let recovered_map = serde_json::to_value(&recovered_cfg)
+        .map_err(|e| e.to_string())?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "expected object".to_owned())?;
+    write_frame(
+        &mut stream,
+        &Envelope::ResOk {
+            id: v3_id,
+            result: recovered_map,
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let cleared = wait_for_state_publish(
+        &mut stream,
+        Duration::from_secs(3),
+        "alert cleared on LKG revert",
+        |sp| {
+            sp.summary_state == Some(SummaryState::Idle)
+                && sp
+                    .payload
+                    .get("config_sync")
+                    .and_then(|c| c.get("valid"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+        },
+    )?;
+    assert_eq!(
+        cleared.payload.get("summary_state").and_then(Value::as_str),
+        Some("idle")
+    );
+
+    // Pre-recording a new hash in local CtlDaemonState (simulating kqueue watcher firing first)
+    // must NOT suppress brokered config.maker.changed refresh while brokered sync is active.
+    let hash_v4 = "4".repeat(64);
+    assert!(state.check_and_record_hash("maker.toml", &hash_v4));
+    let mut v4_params = Map::new();
+    v4_params.insert("topic".to_owned(), json!("config.maker.changed"));
+    v4_params.insert("source_service".to_owned(), json!("control"));
+    v4_params.insert(
+        "payload".to_owned(),
+        json!({
+            "file": "maker.toml",
+            "generation": 4,
+            "blake3": hash_v4,
+            "changed_keys": ["dfm.enabled"]
+        }),
+    );
+    write_frame(
+        &mut stream,
+        &Envelope::Notify {
+            method: "event.emit".to_owned(),
+            seq: None,
+            ts_ms: None,
+            params: v4_params,
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut v4_req_id = None;
+    let deadline4 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline4 && v4_req_id.is_none() {
+        if let Ok(Envelope::Req { id, method, .. }) =
+            read_frame(&mut stream, owo_ctl::MAX_FRAME_BYTES)
+            && method == "config.get"
+        {
+            v4_req_id = Some(id);
+        }
+    }
+    let v4_id = v4_req_id.ok_or_else(|| {
+        "expected config.get even when local watcher already recorded hash".to_owned()
+    })?;
+    let v4_cfg = ConfigGetResult {
+        file: "maker.toml".to_owned(),
+        generation: 4,
+        blake3: hash_v4,
+        config: serde_json::from_value(json!({
+            "schema_version": 1,
+            "local_only": true,
+            "dfm": { "enabled": true, "allow_cloud_upload": false }
+        }))
+        .map_err(|e| e.to_string())?,
+    };
+    let v4_map = serde_json::to_value(&v4_cfg)
+        .map_err(|e| e.to_string())?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "expected object".to_owned())?;
+    write_frame(
+        &mut stream,
+        &Envelope::ResOk {
+            id: v4_id,
+            result: v4_map,
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    let wait_v4 = Instant::now();
+    while wait_v4.elapsed() < Duration::from_secs(2) {
+        let cur = service.invoke_tool("owo_maker_config_get", &json!({}));
+        if let Ok(val) = serde_json::from_str::<Value>(&cur.content[0].text)
+            && val
+                .get("config")
+                .and_then(|c| c.get("dfm"))
+                .and_then(|d| d.get("enabled"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let v4_res = service.invoke_tool("owo_maker_config_get", &json!({}));
+    let v4_json: Value = serde_json::from_str(&v4_res.content[0].text)
+        .map_err(|e| format!("parse v4 config_get: {e}"))?;
+    assert_eq!(
+        v4_json
+            .get("config")
+            .and_then(|c| c.get("dfm"))
+            .and_then(|d| d.get("enabled"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
     // Disconnect owod -> Pillar 1 standalone fallback restores local disk maker.toml (dfm.enabled = true).
     drop(stream);
     drop(listener);
