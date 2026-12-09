@@ -15,6 +15,7 @@ getrandom.workspace = true
 libc.workspace = true
 owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
 owo-cad-mcp = { version = "=0.1.0", path = "../owo-cad-mcp" }
+owo-ctl = { version = "=0.1.0", path = "../../.owo-spec/crates/owo-ctl" }
 owo-fab-pack = { version = "=0.1.0", path = "../owo-fab-pack" }
 owo-maker-config = { version = "=0.1.0", path = "../owo-maker-config" }
 serde.workspace = true

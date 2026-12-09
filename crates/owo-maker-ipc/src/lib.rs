@@ -20,7 +20,10 @@ pub use approvals::{
 };
 pub use error::IpcError;
 pub use framing::{MAX_FRAME_BYTES, read_frame, read_frame_bytes, write_frame};
-pub use peer::{PeerCredentials, verify_peer, verify_peer_with_expected_uid};
+pub use peer::{
+    AuditToken, INVALID_AUDIT_TOKEN, PeerCodeSigningIdentity, PeerCredentials,
+    validate_audit_token_fields, verify_peer, verify_peer_with_expected_uid,
+};
 pub use policy::{
     DEFAULT_MAKER_SERVICE_MODE, LoadedPolicy, MAX_POLICY_BYTES, MCP_POLICY_FILENAME, PolicyTier,
     default_policy_path, default_policy_path_with_env, load_maker_policy, parse_maker_policy_toml,
@@ -44,6 +47,6 @@ pub use transport::{
     ConnectionGate, ConnectionPermit, DEFAULT_CONNECTION_IO_TIMEOUT, ENV_OWO_RUNTIME_DIR,
     MAX_CONNECTIONS, MAX_SUN_PATH_BYTES, UnixIpcListener, connect_verified, default_approvals_dir,
     default_approvals_dir_with_env, default_control_socket_path,
-    default_control_socket_path_with_env, serve_next, validate_socket_path, verify_private_dir,
-    verify_socket_file,
+    default_control_socket_path_with_env, default_control_socket_path_with_env_and_darwin_tmp,
+    serve_next, validate_socket_path, verify_private_dir, verify_socket_file,
 };

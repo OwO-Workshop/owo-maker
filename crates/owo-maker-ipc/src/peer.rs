@@ -1,17 +1,11 @@
-//! macOS `AF_UNIX` peer credential verification (`getpeereid()` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`).
+//! macOS `AF_UNIX` peer credential verification backed by `.owo-spec/crates/owo-ctl`
+//! (`getpeereid`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, `libbsm`, and offline `Security.framework`).
 
 use std::os::fd::RawFd;
 
-use crate::error::IpcError;
+pub use owo_ctl::{AuditToken, INVALID_AUDIT_TOKEN, PeerCodeSigningIdentity};
 
-/// macOS `<sys/un.h>` `SOL_LOCAL` option for peer process ID.
-const LOCAL_PEERPID: libc::c_int = 0x002;
-/// macOS `<sys/un.h>` `SOL_LOCAL` option for peer `audit_token_t` (`[u32; 8]`).
-const LOCAL_PEERTOKEN: libc::c_int = 0x006;
-/// Index of effective UID (`euid`) inside Darwin `audit_token_t.val[8]`.
-const AUDIT_TOKEN_EUID_INDEX: usize = 1;
-/// Index of process ID (`pid`) inside Darwin `audit_token_t.val[8]`.
-const AUDIT_TOKEN_PID_INDEX: usize = 5;
+use crate::error::IpcError;
 
 /// Verified peer credentials extracted from a connected macOS `AF_UNIX` stream socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,8 +16,25 @@ pub struct PeerCredentials {
     pub gid: u32,
     /// Peer process ID from `LOCAL_PEERPID`, when available.
     pub pid: Option<i32>,
+    /// Verified process `pidversion` decoded via `libbsm`.
+    pub pidversion: i32,
     /// Verified macOS `audit_token_t` (`[u32; 8]`, 32 bytes) from `LOCAL_PEERTOKEN`.
-    pub audit_token: [u32; 8],
+    pub audit_token: AuditToken,
+    /// Offline `Security.framework` code-signing identity verified with `kSecCSNoNetworkAccess`.
+    pub code_signing: Option<PeerCodeSigningIdentity>,
+}
+
+impl From<owo_ctl::VerifiedPeer> for PeerCredentials {
+    fn from(peer: owo_ctl::VerifiedPeer) -> Self {
+        Self {
+            uid: peer.euid,
+            gid: peer.egid,
+            pid: (peer.pid > 0).then_some(peer.pid),
+            pidversion: peer.pidversion,
+            audit_token: peer.audit_token,
+            code_signing: peer.code_signing,
+        }
+    }
 }
 
 /// Returns the current process effective UID.
@@ -32,13 +43,35 @@ pub(crate) fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Verifies peer credentials on a connected macOS `AF_UNIX` socket against the current `geteuid()`:
-/// 1. Calls `getpeereid()` and requires `peer_uid == geteuid()` (fail-closed).
-/// 2. Queries `LOCAL_PEERPID` via `getsockopt(SOL_LOCAL, LOCAL_PEERPID)`.
-/// 3. Queries `LOCAL_PEERTOKEN` (`audit_token_t`) via `getsockopt(SOL_LOCAL, LOCAL_PEERTOKEN)` and
-///    requires a full 32-byte token whose effective UID matches `geteuid()`.
+/// Returns the default fail-closed `owo-ctl` peer authentication policy for `owo-maker`
+/// (mandatory `getpeereid`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, `libbsm`, and offline
+/// `Security.framework` code-signature verification).
+#[must_use]
+pub(crate) fn default_peer_auth_policy() -> owo_ctl::PeerAuthPolicy {
+    owo_ctl::PeerAuthPolicy {
+        verify_code_signing: true,
+        ..owo_ctl::PeerAuthPolicy::default()
+    }
+}
+
+/// Validates a raw 32-byte `audit_token_t`, rejecting all-zero and `INVALID_AUDIT_TOKEN`
+/// (`[u32::MAX; 8]`) tokens and cross-checking `euid`, `egid`, and `pid`.
+pub fn validate_audit_token_fields(
+    audit_token: &AuditToken,
+    expected_euid: u32,
+    expected_egid: Option<u32>,
+    expected_pid: Option<i32>,
+) -> Result<(), IpcError> {
+    owo_ctl::validate_audit_token_fields(audit_token, expected_euid, expected_egid, expected_pid)
+        .map_err(IpcError::from)
+}
+
+/// Verifies peer credentials on a connected macOS `AF_UNIX` socket against `geteuid()` using
+/// `owo-ctl` (`getpeereid`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, `libbsm`, and offline
+/// `Security.framework` code signing).
 pub fn verify_peer(fd: RawFd) -> Result<PeerCredentials, IpcError> {
-    verify_peer_with_expected_uid(fd, current_euid())
+    let verified = owo_ctl::verify_peer_with_policy(fd, &default_peer_auth_policy())?;
+    Ok(PeerCredentials::from(verified))
 }
 
 /// Verifies peer credentials on `fd` against an explicit `expected_uid` (test seam for UID-mismatch checks).
@@ -46,83 +79,18 @@ pub fn verify_peer_with_expected_uid(
     fd: RawFd,
     expected_uid: u32,
 ) -> Result<PeerCredentials, IpcError> {
-    let mut peer_uid: libc::uid_t = 0;
-    let mut peer_gid: libc::gid_t = 0;
-
-    // SAFETY: `peer_uid` and `peer_gid` are valid stack pointers; `fd` is passed to `getpeereid`.
-    let rc = unsafe { libc::getpeereid(fd, &mut peer_uid, &mut peer_gid) };
-    if rc != 0 {
-        return Err(IpcError::PeerVerification(format!(
-            "getpeereid() failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-
-    if peer_uid != expected_uid {
+    let verified = owo_ctl::verify_peer_with_policy(fd, &default_peer_auth_policy())?;
+    validate_audit_token_fields(
+        &verified.audit_token,
+        expected_uid,
+        Some(verified.egid),
+        Some(verified.pid),
+    )?;
+    if verified.euid != expected_uid {
         return Err(IpcError::PeerUidMismatch {
-            peer_uid,
+            peer_uid: verified.euid,
             expected_uid,
         });
     }
-
-    let mut pid_val: libc::pid_t = 0;
-    let mut pid_len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: `pid_val` and `pid_len` are valid stack pointers matching `sizeof(pid_t)`.
-    let pid_rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_LOCAL,
-            LOCAL_PEERPID,
-            (&mut pid_val as *mut libc::pid_t).cast::<libc::c_void>(),
-            &mut pid_len,
-        )
-    };
-    let pid =
-        if pid_rc == 0 && pid_len as usize == std::mem::size_of::<libc::pid_t>() && pid_val > 0 {
-            Some(pid_val)
-        } else {
-            None
-        };
-
-    let mut token_val: [u32; 8] = [0u32; 8];
-    let mut token_len = std::mem::size_of::<[u32; 8]>() as libc::socklen_t;
-    // SAFETY: `token_val` matches Darwin `audit_token_t` (`unsigned int val[8]`, 32 bytes).
-    let token_rc = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_LOCAL,
-            LOCAL_PEERTOKEN,
-            token_val.as_mut_ptr().cast::<libc::c_void>(),
-            &mut token_len,
-        )
-    };
-    if token_rc != 0 || token_len as usize != std::mem::size_of::<[u32; 8]>() {
-        return Err(IpcError::PeerTokenMissing(format!(
-            "getsockopt(LOCAL_PEERTOKEN) failed (rc={token_rc}, len={token_len}): {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-
-    let token_euid = token_val[AUDIT_TOKEN_EUID_INDEX];
-    if token_euid != expected_uid {
-        return Err(IpcError::PeerUidMismatch {
-            peer_uid: token_euid,
-            expected_uid,
-        });
-    }
-    if let Some(peer_pid) = pid
-        && token_val[AUDIT_TOKEN_PID_INDEX] != peer_pid as u32
-    {
-        return Err(IpcError::PeerTokenMissing(format!(
-            "LOCAL_PEERTOKEN pid {} does not match LOCAL_PEERPID {peer_pid}",
-            token_val[AUDIT_TOKEN_PID_INDEX]
-        )));
-    }
-
-    Ok(PeerCredentials {
-        uid: peer_uid,
-        gid: peer_gid,
-        pid,
-        audit_token: token_val,
-    })
+    Ok(PeerCredentials::from(verified))
 }

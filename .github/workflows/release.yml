@@ -70,7 +70,8 @@ jobs:
                   sys.exit(f"Version mismatch in {manifest}: package.version={ver!r} != tag {expected!r}")
               for section in ("dependencies", "dev-dependencies", "build-dependencies"):
                   for dep_name, dep_spec in crate.get(section, {}).items():
-                      if isinstance(dep_spec, dict) and str(dep_spec.get("path", "")).startswith("../"):
+                      dep_path = str(dep_spec.get("path", "")) if isinstance(dep_spec, dict) else ""
+                      if dep_path.startswith("../") and not dep_path.startswith("../../.owo-spec/"):
                           dep_ver = dep_spec.get("version")
                           if dep_ver not in (f"={expected}", expected):
                               sys.exit(
@@ -116,7 +117,7 @@ jobs:
       - name: Run full CI checks
         run: |
           set -euo pipefail
-          cargo fmt --all -- --check
+          cargo fmt --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           cargo deny --locked check

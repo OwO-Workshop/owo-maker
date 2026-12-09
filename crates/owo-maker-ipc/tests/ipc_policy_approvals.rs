@@ -107,15 +107,26 @@ fn unix_socket_enforces_0700_0600_symlink_refusal_and_service_rpc_v1_roundtrip()
     let sock_dir = temp.path().join("m");
     let sock_path = sock_dir.join("c.sock");
 
-    // Insecure 0755 parent directory must be refused fail-closed.
+    // Insecure 0755 parent directory is refused by verify_private_dir, while UnixIpcListener::bind
+    // auto-tightens user-owned 0755 directories to 0700 via O_DIRECTORY | O_NOFOLLOW + fchmod.
     let bad_dir = temp.path().join("bad");
     fs::create_dir_all(&bad_dir).map_err(|e| format!("mkdir bad: {e}"))?;
     fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o755))
         .map_err(|e| format!("chmod bad: {e}"))?;
     assert!(matches!(
-        UnixIpcListener::bind(&bad_dir.join("c.sock")),
+        owo_maker_ipc::verify_private_dir(&bad_dir),
         Err(IpcError::InsecurePermissions { .. })
     ));
+    let tightened = UnixIpcListener::bind(&bad_dir.join("c.sock"))
+        .map_err(|e| format!("UnixIpcListener::bind auto-tighten: {e}"))?;
+    assert_eq!(
+        fs::symlink_metadata(&bad_dir)
+            .map_err(|e| format!("stat tightened dir: {e}"))?
+            .mode()
+            & 0o7777,
+        0o700
+    );
+    drop(tightened);
 
     // Symlinked parent directory must be refused fail-closed.
     let real_dir = temp.path().join("real");

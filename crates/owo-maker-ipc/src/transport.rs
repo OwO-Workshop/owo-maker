@@ -1,24 +1,20 @@
-//! Hardened `0700`/`0600` macOS `AF_UNIX` IPC listener, verified client connector, and connection gate.
+//! Hardened `0700`/`0600` macOS `AF_UNIX` IPC listener, verified client connector, and connection gate
+//! backed by `.owo-spec/crates/owo-ctl`.
 
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder};
-use std::io::ErrorKind;
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::error::IpcError;
-use crate::peer::{PeerCredentials, current_euid, verify_peer};
-use crate::rpc::{ServiceHandler, serve_rpc_connection};
+pub use owo_ctl::MAX_SUN_PATH_BYTES;
 
-/// macOS `sockaddr_un.sun_path` capacity minus trailing NUL byte.
-pub const MAX_SUN_PATH_BYTES: usize = 103;
+use crate::error::IpcError;
+use crate::peer::{PeerCredentials, default_peer_auth_policy};
+use crate::rpc::{ServiceHandler, serve_rpc_connection};
 
 /// Maximum concurrent Service RPC v1 client connections served simultaneously.
 pub const MAX_CONNECTIONS: usize = 16;
@@ -31,8 +27,6 @@ pub const ENV_OWO_RUNTIME_DIR: &str = "OWO_RUNTIME_DIR";
 
 /// Forbidden shared system temp roots rejected fail-closed (`ADR-0014` / `security.md`).
 const FORBIDDEN_TEMP_ROOTS: [&str; 2] = ["/tmp", "/private/tmp"];
-
-static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
 fn runtime_maker_dir_with_env<F>(mut get_env: F, label: &str) -> Result<PathBuf, IpcError>
 where
@@ -57,7 +51,8 @@ where
 }
 
 /// Resolves the default `0600` Service RPC v1 socket path:
-/// `$OWO_RUNTIME_DIR/maker/control.sock` or `~/Library/Application Support/owo/maker/control.sock`.
+/// `$OWO_RUNTIME_DIR/maker/control.sock` or `~/Library/Application Support/owo/maker/control.sock`,
+/// falling back to `<confstr(_CS_DARWIN_USER_TEMP_DIR)>/owo/maker/control.sock` when `SUN_LEN > 103`.
 pub fn default_control_socket_path() -> Result<PathBuf, IpcError> {
     default_control_socket_path_with_env(|key| std::env::var_os(key))
 }
@@ -67,9 +62,39 @@ pub fn default_control_socket_path_with_env<F>(get_env: F) -> Result<PathBuf, Ip
 where
     F: FnMut(&str) -> Option<OsString>,
 {
-    let path = runtime_maker_dir_with_env(get_env, "control.sock path")?.join("control.sock");
-    validate_socket_path(&path)?;
-    Ok(path)
+    let darwin_tmp = owo_ctl::darwin_user_temp_dir();
+    default_control_socket_path_with_env_and_darwin_tmp(get_env, darwin_tmp.as_deref())
+}
+
+/// Pure, testable resolver backing [`default_control_socket_path`] with injectable
+/// `_CS_DARWIN_USER_TEMP_DIR` fallback (never `/tmp` or `$TMPDIR`).
+pub fn default_control_socket_path_with_env_and_darwin_tmp<F>(
+    get_env: F,
+    darwin_user_temp_dir: Option<&Path>,
+) -> Result<PathBuf, IpcError>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let primary = runtime_maker_dir_with_env(get_env, "control.sock path")?.join("control.sock");
+    if primary.as_os_str().as_bytes().len() <= MAX_SUN_PATH_BYTES {
+        validate_socket_path(&primary)?;
+        return Ok(primary);
+    }
+
+    if let Some(tmp_dir) = darwin_user_temp_dir
+        && !tmp_dir.as_os_str().is_empty()
+    {
+        let fallback = tmp_dir.join("owo").join("maker").join("control.sock");
+        validate_socket_path(&fallback)?;
+        return Ok(fallback);
+    }
+
+    Err(IpcError::InvalidPath {
+        path: primary.display().to_string(),
+        reason: format!(
+            "socket path exceeds {MAX_SUN_PATH_BYTES}-byte sun_path limit and no valid _CS_DARWIN_USER_TEMP_DIR fallback is available"
+        ),
+    })
 }
 
 /// Resolves the default approvals state directory:
@@ -130,292 +155,63 @@ pub(crate) fn validate_path_hygiene(path: &Path, label: &str) -> Result<(), IpcE
     Ok(())
 }
 
-/// Validates a Unix socket path against traversal (`..`), NUL/control bytes, and macOS `sun_path` cap.
+/// Validates a Unix socket path against traversal (`..`), NUL/control bytes, forbidden `/tmp` roots,
+/// and the macOS `sun_path` cap via `owo-ctl`.
 pub fn validate_socket_path(path: &Path) -> Result<(), IpcError> {
     validate_path_hygiene(path, "socket path")?;
-    let raw_bytes = path.as_os_str().as_bytes();
-    if raw_bytes.len() > MAX_SUN_PATH_BYTES {
-        return Err(IpcError::InvalidPath {
-            path: path.display().to_string(),
-            reason: format!(
-                "socket path is {} bytes, exceeding macOS {MAX_SUN_PATH_BYTES}-byte sun_path limit",
-                raw_bytes.len()
-            ),
-        });
-    }
-    Ok(())
+    owo_ctl::validate_socket_path(path).map_err(IpcError::from)
 }
 
-/// Verifies that a private directory is non-symlink, owned by `geteuid()`, and mode `0700` (no group/world/special bits).
+/// Verifies that a private directory is non-symlink, owned by `geteuid()`, and mode `0700`.
 pub fn verify_private_dir(dir: &Path) -> Result<(), IpcError> {
-    let meta = fs::symlink_metadata(dir).map_err(|source| IpcError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(IpcError::SymlinkRefused(dir.to_path_buf()));
-    }
-    if !meta.is_dir() {
-        return Err(IpcError::InvalidPath {
-            path: dir.display().to_string(),
-            reason: "expected a directory".into(),
-        });
-    }
-    let expected_uid = current_euid();
-    let uid = meta.uid();
-    let mode = meta.mode() & 0o7777;
-    if uid != expected_uid {
-        return Err(IpcError::InsecurePermissions {
-            path: dir.to_path_buf(),
-            mode,
-            uid,
-            expected_uid,
-            reason: "directory is not owned by the current effective user".into(),
-        });
-    }
-    if mode & 0o7077 != 0 {
-        return Err(IpcError::InsecurePermissions {
-            path: dir.to_path_buf(),
-            mode,
-            uid,
-            expected_uid,
-            reason: "directory exposes group, world, or special permission bits (must be 0700)"
-                .into(),
-        });
-    }
-    Ok(())
+    owo_ctl::verify_socket_dir(dir).map_err(IpcError::from)
 }
 
 /// Verifies an existing socket path via `lstat`: non-symlink, `S_IFSOCK`, owned by `geteuid()`, `0600`.
 pub fn verify_socket_file(path: &Path) -> Result<(), IpcError> {
-    validate_socket_path(path)?;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        verify_private_dir(parent)?;
-    }
-
-    let meta = fs::symlink_metadata(path).map_err(|source| IpcError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(IpcError::SymlinkRefused(path.to_path_buf()));
-    }
-    if !meta.file_type().is_socket() {
-        return Err(IpcError::InvalidPath {
-            path: path.display().to_string(),
-            reason: "path exists and is not a Unix domain socket".into(),
-        });
-    }
-    let expected_uid = current_euid();
-    let uid = meta.uid();
-    let mode = meta.mode() & 0o7777;
-    if uid != expected_uid {
-        return Err(IpcError::InsecurePermissions {
-            path: path.to_path_buf(),
-            mode,
-            uid,
-            expected_uid,
-            reason: "socket is not owned by the current effective user".into(),
-        });
-    }
-    if mode & 0o7177 != 0 {
-        return Err(IpcError::InsecurePermissions {
-            path: path.to_path_buf(),
-            mode,
-            uid,
-            expected_uid,
-            reason:
-                "socket exposes execute, group, world, or special permission bits (must be 0600)"
-                    .into(),
-        });
-    }
-    Ok(())
+    validate_path_hygiene(path, "socket path")?;
+    owo_ctl::verify_socket_file(path).map_err(IpcError::from)
 }
 
-/// Strict `0700`/`0600` macOS `AF_UNIX` server listener that authenticates every accepted peer.
+/// Strict `0700`/`0600` `flock`-guarded macOS `AF_UNIX` server listener backed by `owo-ctl`
+/// that sets `SO_NOSIGPIPE` and authenticates every accepted peer.
 pub struct UnixIpcListener {
-    listener: UnixListener,
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
+    inner: owo_ctl::CtlUnixListener,
 }
 
 impl UnixIpcListener {
-    /// Binds a `0600` `AF_UNIX` socket inside a verified `0700` non-symlink directory.
-    ///
-    /// Sets `umask(0o077)` around `bind()` and enforces `0600` permissions before returning.
+    /// Binds a `0600` `AF_UNIX` socket inside a verified `0700` non-symlink directory,
+    /// holding an exclusive `flock(LOCK_EX | LOCK_NB)` lockfile and auto-tightening user-owned
+    /// `0755` parent directories to `0700` via `O_DIRECTORY | O_NOFOLLOW` + `fchmod`.
     pub fn bind(path: &Path) -> Result<Self, IpcError> {
         validate_socket_path(path)?;
-        let parent = path.parent().ok_or_else(|| IpcError::InvalidPath {
-            path: path.display().to_string(),
-            reason: "socket path has no parent directory".into(),
-        })?;
-
-        match fs::symlink_metadata(parent) {
-            Ok(_) => verify_private_dir(parent)?,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                let _guard = UMASK_LOCK.lock().map_err(|_| IpcError::LockPoisoned)?;
-                // SAFETY: `umask()` is serialized process-wide by `UMASK_LOCK` and restored immediately.
-                let prev_mask = unsafe { libc::umask(0o077) };
-                let created = DirBuilder::new().recursive(true).mode(0o700).create(parent);
-                // SAFETY: restores the prior process umask while holding `UMASK_LOCK`.
-                unsafe {
-                    libc::umask(prev_mask);
-                }
-                created.map_err(|source| IpcError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-                verify_private_dir(parent)?;
-            }
-            Err(source) => {
-                return Err(IpcError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                });
-            }
-        }
-
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(IpcError::SymlinkRefused(path.to_path_buf()));
-                }
-                if !meta.file_type().is_socket() {
-                    return Err(IpcError::InvalidPath {
-                        path: path.display().to_string(),
-                        reason: "refusing to overwrite non-socket file".into(),
-                    });
-                }
-                let expected_uid = current_euid();
-                if meta.uid() != expected_uid {
-                    return Err(IpcError::InsecurePermissions {
-                        path: path.to_path_buf(),
-                        mode: meta.mode() & 0o7777,
-                        uid: meta.uid(),
-                        expected_uid,
-                        reason: "existing socket is not owned by the current effective user".into(),
-                    });
-                }
-                match UnixStream::connect(path) {
-                    Ok(_) => {
-                        return Err(IpcError::InvalidPath {
-                            path: path.display().to_string(),
-                            reason: "socket is already in use by an active listener".into(),
-                        });
-                    }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                        ) =>
-                    {
-                        fs::remove_file(path).map_err(|source| IpcError::Io {
-                            path: path.to_path_buf(),
-                            source,
-                        })?;
-                    }
-                    Err(source) => {
-                        return Err(IpcError::Io {
-                            path: path.to_path_buf(),
-                            source,
-                        });
-                    }
-                }
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(source) => {
-                return Err(IpcError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
-        }
-
-        let listener = {
-            let _guard = UMASK_LOCK.lock().map_err(|_| IpcError::LockPoisoned)?;
-            // SAFETY: `umask()` is serialized process-wide by `UMASK_LOCK` and restored immediately.
-            let prev_mask = unsafe { libc::umask(0o077) };
-            let bound = UnixListener::bind(path);
-            // SAFETY: restores the prior process umask while holding `UMASK_LOCK`.
-            unsafe {
-                libc::umask(prev_mask);
-            }
-            bound.map_err(|source| IpcError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?
-        };
-
-        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .map_err(|source| IpcError::Io {
-                path: path.to_path_buf(),
-                source,
-            })
-            .and_then(|()| verify_socket_file(path))
-        {
-            let _ = fs::remove_file(path);
-            return Err(err);
-        }
-
-        let meta = fs::symlink_metadata(path).map_err(|source| IpcError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-
-        Ok(Self {
-            listener,
-            path: path.to_path_buf(),
-            dev: meta.dev(),
-            ino: meta.ino(),
-        })
+        let inner = owo_ctl::CtlUnixListener::bind_with_policy(path, default_peer_auth_policy())?;
+        Ok(Self { inner })
     }
 
     /// Returns the bound socket path.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.inner.path()
     }
 
-    /// Accepts one connection and immediately verifies peer credentials (`getpeereid` + `LOCAL_PEERPID` + `LOCAL_PEERTOKEN`).
+    /// Accepts one connection, sets `SO_NOSIGPIPE`, and verifies peer credentials via `owo-ctl`.
     pub fn accept_verified(&self) -> Result<(UnixStream, PeerCredentials), IpcError> {
-        let (stream, _addr) = self.listener.accept().map_err(|source| IpcError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-        let creds = verify_peer(stream.as_raw_fd())?;
-        Ok((stream, creds))
+        let (stream, peer) = self.inner.accept_verified()?;
+        Ok((stream, PeerCredentials::from(peer)))
     }
 }
 
-impl Drop for UnixIpcListener {
-    fn drop(&mut self) {
-        if let Ok(meta) = fs::symlink_metadata(&self.path)
-            && meta.file_type().is_socket()
-            && meta.dev() == self.dev
-            && meta.ino() == self.ino
-        {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Connects to a verified `0600` `AF_UNIX` socket, applies timeouts, and authenticates the server peer.
+/// Connects to a verified `0600` `AF_UNIX` socket, sets `SO_NOSIGPIPE` and timeouts,
+/// and authenticates the server peer via `owo-ctl`.
 pub fn connect_verified(
     path: &Path,
     timeout: Duration,
 ) -> Result<(UnixStream, PeerCredentials), IpcError> {
-    verify_socket_file(path)?;
-    let stream = UnixStream::connect(path).map_err(|source| IpcError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let peer = verify_peer(stream.as_raw_fd())?;
-    Ok((stream, peer))
+    validate_socket_path(path)?;
+    let (stream, peer) =
+        owo_ctl::connect_verified_with_policy(path, timeout, &default_peer_auth_policy())?;
+    Ok((stream, PeerCredentials::from(peer)))
 }
 
 /// Counts live Service RPC v1 connections against a fixed concurrency ceiling.
