@@ -29,17 +29,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use owo_cad_mcp::CadToolBackend;
 use owo_ctl::{
     AbilityManifest, AuditToken, BackoffConfig, ClientIdentity, CommandInvokeParams,
-    CommandInvokeResult, CommandSpec, ConfigChangedParams, CtlClient, CtlError, DirWatcher,
-    Envelope, ErrorCode, ErrorObject, EventSpec, FrameDecoder, HealthReportParams, HelloParams,
-    HubDrainingParams, MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS,
-    MAX_SUN_PATH_BYTES, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest,
-    ReadinessState, ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus, SplitStream,
-    SubsystemHealth, SurfaceSpec, ThemePreset, ThemeSetParams, ThemeSetResult, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams,
-    encode_frame, is_valid_approval_id, wait_ready,
+    CommandInvokeResult, CommandSpec, ConfigChangedParams, ConfigGetParams, ConfigGetResult,
+    CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec,
+    EventSubscribeParams, FrameDecoder, HealthReportParams, HelloParams, HubDrainingParams,
+    MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MAX_SUN_PATH_BYTES,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest, ReadinessState,
+    ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus, SplitStream, SubsystemHealth,
+    SurfaceSpec, ThemePreset, ThemeSetParams, ThemeSetResult, UpdateDrainParams, UpdateDrainResult,
+    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, encode_frame,
+    is_valid_approval_id, wait_ready,
 };
 use owo_maker_config::load_from_path;
 use serde_json::{Map, Value, json};
+
+use crate::approvals::OwodApprovalBackend;
 
 use crate::peer::default_peer_auth_policy;
 use crate::policy::PolicyTier;
@@ -54,6 +57,9 @@ const QOS_CLASS_UTILITY: libc::c_uint = 0x11;
 
 /// Default periodic `health.report` interval (`15 s` per `owo-ctl/v1` spec).
 pub const DEFAULT_HEALTH_REPORT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Default minimum coalesce/debounce interval between rapid `state.publish` frames.
+pub const DEFAULT_STATE_DEBOUNCE: Duration = Duration::from_millis(25);
 
 /// Bounded outbound frame queue depth per `owod.sock` session.
 const OUTBOUND_QUEUE_CAP: usize = 64;
@@ -86,6 +92,7 @@ pub fn maker_capabilities() -> Vec<String> {
         "theme.sync".to_owned(),
         "config.sync".to_owned(),
         "event.emit".to_owned(),
+        "state.publish".to_owned(),
     ]
 }
 
@@ -325,6 +332,11 @@ pub struct CtlDaemonConfig {
     pub peer_auth_policy: PeerAuthPolicy,
     /// Pillar 5 single-use `approval_token` store shared with `command.invoke`.
     pub approval_tokens: Arc<ApprovalTokenStore>,
+    /// Coalesce/debounce window for rapid `state.publish` transitions.
+    pub state_debounce: Duration,
+    /// Unified `owod` approvals directory (`<owod_runtime_dir>/approvals/`) activated while
+    /// connected to `owod.sock` (`None` disables unified routing and keeps local fallback).
+    pub unified_approvals_dir: Option<PathBuf>,
 }
 
 impl CtlDaemonConfig {
@@ -335,6 +347,7 @@ impl CtlDaemonConfig {
         direct_socket_path: Option<PathBuf>,
         approvals_dir: Option<PathBuf>,
     ) -> Self {
+        let unified_approvals_dir = owod_socket_path.parent().map(|p| p.join("approvals"));
         Self {
             owod_socket_path,
             direct_socket_path,
@@ -345,6 +358,8 @@ impl CtlDaemonConfig {
                 Duration::from_secs(crate::security::DEFAULT_APPROVAL_TOKEN_TTL_SECS),
                 approvals_dir,
             )),
+            state_debounce: DEFAULT_STATE_DEBOUNCE,
+            unified_approvals_dir,
         }
     }
 }
@@ -356,6 +371,7 @@ pub struct CtlDaemonState {
     security_halted: AtomicBool,
     security_diagnostic: Mutex<Option<String>>,
     draining: AtomicBool,
+    sleeping: AtomicBool,
     last_activity_ms: AtomicU64,
     current_theme: Mutex<Option<ThemePreset>>,
     last_hashes: Mutex<HashMap<String, String>>,
@@ -378,12 +394,34 @@ impl CtlDaemonState {
             security_halted: AtomicBool::new(false),
             security_diagnostic: Mutex::new(None),
             draining: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
             last_activity_ms: AtomicU64::new(now_unix_ms()),
             current_theme: Mutex::new(None),
             last_hashes: Mutex::new(HashMap::new()),
             config_reload_count: AtomicUsize::new(0),
             theme_update_count: AtomicUsize::new(0),
         }
+    }
+
+    /// Marks the daemon as entering idle sleep / shutdown so `state.publish` emits `sleeping`.
+    pub fn mark_sleeping(&self) {
+        self.sleeping.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when the daemon is draining or entering idle sleep.
+    #[must_use]
+    pub fn is_sleeping(&self) -> bool {
+        self.sleeping.load(Ordering::SeqCst) || self.draining.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` if `(key, blake3)` is already recorded in the echo-suppression table.
+    #[must_use]
+    pub fn has_recorded_hash(&self, key: &str, blake3: &str) -> bool {
+        self.last_hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(key)
+            .is_some_and(|prev| prev == blake3)
     }
 
     /// Requests graceful shutdown of background daemon threads.
@@ -781,6 +819,89 @@ fn write_frame_nonblocking(
     Ok(())
 }
 
+struct SessionBrokerState {
+    next_req_id: u64,
+    pending_config_gets: HashMap<u64, (bool, Option<String>)>,
+}
+
+impl SessionBrokerState {
+    fn new() -> Self {
+        Self {
+            next_req_id: 1_000,
+            pending_config_gets: HashMap::new(),
+        }
+    }
+
+    fn alloc_req_id(&mut self) -> u64 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.saturating_add(1);
+        id
+    }
+
+    fn has_inflight_blake3(&self, blake3: &str) -> bool {
+        self.pending_config_gets
+            .values()
+            .any(|(_, expected)| expected.as_deref() == Some(blake3))
+    }
+
+    fn send_subscribe(&mut self, tx: &mpsc::SyncSender<Envelope>) {
+        let params = EventSubscribeParams {
+            topics: vec!["config.maker.changed".to_owned()],
+        };
+        if let Ok(map) = struct_to_map(&params) {
+            let id = self.alloc_req_id();
+            let _ = tx.try_send(Envelope::Req {
+                id,
+                method: "event.subscribe".to_owned(),
+                params: map,
+            });
+        }
+    }
+
+    fn send_config_get(
+        &mut self,
+        tx: &mpsc::SyncSender<Envelope>,
+        is_initial: bool,
+        expected_blake3: Option<String>,
+    ) {
+        let params = ConfigGetParams {
+            file: "maker.toml".to_owned(),
+        };
+        if let Ok(map) = struct_to_map(&params) {
+            let id = self.alloc_req_id();
+            if tx
+                .try_send(Envelope::Req {
+                    id,
+                    method: "config.get".to_owned(),
+                    params: map,
+                })
+                .is_ok()
+            {
+                self.pending_config_gets
+                    .insert(id, (is_initial, expected_blake3));
+            }
+        }
+    }
+}
+
+fn build_state_publish_envelope<B: CadToolBackend>(
+    service: &MakerService<B>,
+    sleeping: bool,
+) -> Option<Envelope> {
+    let snapshot = service.build_live_state_snapshot(sleeping);
+    let params = snapshot.to_state_publish_params();
+    if params.validate().is_err() {
+        return None;
+    }
+    let map = struct_to_map(&params).ok()?;
+    Some(Envelope::Notify {
+        method: "state.publish".to_owned(),
+        seq: None,
+        ts_ms: Some(now_unix_ms()),
+        params: map,
+    })
+}
+
 fn run_connected_session<B>(
     mut client: CtlClient<std::os::unix::net::UnixStream>,
     service: &MakerService<B>,
@@ -868,6 +989,12 @@ where
             }
         });
 
+        // Attach unified `owod` approval store backend while connected to `owod.sock`.
+        if let Some(ref unified_dir) = config.unified_approvals_dir {
+            let backend = Arc::new(OwodApprovalBackend::new(unified_dir.clone()));
+            service.set_unified_approval_backend(Some(backend));
+        }
+
         // Attach metadata-only event sink for `maker.run.state` emissions.
         let event_tx = tx.clone();
         service.set_run_event_sink(Some(Arc::new(move |ev: MakerRunStateEvent| {
@@ -876,12 +1003,22 @@ where
             }
         })));
 
-        // Emit initial health.report + update.readiness immediately after registration.
+        let mut broker = SessionBrokerState::new();
+        broker.send_subscribe(&tx);
+        broker.send_config_get(&tx, true, None);
+
+        // Emit initial health.report, update.readiness, and state.publish immediately after registration.
         let mut last_health_sent = Instant::now();
         let mut last_busy = service.active_jobs().is_busy();
         let mut last_draining = state.draining.load(Ordering::SeqCst);
+        let mut last_published_rev = service.state_revision();
+        let mut last_published_sleeping = state.is_sleeping();
+        let mut last_state_published_at = Instant::now();
         let _ = tx.try_send(build_health_report_envelope(service));
         let _ = tx.try_send(build_readiness_envelope(service, last_draining));
+        if let Some(env) = build_state_publish_envelope(service, last_published_sleeping) {
+            let _ = tx.try_send(env);
+        }
 
         let inflight = Arc::new(AtomicUsize::new(0));
         let mut decoder = FrameDecoder::new(max_frame_bytes);
@@ -903,9 +1040,35 @@ where
                 last_health_sent = Instant::now();
             }
 
+            let cur_rev = service.state_revision();
+            let cur_sleeping = state.is_sleeping();
+            let sleeping_changed = cur_sleeping != last_published_sleeping;
+            let state_dirty = cur_rev != last_published_rev;
+            if sleeping_changed
+                || (state_dirty && last_state_published_at.elapsed() >= config.state_debounce)
+            {
+                let sent = match build_state_publish_envelope(service, cur_sleeping) {
+                    Some(env) => tx.try_send(env).is_ok(),
+                    None => true,
+                };
+                if sent {
+                    last_published_rev = cur_rev;
+                    last_published_sleeping = cur_sleeping;
+                    last_state_published_at = Instant::now();
+                }
+            }
+
+            let debounce_remaining = if cur_rev != last_published_rev {
+                config
+                    .state_debounce
+                    .saturating_sub(last_state_published_at.elapsed())
+            } else {
+                Duration::from_millis(50)
+            };
             let poll_timeout = config
                 .health_interval
                 .saturating_sub(last_health_sent.elapsed())
+                .min(debounce_remaining)
                 .min(Duration::from_millis(50));
             let ready = match wait_ready(reader.as_raw_fd(), PollInterest::Readable, poll_timeout) {
                 Ok(r) => r,
@@ -953,6 +1116,7 @@ where
                             state,
                             &tx,
                             &inflight,
+                            &mut broker,
                             peer_audit_token,
                             max_frame_bytes,
                         ) {
@@ -975,11 +1139,21 @@ where
             }
         }
 
+        if state.is_sleeping()
+            && !last_published_sleeping
+            && !writer_dead.load(Ordering::SeqCst)
+            && let Some(env) = build_state_publish_envelope(service, true)
+        {
+            let _ = tx.try_send(env);
+        }
+
         if state.is_shutdown_requested() {
             exit_reason = SessionExit::Shutdown;
         }
 
         service.set_run_event_sink(None);
+        service.set_unified_approval_backend(None);
+        service.clear_brokered_config();
         drop(tx);
         let _ = writer_handle.join();
         exit_reason
@@ -997,6 +1171,7 @@ fn handle_inbound_envelope<'scope, 'env, B>(
     state: &'env Arc<CtlDaemonState>,
     tx: &mpsc::SyncSender<Envelope>,
     inflight: &Arc<AtomicUsize>,
+    broker: &mut SessionBrokerState,
     peer_audit_token: AuditToken,
     max_frame_bytes: usize,
 ) -> Option<SessionExit>
@@ -1005,7 +1180,15 @@ where
 {
     match env {
         Envelope::Ping { ts_ms } => try_send_or_disconnect(tx, Envelope::Pong { ts_ms }),
-        Envelope::Pong { .. } | Envelope::ResOk { .. } | Envelope::ResErr { .. } => None,
+        Envelope::Pong { .. } => None,
+        Envelope::ResOk { id, result } => {
+            handle_inbound_res_ok(id, result, service, state, broker);
+            None
+        }
+        Envelope::ResErr { id, error } => {
+            handle_inbound_res_err(id, error, service, broker);
+            None
+        }
         Envelope::Req { id, method, params } => handle_inbound_request(
             scope,
             id,
@@ -1020,9 +1203,60 @@ where
             max_frame_bytes,
         ),
         Envelope::Notify { method, params, .. } => {
-            handle_inbound_notify(&method, params, service, state)
+            handle_inbound_notify(&method, params, service, state, tx, broker)
         }
         _ => None,
+    }
+}
+
+fn handle_inbound_res_ok<B: CadToolBackend>(
+    id: u64,
+    result: Map<String, Value>,
+    service: &MakerService<B>,
+    state: &Arc<CtlDaemonState>,
+    broker: &mut SessionBrokerState,
+) {
+    if let Some((is_initial, _)) = broker.pending_config_gets.remove(&id) {
+        match serde_json::from_value::<ConfigGetResult>(Value::Object(result)) {
+            Ok(parsed) => {
+                if let Err(err) = parsed.validate() {
+                    service.record_brokered_config_error(format!(
+                        "invalid config.get response from owod: {err}"
+                    ));
+                    return;
+                }
+                if parsed.file != "maker.toml" {
+                    return;
+                }
+                if let Ok(applied) =
+                    service.apply_brokered_config(&parsed.config, &parsed.blake3, parsed.generation)
+                {
+                    let is_new = state.check_and_record_hash("maker.toml", &parsed.blake3);
+                    if applied && !is_initial && is_new {
+                        state.config_reload_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            Err(err) => {
+                service.record_brokered_config_error(format!(
+                    "failed decoding config.get response: {err}"
+                ));
+            }
+        }
+    }
+}
+
+fn handle_inbound_res_err<B: CadToolBackend>(
+    id: u64,
+    error: ErrorObject,
+    service: &MakerService<B>,
+    broker: &mut SessionBrokerState,
+) {
+    if broker.pending_config_gets.remove(&id).is_some() && error.code != ErrorCode::MethodNotFound {
+        service.record_brokered_config_error(format!(
+            "owod config.get failed ({:?}): {}",
+            error.code, error.message
+        ));
     }
 }
 
@@ -1242,6 +1476,8 @@ fn handle_inbound_notify<B>(
     params: Map<String, Value>,
     service: &MakerService<B>,
     state: &Arc<CtlDaemonState>,
+    tx: &mpsc::SyncSender<Envelope>,
+    broker: &mut SessionBrokerState,
 ) -> Option<SessionExit>
 where
     B: CadToolBackend,
@@ -1259,14 +1495,7 @@ where
             if let Ok(parsed) = serde_json::from_value::<ConfigChangedParams>(Value::Object(params))
                 && parsed.validate().is_ok()
             {
-                if parsed.file == "maker.toml" {
-                    let _ = state.reload_maker_config_if_changed(
-                        &service.config().maker_config_path,
-                        Some(&parsed.blake3),
-                    );
-                } else {
-                    let _ = state.check_and_record_hash(&parsed.file, &parsed.blake3);
-                }
+                handle_config_changed_notification(&parsed, service, state, tx, broker);
             }
             None
         }
@@ -1281,16 +1510,56 @@ where
         }
         "ctl.evicted" => Some(eviction_exit_action(&params)),
         "event.emit" => {
-            if params.get("topic").and_then(Value::as_str) == Some("ctl.evicted") {
+            let topic = params.get("topic").and_then(Value::as_str);
+            if topic == Some("ctl.evicted") {
                 let payload = params.get("payload").and_then(Value::as_object);
                 return Some(match payload {
                     Some(map) => eviction_exit_action(map),
                     None => SessionExit::Disconnected,
                 });
             }
+            if topic == Some("config.maker.changed")
+                && let Some(payload) = params.get("payload").cloned()
+                && let Ok(parsed) = serde_json::from_value::<ConfigChangedParams>(payload)
+                && parsed.validate().is_ok()
+            {
+                handle_config_changed_notification(&parsed, service, state, tx, broker);
+            }
             None
         }
         _ => None,
+    }
+}
+
+fn handle_config_changed_notification<B: CadToolBackend>(
+    parsed: &ConfigChangedParams,
+    service: &MakerService<B>,
+    state: &Arc<CtlDaemonState>,
+    tx: &mpsc::SyncSender<Envelope>,
+    broker: &mut SessionBrokerState,
+) {
+    if parsed.file != "maker.toml" {
+        let _ = state.check_and_record_hash(&parsed.file, &parsed.blake3);
+        return;
+    }
+    if broker.has_inflight_blake3(&parsed.blake3) {
+        return;
+    }
+    let suppressed = if service.has_brokered_config() {
+        service.matches_clean_brokered_config_hash(&parsed.blake3)
+    } else {
+        !service.has_brokered_config_error()
+            && state.has_recorded_hash("maker.toml", &parsed.blake3)
+    };
+    if suppressed {
+        return;
+    }
+    broker.send_config_get(tx, false, Some(parsed.blake3.clone()));
+    if !service.has_brokered_config() {
+        let _ = state.reload_maker_config_if_changed(
+            &service.config().maker_config_path,
+            Some(&parsed.blake3),
+        );
     }
 }
 

@@ -111,6 +111,38 @@ pub struct MicroApprovalCard {
     pub resolved_at_unix: Option<u64>,
 }
 
+/// Abstraction over Pillar 5 Micro-Approval Card persistence backends:
+/// - [`ApprovalStore`]: standalone Pillar 1 local `0700`/`0600` `<approval_id>.json` store.
+/// - [`OwodApprovalBackend`]: unified `owod` `0700`/`0600` `approvals/` store used while connected
+///   to `owod.sock`.
+pub trait ApprovalBackend: Send + Sync {
+    /// Stages a new `Pending` Micro-Approval Card atomically.
+    fn stage(
+        &self,
+        wire_tool: &str,
+        summary: &str,
+        target_paths: Vec<String>,
+        diff_preview: &str,
+        action: ApprovalAction,
+    ) -> Result<MicroApprovalCard, IpcError>;
+
+    /// Reads one Micro-Approval Card by `approval_id`, reflecting TTL expiration fail-closed.
+    fn get(&self, approval_id: &str) -> Result<Option<MicroApprovalCard>, IpcError>;
+
+    /// Lists all Maker Micro-Approval Cards, sorted by creation time ascending.
+    fn list(&self) -> Result<Vec<MicroApprovalCard>, IpcError>;
+
+    /// Atomically resolves a single-use `Pending` card to `Approved` or `Denied` under exclusive lock.
+    fn resolve(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<MicroApprovalCard, IpcError>;
+
+    /// Returns a stable identifier for the active backend (`"local"` or `"owod"`).
+    fn backend_name(&self) -> &'static str;
+}
+
 /// Persistent `0700`/`0600` Micro-Approval Card store.
 #[derive(Debug, Clone)]
 pub struct ApprovalStore {
@@ -143,11 +175,28 @@ impl ApprovalStore {
         diff_preview: impl Into<String>,
         action: ApprovalAction,
     ) -> Result<MicroApprovalCard, IpcError> {
+        self.stage_with_prefix("", wire_tool, summary, target_paths, diff_preview, action)
+    }
+
+    fn stage_with_prefix(
+        &self,
+        prefix: &str,
+        wire_tool: impl Into<String>,
+        summary: impl Into<String>,
+        target_paths: Vec<String>,
+        diff_preview: impl Into<String>,
+        action: ApprovalAction,
+    ) -> Result<MicroApprovalCard, IpcError> {
         self.ensure_verified_dir()?;
         let now = unix_now_secs()?;
-        let approval_id = generate_approval_id()?;
+        let raw_id = generate_approval_id()?;
+        let approval_id = if prefix.is_empty() {
+            raw_id
+        } else {
+            format!("{prefix}{raw_id}")
+        };
         let card = MicroApprovalCard {
-            approval_id: approval_id.clone(),
+            approval_id,
             service: "maker".to_owned(),
             wire_tool: wire_tool.into(),
             summary: summary.into(),
@@ -207,6 +256,10 @@ impl ApprovalStore {
 
     /// Lists all Micro-Approval Cards stored in `self.dir`, sorted by creation time ascending.
     pub fn list(&self) -> Result<Vec<MicroApprovalCard>, IpcError> {
+        self.list_inner(false)
+    }
+
+    fn list_inner(&self, ignore_foreign: bool) -> Result<Vec<MicroApprovalCard>, IpcError> {
         match fs::symlink_metadata(&self.dir) {
             Ok(_) => verify_private_dir(&self.dir)?,
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -231,10 +284,54 @@ impl ApprovalStore {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                && validate_approval_id(stem).is_ok()
-                && let Some(card) = self.get(stem)?
-            {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_approval_id(stem).is_err() {
+                continue;
+            }
+            if ignore_foreign {
+                // Reject symlinks fail-closed even for non-maker files in the shared directory,
+                // while tolerating concurrent removal of sibling service cards.
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(IpcError::SymlinkRefused(path));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(source) => return Err(IpcError::Io { path, source }),
+                }
+                let filename = format!("{stem}.json");
+                let bytes = match read_bounded_private(
+                    &self.dir,
+                    Path::new(&filename),
+                    MAX_APPROVAL_CARD_BYTES as u64,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(owo_cad_fs::CadFsError::Io { ref source, .. })
+                        if source.kind() == ErrorKind::NotFound =>
+                    {
+                        continue;
+                    }
+                    Err(err) => {
+                        return Err(IpcError::Approval(format!(
+                            "failed reading approval card: {err}"
+                        )));
+                    }
+                };
+                let Ok(mut card) = serde_json::from_slice::<MicroApprovalCard>(&bytes) else {
+                    continue;
+                };
+                if card.approval_id != stem || card.service != "maker" {
+                    continue;
+                }
+                if card.status == ApprovalStatus::Pending
+                    && unix_now_secs()? >= card.expires_at_unix
+                {
+                    card.status = ApprovalStatus::Expired;
+                }
+                cards.push(card);
+            } else if let Some(card) = self.get(stem)? {
                 cards.push(card);
             }
         }
@@ -354,11 +451,119 @@ impl ApprovalStore {
     }
 }
 
-/// Validates that `approval_id` is strictly 32 lowercase hex characters (zero path traversal).
+impl ApprovalBackend for ApprovalStore {
+    fn stage(
+        &self,
+        wire_tool: &str,
+        summary: &str,
+        target_paths: Vec<String>,
+        diff_preview: &str,
+        action: ApprovalAction,
+    ) -> Result<MicroApprovalCard, IpcError> {
+        ApprovalStore::stage(self, wire_tool, summary, target_paths, diff_preview, action)
+    }
+
+    fn get(&self, approval_id: &str) -> Result<Option<MicroApprovalCard>, IpcError> {
+        ApprovalStore::get(self, approval_id)
+    }
+
+    fn list(&self) -> Result<Vec<MicroApprovalCard>, IpcError> {
+        ApprovalStore::list(self)
+    }
+
+    fn resolve(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<MicroApprovalCard, IpcError> {
+        ApprovalStore::resolve(self, approval_id, decision)
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "local"
+    }
+}
+
+/// Unified `owod` Pillar 5 Micro-Approval Card backend storing `0700`/`0600` `flock`-serialized
+/// `apr_<32-hex>.json` cards inside `owod`'s shared `<runtime_dir>/approvals/` directory.
+///
+/// Coexists safely with cards written by `owod` or other OwO products (ignoring non-`maker`
+/// JSON records on [`Self::list`]) while preserving every Pillar 5 invariant: single-use
+/// `flock(LOCK_EX)` resolution, replay rejection, and fail-closed TTL expiry.
+#[derive(Debug, Clone)]
+pub struct OwodApprovalBackend {
+    inner: ApprovalStore,
+}
+
+impl OwodApprovalBackend {
+    /// Creates a unified `owod` approval backend rooted at `dir` with the default 600-second TTL.
+    #[must_use]
+    pub fn new(dir: PathBuf) -> Self {
+        Self {
+            inner: ApprovalStore::new(dir),
+        }
+    }
+
+    /// Creates a unified `owod` approval backend with an explicit `ttl_secs` (useful for tests).
+    #[must_use]
+    pub fn with_ttl(dir: PathBuf, ttl_secs: u64) -> Self {
+        Self {
+            inner: ApprovalStore::with_ttl(dir, ttl_secs),
+        }
+    }
+}
+
+impl ApprovalBackend for OwodApprovalBackend {
+    fn stage(
+        &self,
+        wire_tool: &str,
+        summary: &str,
+        target_paths: Vec<String>,
+        diff_preview: &str,
+        action: ApprovalAction,
+    ) -> Result<MicroApprovalCard, IpcError> {
+        self.inner.stage_with_prefix(
+            "apr_",
+            wire_tool,
+            summary,
+            target_paths,
+            diff_preview,
+            action,
+        )
+    }
+
+    fn get(&self, approval_id: &str) -> Result<Option<MicroApprovalCard>, IpcError> {
+        self.inner.get(approval_id)
+    }
+
+    fn list(&self) -> Result<Vec<MicroApprovalCard>, IpcError> {
+        self.inner.list_inner(true)
+    }
+
+    fn resolve(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<MicroApprovalCard, IpcError> {
+        self.inner.resolve(approval_id, decision)
+    }
+
+    fn backend_name(&self) -> &'static str {
+        "owod"
+    }
+}
+
+/// Validates that `approval_id` is strictly 32 lowercase hex characters or `apr_<32 lowercase hex>`
+/// (zero path traversal).
 fn validate_approval_id(id: &str) -> Result<(), IpcError> {
-    if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    let hex_part = id.strip_prefix("apr_").unwrap_or(id);
+    if hex_part.len() != 32
+        || !hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err(IpcError::Approval(format!(
-            "invalid approval_id '{id}' (expected 32 lowercase hex chars)"
+            "invalid approval_id '{id}' (expected 32 lowercase hex chars or apr_<32 hex>)"
         )));
     }
     Ok(())
