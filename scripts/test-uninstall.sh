@@ -115,6 +115,7 @@ make_fake_home() {
   mkdir -p -- \
     "${dir}/.local/bin" \
     "${dir}/.local/libexec" \
+    "${dir}/.local/share/owo/components/schemas" \
     "${dir}/.cargo/bin" \
     "${dir}/.config/owo" \
     "${dir}/Library/Application Support/owo/maker/approvals" \
@@ -127,6 +128,10 @@ make_fake_home() {
   chmod 0755 "${dir}/.local/bin/owo-maker"
   printf '#!/usr/bin/env bash\necho owo-maker\n' > "${dir}/.local/libexec/owo-maker"
   chmod 0755 "${dir}/.local/libexec/owo-maker"
+  printf '{"schema_version":1,"service_id":"maker"}\n' > "${dir}/.local/share/owo/components/maker.json"
+  chmod 0644 "${dir}/.local/share/owo/components/maker.json"
+  printf '{"title":"OwO Maker Configuration (maker.toml)"}\n' > "${dir}/.local/share/owo/components/schemas/maker.schema.json"
+  chmod 0644 "${dir}/.local/share/owo/components/schemas/maker.schema.json"
   printf '#!/usr/bin/env bash\necho owo-maker\n' > "${dir}/.cargo/bin/owo-maker"
   chmod 0755 "${dir}/.cargo/bin/owo-maker"
   printf '#!/usr/bin/env bash\necho owo-cad-mcp\n' > "${dir}/.local/bin/owo-cad-mcp"
@@ -194,6 +199,8 @@ esac
 
 [ -f "${DRY_HOME}/.local/bin/owo-maker" ] || fail "--dry-run modified binary"
 [ -f "${DRY_HOME}/.local/libexec/owo-maker" ] || fail "--dry-run modified libexec binary"
+[ -f "${DRY_HOME}/.local/share/owo/components/maker.json" ] || fail "--dry-run modified component manifest"
+[ -f "${DRY_HOME}/.local/share/owo/components/schemas/maker.schema.json" ] || fail "--dry-run modified component schema"
 [ -f "${DRY_HOME}/.local/bin/owo-cad-mcp" ] || fail "--dry-run modified legacy owo-cad-mcp"
 [ -f "${DRY_HOME}/.config/owo/maker.toml" ] || fail "--dry-run modified maker.toml"
 [ -f "${DRY_HOME}/Library/Application Support/owo/maker/control.sock" ] || fail "--dry-run modified control.sock"
@@ -220,6 +227,8 @@ run_uninstall "$T1_HOME" "$T1_LOG" "$T1_STATE" --yes >/dev/null
 
 [ ! -e "${T1_HOME}/.local/bin/owo-maker" ] || fail "Tier-1 did not remove ~/.local/bin/owo-maker"
 [ ! -e "${T1_HOME}/.local/libexec/owo-maker" ] || fail "Tier-1 did not remove ~/.local/libexec/owo-maker"
+[ ! -e "${T1_HOME}/.local/share/owo/components/maker.json" ] || fail "Tier-1 did not remove ~/.local/share/owo/components/maker.json"
+[ ! -e "${T1_HOME}/.local/share/owo/components/schemas/maker.schema.json" ] || fail "Tier-1 did not remove ~/.local/share/owo/components/schemas/maker.schema.json"
 [ ! -e "${T1_HOME}/.cargo/bin/owo-maker" ] || fail "Tier-1 did not remove ~/.cargo/bin/owo-maker"
 [ ! -e "${T1_HOME}/.local/bin/owo-cad-mcp" ] || fail "Tier-1 did not remove ~/.local/bin/owo-cad-mcp"
 [ ! -e "${T1_HOME}/.cargo/bin/owo-cad-mcp" ] || fail "Tier-1 did not remove ~/.cargo/bin/owo-cad-mcp"
@@ -254,6 +263,8 @@ run_uninstall "$T2_HOME" "$T2_LOG" "$T2_STATE" --purge-data --yes >/dev/null
 
 [ ! -e "${T2_HOME}/.local/bin/owo-maker" ] || fail "Tier-2 did not remove ~/.local/bin/owo-maker"
 [ ! -e "${T2_HOME}/.local/libexec/owo-maker" ] || fail "Tier-2 did not remove ~/.local/libexec/owo-maker"
+[ ! -e "${T2_HOME}/.local/share/owo/components/maker.json" ] || fail "Tier-2 did not remove ~/.local/share/owo/components/maker.json"
+[ ! -e "${T2_HOME}/.local/share/owo/components/schemas/maker.schema.json" ] || fail "Tier-2 did not remove ~/.local/share/owo/components/schemas/maker.schema.json"
 [ ! -e "${T2_HOME}/.local/bin/owo-cad-mcp" ] || fail "Tier-2 did not remove ~/.local/bin/owo-cad-mcp"
 [ ! -e "${T2_HOME}/Library/Application Support/owo/maker" ] || fail "Tier-2 did not remove ~/Library/Application Support/owo/maker"
 [ ! -e "${T2_HOME}/.config/owo/maker.toml" ] || fail "Tier-2 did not remove ~/.config/owo/maker.toml"
@@ -362,5 +373,13 @@ ln -s -- "${SYM_VICTIM}/maker.toml" "${SYM_HOME_F}/.local/bin/owo-cad-mcp"
 expect_fail "symlinked ~/.local/bin/owo-cad-mcp binary (--yes)" \
   run_uninstall "$SYM_HOME_F" "$STUB_LOG" "$STUB_STATE_DIR" --yes
 [ -f "${SYM_VICTIM}/maker.toml" ] || fail "symlinked legacy binary attack deleted victim file!"
+
+# 7i. Symlinked ~/.local/share/owo/components/maker.json component manifest
+SYM_HOME_G="${WORK_DIR}/home-sym-manifest"
+mkdir -p -- "${SYM_HOME_G}/.local/share/owo/components"
+ln -s -- "${SYM_VICTIM}/maker.toml" "${SYM_HOME_G}/.local/share/owo/components/maker.json"
+expect_fail "symlinked ~/.local/share/owo/components/maker.json (--yes)" \
+  run_uninstall "$SYM_HOME_G" "$STUB_LOG" "$STUB_STATE_DIR" --yes
+[ -f "${SYM_VICTIM}/maker.toml" ] || fail "symlinked component manifest attack deleted victim file!"
 
 echo "==> ALL UNINSTALL SCRIPT TESTS PASSED"

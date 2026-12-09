@@ -16,6 +16,10 @@ SYSTEM_BINS=(
   "/usr/local/bin/owo-cad-mcp"
   "/opt/homebrew/libexec/owo-maker"
   "/usr/local/libexec/owo-maker"
+  "/opt/homebrew/share/owo/components/maker.json"
+  "/usr/local/share/owo/components/maker.json"
+  "/opt/homebrew/share/owo/components/schemas/maker.schema.json"
+  "/usr/local/share/owo/components/schemas/maker.schema.json"
 )
 HOMEBREW_OPT_PREFIXES=(
   "/opt/homebrew/opt/owo-maker"
@@ -241,6 +245,8 @@ HOME_BIN_CARGO="${HOME_ROOT}/.cargo/bin/owo-maker"
 HOME_BIN_LEGACY_LOCAL="${HOME_ROOT}/.local/bin/owo-cad-mcp"
 HOME_BIN_LEGACY_CARGO="${HOME_ROOT}/.cargo/bin/owo-cad-mcp"
 HOME_LIBEXEC_LOCAL="${HOME_ROOT}/.local/libexec/owo-maker"
+HOME_MANIFEST_LOCAL="${HOME_ROOT}/.local/share/owo/components/maker.json"
+HOME_SCHEMA_LOCAL="${HOME_ROOT}/.local/share/owo/components/schemas/maker.schema.json"
 
 # Pre-flight symlink and path safety checks for the entire footprint BEFORE any mutation.
 assert_safe_subpath "$RUNTIME_ROOT" "$CONTROL_SOCK" "control.sock"
@@ -252,6 +258,8 @@ assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_CARGO" "cargo bin owo-maker"
 assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_LEGACY_LOCAL" "local bin legacy owo-cad-mcp"
 assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_LEGACY_CARGO" "cargo bin legacy owo-cad-mcp"
 assert_safe_subpath "$HOME_ROOT" "$HOME_LIBEXEC_LOCAL" "local libexec owo-maker"
+assert_safe_subpath "$HOME_ROOT" "$HOME_MANIFEST_LOCAL" "local component manifest"
+assert_safe_subpath "$HOME_ROOT" "$HOME_SCHEMA_LOCAL" "local component schema"
 if [ "$PURGE_DATA" -eq 1 ]; then
   assert_safe_subpath "$HOME_ROOT" "$CONFIG_FILE" "maker.toml"
 fi
@@ -453,6 +461,8 @@ remove_path -f "$HOME_BIN_CARGO" "binary" 0
 remove_path -f "$HOME_BIN_LEGACY_LOCAL" "legacy binary" 0
 remove_path -f "$HOME_BIN_LEGACY_CARGO" "legacy binary" 0
 remove_path -f "$HOME_LIBEXEC_LOCAL" "libexec daemon binary" 0
+remove_path -f "$HOME_MANIFEST_LOCAL" "component manifest" 0
+remove_path -f "$HOME_SCHEMA_LOCAL" "component config schema" 0
 if [ "${#SYSTEM_BINS_HOMEBREW[@]}" -gt 0 ]; then
   for hb in "${SYSTEM_BINS_HOMEBREW[@]}"; do
     printf '[homebrew] %s is managed by Homebrew; run: brew uninstall owo-maker\n' "$hb"

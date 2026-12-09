@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "service_id": "maker",
+  "display_name": "OwO Maker",
+  "binary_path": "/opt/homebrew/opt/owo-maker/libexec/owo-maker",
+  "direct_socket": "~/Library/Application Support/owo/maker/control.sock",
+  "config_file": "maker.toml",
+  "config_schema_path": "schemas/maker.schema.json",
+  "ui_surface": {
+    "surface": "maker",
+    "title": "OwO Maker",
+    "description": "Local-only Apple Silicon MCAD, ECAD, Blender, and offline DFM workspace.",
+    "bundle_dir": "ui/maker",
+    "icon": "owo-maker"
+  },
+  "default_policy_tier": "read-only",
+  "purge_metadata": {
+    "runtime_dir": "maker",
+    "bundle_id": "com.owoworkshop.owo-maker",
+    "keychain_service": "owo-maker",
+    "tcc_reset": true
+  },
+  "cold_start": {
+    "kind": "launchd",
+    "label": "dev.constdecimalserrno.owo-maker"
+  }
+}
