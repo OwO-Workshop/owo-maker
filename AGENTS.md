@@ -23,7 +23,11 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter, policies, product
 - `crates/owo-blender-bridge`: Headless `Blender 5.2.1 LTS` Metal GPU runner for BVH clearance audits, 4K renders, and `.glb` Digital Twin exports.
 - `crates/owo-fab-pack`: Offline DFM rule engine and fabrication package verifier (PCBWay, JLCPCB, OSH Park, generic) with zero cloud uploads.
 - `crates/owo-route`: Local routing and pipeline orchestration helpers.
-- `crates/owo-cad-mcp`: Native `arm64` CLI and local `0600` `AF_UNIX` Service RPC v1 / MCP server (`owo_maker_*`).
+- `crates/owo-cad-mcp`: Internal library crate providing the 12-tool CAD/ECAD/MCAD/Blender/PCBWay/Bambu schema registry and `LocalCadBackend` (no standalone binary).
+- `crates/owo-maker-config`: Strict `~/.config/owo/maker.toml` (`0600`) loader and schema validator enforcing `local_only = true` and `dfm.allow_cloud_upload = false`.
+- `crates/owo-maker-ipc`: Pillar 5 `owo_maker_*` Service RPC v1 (`control.sock`), `owo-ctl/v1` (`owod.sock`) daemon loop, fail-closed `mcp-policy.toml` loader, and Micro-Approval Card staging.
+- `crates/owo-maker-ui`: Local WebView UI asset/bridge helpers for `owo ui maker` (`health`, `runs`, `config`, `approvals`).
+- `crates/owo-maker-cli`: Headless `arm64` daemon binary (`libexec/owo-maker`, `serve` only); user-facing commands route through One-CLI (`owo maker <action>`, `owo mcp --service maker`, `owo ui maker`).
 - `.owo-spec/`: Read-only synced mirror of `OwO-Workshop/owo-spec` verified in CI (`check-owo-spec.yml`).
 
 ## Verification Commands
@@ -35,7 +39,7 @@ Part of **The OwO Line** (`OwO-Workshop`). The master charter, policies, product
 
 ## Ticket Runbook
 
-- **Deploy:** local macOS `arm64` binaries (`cargo install --path crates/owo-cad-mcp --locked --force` once workspace binaries exist; no remote deploy)
+- **Deploy:** local macOS `arm64` daemon binary (`libexec/owo-maker`, packaged via `scripts/package-release.sh` and installed via Homebrew `libexec.install`; no remote deploy)
 - **Merge deploys:** no
 - **Deploy window / freeze:** none
 - **Shared code & critical path:** `deny.toml`, `.cargo/config.toml`, `rust-toolchain.toml`, `.github/workflows/`

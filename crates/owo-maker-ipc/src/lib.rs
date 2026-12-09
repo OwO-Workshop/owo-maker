@@ -16,7 +16,6 @@ mod policy;
 mod rpc;
 mod security;
 mod service;
-mod stdio;
 mod transport;
 
 pub use approvals::{
@@ -63,9 +62,6 @@ pub use service::{
     RunEventSink, RunRecord, SERVICE_NAME, WIRE_PREFIX, all_service_tool_defs,
     command_to_wire_tool, internal_to_wire_tool, is_known_wire_tool,
     tool_invocation_requires_write, wire_to_command_name, wire_to_internal_tool,
-};
-pub use stdio::{
-    DEFAULT_MCP_PROTOCOL_VERSION, MCP_SERVER_NAME, run_maker_mcp_socket_bridge, run_maker_mcp_stdio,
 };
 pub use transport::{
     ConnectionGate, ConnectionPermit, DEFAULT_CONNECTION_IO_TIMEOUT, ENV_OWO_RUNTIME_DIR,

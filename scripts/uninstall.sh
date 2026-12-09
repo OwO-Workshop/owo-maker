@@ -9,7 +9,18 @@ set -euo pipefail
 BUNDLE_ID="com.owoworkshop.owo-maker"
 LAUNCHD_LABEL="dev.constdecimalserrno.owo-maker"
 KEYCHAIN_SERVICES=("$BUNDLE_ID" "owo-maker")
-SYSTEM_BINS=("/opt/homebrew/bin/owo-maker" "/usr/local/bin/owo-maker")
+SYSTEM_BINS=(
+  "/opt/homebrew/bin/owo-maker"
+  "/usr/local/bin/owo-maker"
+  "/opt/homebrew/bin/owo-cad-mcp"
+  "/usr/local/bin/owo-cad-mcp"
+  "/opt/homebrew/libexec/owo-maker"
+  "/usr/local/libexec/owo-maker"
+)
+HOMEBREW_OPT_PREFIXES=(
+  "/opt/homebrew/opt/owo-maker"
+  "/usr/local/opt/owo-maker"
+)
 
 PURGE_DATA=0
 DRY_RUN=0
@@ -227,6 +238,9 @@ CACHE_DIR_SHORT="${HOME_ROOT}/Library/Caches/owo-maker"
 LAUNCH_AGENTS_DIR="${HOME_ROOT}/Library/LaunchAgents"
 HOME_BIN_LOCAL="${HOME_ROOT}/.local/bin/owo-maker"
 HOME_BIN_CARGO="${HOME_ROOT}/.cargo/bin/owo-maker"
+HOME_BIN_LEGACY_LOCAL="${HOME_ROOT}/.local/bin/owo-cad-mcp"
+HOME_BIN_LEGACY_CARGO="${HOME_ROOT}/.cargo/bin/owo-cad-mcp"
+HOME_LIBEXEC_LOCAL="${HOME_ROOT}/.local/libexec/owo-maker"
 
 # Pre-flight symlink and path safety checks for the entire footprint BEFORE any mutation.
 assert_safe_subpath "$RUNTIME_ROOT" "$CONTROL_SOCK" "control.sock"
@@ -235,6 +249,9 @@ assert_safe_subpath "$HOME_ROOT" "$CACHE_DIR_SHORT" "short cache dir"
 assert_safe_subpath "$HOME_ROOT" "$LAUNCH_AGENTS_DIR" "LaunchAgents dir"
 assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_LOCAL" "local bin owo-maker"
 assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_CARGO" "cargo bin owo-maker"
+assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_LEGACY_LOCAL" "local bin legacy owo-cad-mcp"
+assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_LEGACY_CARGO" "cargo bin legacy owo-cad-mcp"
+assert_safe_subpath "$HOME_ROOT" "$HOME_LIBEXEC_LOCAL" "local libexec owo-maker"
 if [ "$PURGE_DATA" -eq 1 ]; then
   assert_safe_subpath "$HOME_ROOT" "$CONFIG_FILE" "maker.toml"
 fi
@@ -257,6 +274,17 @@ if [ "${OWO_UNINSTALL_HOME_ONLY:-0}" != "1" ]; then
       esac
     else
       SYSTEM_BINS_TO_REMOVE+=("$bin_path")
+    fi
+  done
+  for opt_prefix in "${HOMEBREW_OPT_PREFIXES[@]}"; do
+    opt_libexec="${opt_prefix}/libexec/owo-maker"
+    if [ -L "$opt_prefix" ] && [ -e "$opt_libexec" ]; then
+      link_target="$(readlink -- "$opt_prefix" || true)"
+      case "$link_target" in
+        *Cellar/owo-maker/*)
+          SYSTEM_BINS_HOMEBREW+=("${opt_libexec} (via ${opt_prefix} -> ${link_target})")
+          ;;
+      esac
     fi
   done
 fi
@@ -328,7 +356,8 @@ run_keychain_crypto_shred() {
 unload_launch_agents() {
   if [ "${#LAUNCH_PLISTS[@]}" -eq 0 ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf '[dry-run] launchd: no LaunchAgents matching %s/%s*.plist\n' "$LAUNCH_AGENTS_DIR" "$BUNDLE_ID"
+      printf '[dry-run] launchd: no LaunchAgents matching %s/%s*.plist or %s/%s*.plist\n' \
+        "$LAUNCH_AGENTS_DIR" "$BUNDLE_ID" "$LAUNCH_AGENTS_DIR" "$LAUNCHD_LABEL"
     fi
     return 0
   fi
@@ -356,16 +385,19 @@ unload_launch_agents() {
 stop_processes() {
   local uid_num
   uid_num="$(id -u)"
-  if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] process: pkill -TERM -u %s -x owo-maker (if running)\n' "$uid_num"
-    return 0
-  fi
-  if command -v pgrep >/dev/null 2>&1 && pgrep -u "$uid_num" -x owo-maker >/dev/null 2>&1; then
-    pkill -TERM -u "$uid_num" -x owo-maker >/dev/null 2>&1 || true
-    printf '[process] sent SIGTERM to owo-maker\n'
-  else
-    printf '[process] no running owo-maker processes found\n'
-  fi
+  local proc_name
+  for proc_name in owo-maker owo-cad-mcp; do
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] process: pkill -TERM -u %s -x %s (if running)\n' "$uid_num" "$proc_name"
+      continue
+    fi
+    if command -v pgrep >/dev/null 2>&1 && pgrep -u "$uid_num" -x "$proc_name" >/dev/null 2>&1; then
+      pkill -TERM -u "$uid_num" -x "$proc_name" >/dev/null 2>&1 || true
+      printf '[process] sent SIGTERM to %s\n' "$proc_name"
+    else
+      printf '[process] no running %s processes found\n' "$proc_name"
+    fi
+  done
 }
 
 remove_path() {
@@ -418,6 +450,9 @@ unload_launch_agents
 stop_processes
 remove_path -f "$HOME_BIN_LOCAL" "binary" 0
 remove_path -f "$HOME_BIN_CARGO" "binary" 0
+remove_path -f "$HOME_BIN_LEGACY_LOCAL" "legacy binary" 0
+remove_path -f "$HOME_BIN_LEGACY_CARGO" "legacy binary" 0
+remove_path -f "$HOME_LIBEXEC_LOCAL" "libexec daemon binary" 0
 if [ "${#SYSTEM_BINS_HOMEBREW[@]}" -gt 0 ]; then
   for hb in "${SYSTEM_BINS_HOMEBREW[@]}"; do
     printf '[homebrew] %s is managed by Homebrew; run: brew uninstall owo-maker\n' "$hb"

@@ -2,7 +2,6 @@
 //! peer credential verification, fail-closed `mcp-policy.toml`, and Micro-Approval Card staging.
 
 use std::fs;
-use std::io::{BufReader, Cursor};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
@@ -17,8 +16,8 @@ use owo_maker_ipc::{
     ApprovalDecision, ApprovalStatus, ApprovalStore, ConnectionGate, ERROR_CODE_POLICY_DENIED,
     ERROR_CODE_POLICY_OFF, ERROR_CODE_READ_ONLY_MODE, IpcError, MakerService, MakerServiceConfig,
     PolicyTier, RpcClient, SERVICE_NAME, SERVICE_RPC_VERSION, UnixIpcListener, WIRE_PREFIX,
-    load_maker_policy, parse_maker_policy_toml, run_maker_mcp_socket_bridge, run_maker_mcp_stdio,
-    serve_next, verify_peer, verify_peer_with_expected_uid,
+    load_maker_policy, parse_maker_policy_toml, serve_next, verify_peer,
+    verify_peer_with_expected_uid,
 };
 use serde_json::{Value, json};
 
@@ -483,8 +482,9 @@ allow_unapproved_writes = false
 }
 
 #[test]
-fn stdio_bridge_enforces_missing_policy_off_and_bridges_over_control_sock() -> Result<(), String> {
-    let temp = new_staged_dir("std")?;
+fn service_rpc_enforces_missing_policy_off_and_profile_denylist_over_control_sock()
+-> Result<(), String> {
+    let temp = new_staged_dir("rpc-pol")?;
     let missing_policy = temp.path().join("missing-mcp-policy.toml");
     let cfg = MakerServiceConfig::new(
         temp.path().to_path_buf(),
@@ -494,39 +494,20 @@ fn stdio_bridge_enforces_missing_policy_off_and_bridges_over_control_sock() -> R
     );
     let service = MakerService::new(MockBackend::new(), cfg);
 
-    // Missing policy -> tools/list returns [] and tools/call returns POLICY_OFF.
-    let input = concat!(
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n",
-        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"owo_maker_status\",\"arguments\":{}}}\n"
-    );
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    run_maker_mcp_stdio(
-        BufReader::new(Cursor::new(input.as_bytes())),
-        &mut out,
-        &mut err,
-        &service,
-    )
-    .map_err(|e| format!("stdio: {e}"))?;
-
-    let lines: Vec<Value> = String::from_utf8(out)
-        .map_err(|e| format!("utf8: {e}"))?
-        .lines()
-        .map(|l| serde_json::from_str(l).map_err(|e| format!("json: {e}")))
-        .collect::<Result<_, _>>()?;
-    assert_eq!(lines.len(), 3);
-    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "owo-maker");
-    assert_eq!(lines[1]["result"]["tools"], json!([]));
-    assert_eq!(lines[2]["result"]["isError"], true);
+    // 1. Missing policy -> MakerService fails closed with empty list_tools and POLICY_OFF.
     assert!(
-        lines[2]["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains(ERROR_CODE_POLICY_OFF)
+        service.list_tools().is_empty(),
+        "missing policy must advertise zero tools"
+    );
+    let off_res = service.invoke_tool("owo_maker_status", &json!({}));
+    assert!(off_res.is_error);
+    assert!(
+        off_res.content[0].text.contains(ERROR_CODE_POLICY_OFF),
+        "expected {ERROR_CODE_POLICY_OFF}, got {}",
+        off_res.content[0].text
     );
 
-    // Now test stdio -> control.sock bridge with a valid policy and profile denylist!
+    // 2. Peer-verified control.sock with profile tool_denylist -> POLICY_DENIED over RpcClient.
     let policy_path = write_private_policy(
         temp.path(),
         r#"
@@ -554,47 +535,41 @@ maker = "read-only"
     let sock_service = Arc::new(MakerService::new(MockBackend::new(), sock_cfg));
     let gate = ConnectionGate::new(4);
 
-    let sock_for_bridge = sock_path.clone();
-    let bridge_thread = std::thread::spawn(move || -> Result<Vec<Value>, String> {
-        let reqs = concat!(
-            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
-            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"owo_maker_ecad_inspect\",\"arguments\":{}}}\n"
+    let sock_for_client = sock_path.clone();
+    let client_thread = std::thread::spawn(move || -> Result<(), String> {
+        let mut client = RpcClient::connect(&sock_for_client, Duration::from_secs(5))
+            .map_err(|e| format!("connect: {e}"))?;
+
+        let desc = client.describe().map_err(|e| format!("describe: {e}"))?;
+        assert_eq!(desc.service, SERVICE_NAME);
+        assert!(
+            !desc
+                .tools
+                .iter()
+                .any(|t| t.name == "owo_maker_ecad_inspect"),
+            "denylisted tool must not be advertised in service/describe"
         );
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        run_maker_mcp_socket_bridge(
-            BufReader::new(Cursor::new(reqs.as_bytes())),
-            &mut out,
-            &mut err,
-            &sock_for_bridge,
-            Duration::from_secs(5),
-        )
-        .map_err(|e| format!("socket bridge: {e}"))?;
-        String::from_utf8(out)
-            .map_err(|e| format!("utf8: {e}"))?
-            .lines()
-            .map(|l| serde_json::from_str(l).map_err(|e| format!("json: {e}")))
-            .collect()
+
+        let denied = client
+            .call_tool("owo_maker_ecad_inspect", json!({}))
+            .map_err(|e| format!("call_tool: {e}"))?;
+        assert!(denied.is_error);
+        assert!(
+            denied.content[0].text.contains(ERROR_CODE_POLICY_DENIED),
+            "expected {ERROR_CODE_POLICY_DENIED}, got {}",
+            denied.content[0].text
+        );
+        Ok(())
     });
 
     let srv = serve_next(&listener, &sock_service, &gate, Duration::from_secs(5))
         .map_err(|e| format!("serve_next: {e}"))?
         .ok_or("missing server handle")?;
-    let responses = bridge_thread
+    client_thread
         .join()
-        .map_err(|_| "bridge thread panicked".to_owned())??;
+        .map_err(|_| "client thread panicked".to_owned())??;
     srv.join()
         .map_err(|_| "server thread panicked".to_owned())?;
-
-    assert_eq!(responses.len(), 2);
-    assert!(responses[0]["result"]["tools"].is_array());
-    assert_eq!(responses[1]["result"]["isError"], true);
-    assert!(
-        responses[1]["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains(ERROR_CODE_POLICY_DENIED)
-    );
 
     Ok(())
 }

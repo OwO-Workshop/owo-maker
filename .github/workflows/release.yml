@@ -277,8 +277,11 @@ jobs:
           mkdir -p "$EXTRACT_DIR"
 
           tar -C "$EXTRACT_DIR" -xzf "${VERIFY_DIR}/${ARTIFACT}"
-          BIN="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin/owo-maker"
+          BIN="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin/libexec/owo-maker"
+          PLIST="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin/dev.constdecimalserrno.owo-maker.plist"
           UNINSTALL="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin/uninstall.sh"
+          [ -x "$BIN" ]
+          [ -f "$PLIST" ]
           [ -x "$UNINSTALL" ]
           /bin/bash -n "$UNINSTALL"
           "$UNINSTALL" --dry-run >/dev/null

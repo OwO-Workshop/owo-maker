@@ -5,14 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Hand-rolled zero-network JSON-RPC 2.0 stdio MCP server and single-binary CLI for OwO CAD MCP."
+description = "Internal library crate providing the 12-tool CAD/ECAD/MCAD/Blender/PCBWay/Bambu registry and LocalCadBackend for libexec/owo-maker."
 
 [lints]
 workspace = true
-
-[[bin]]
-name = "owo-cad-mcp"
-path = "src/main.rs"
 
 [dependencies]
 owo-blender-bridge = { version = "=0.1.0", path = "../owo-blender-bridge" }

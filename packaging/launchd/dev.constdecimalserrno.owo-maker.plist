@@ -2,8 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   OwO Maker on-demand launchd LaunchAgent template (ADR-0014 / owo-ctl/v1).
-  Before loading, replace __OWO_MAKER_BIN__ with the installed owo-maker binary path
-  (e.g. /opt/homebrew/bin/owo-maker) and __CONTROL_SOCK_PATH__ with the resolved control.sock
+  Before loading, replace __OWO_MAKER_BIN__ with the installed owo-maker daemon path
+  (e.g. /opt/homebrew/opt/owo-maker/libexec/owo-maker) and __CONTROL_SOCK_PATH__ with the resolved control.sock
   path (verified <= 103 bytes per macOS sockaddr_un.sun_path SUN_LEN limit; if
   ~/Library/Application Support/owo/maker/control.sock exceeds 103 bytes, substitute
   <getconf DARWIN_USER_TEMP_DIR>/owo/maker/control.sock).

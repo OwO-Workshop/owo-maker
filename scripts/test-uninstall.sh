@@ -114,6 +114,7 @@ make_fake_home() {
   local dir="$1"
   mkdir -p -- \
     "${dir}/.local/bin" \
+    "${dir}/.local/libexec" \
     "${dir}/.cargo/bin" \
     "${dir}/.config/owo" \
     "${dir}/Library/Application Support/owo/maker/approvals" \
@@ -124,8 +125,14 @@ make_fake_home() {
 
   printf '#!/usr/bin/env bash\necho owo-maker\n' > "${dir}/.local/bin/owo-maker"
   chmod 0755 "${dir}/.local/bin/owo-maker"
+  printf '#!/usr/bin/env bash\necho owo-maker\n' > "${dir}/.local/libexec/owo-maker"
+  chmod 0755 "${dir}/.local/libexec/owo-maker"
   printf '#!/usr/bin/env bash\necho owo-maker\n' > "${dir}/.cargo/bin/owo-maker"
   chmod 0755 "${dir}/.cargo/bin/owo-maker"
+  printf '#!/usr/bin/env bash\necho owo-cad-mcp\n' > "${dir}/.local/bin/owo-cad-mcp"
+  chmod 0755 "${dir}/.local/bin/owo-cad-mcp"
+  printf '#!/usr/bin/env bash\necho owo-cad-mcp\n' > "${dir}/.cargo/bin/owo-cad-mcp"
+  chmod 0755 "${dir}/.cargo/bin/owo-cad-mcp"
 
   printf 'local_only = true\n' > "${dir}/.config/owo/maker.toml"
   chmod 0600 "${dir}/.config/owo/maker.toml"
@@ -186,6 +193,8 @@ case "$PURGE_DRY_OUT" in
 esac
 
 [ -f "${DRY_HOME}/.local/bin/owo-maker" ] || fail "--dry-run modified binary"
+[ -f "${DRY_HOME}/.local/libexec/owo-maker" ] || fail "--dry-run modified libexec binary"
+[ -f "${DRY_HOME}/.local/bin/owo-cad-mcp" ] || fail "--dry-run modified legacy owo-cad-mcp"
 [ -f "${DRY_HOME}/.config/owo/maker.toml" ] || fail "--dry-run modified maker.toml"
 [ -f "${DRY_HOME}/Library/Application Support/owo/maker/control.sock" ] || fail "--dry-run modified control.sock"
 [ -f "${DRY_HOME}/Library/Application Support/owo/maker/approvals/card-1.json" ] || fail "--dry-run modified approvals"
@@ -210,7 +219,10 @@ mkdir -p -- "$T1_STATE"
 run_uninstall "$T1_HOME" "$T1_LOG" "$T1_STATE" --yes >/dev/null
 
 [ ! -e "${T1_HOME}/.local/bin/owo-maker" ] || fail "Tier-1 did not remove ~/.local/bin/owo-maker"
+[ ! -e "${T1_HOME}/.local/libexec/owo-maker" ] || fail "Tier-1 did not remove ~/.local/libexec/owo-maker"
 [ ! -e "${T1_HOME}/.cargo/bin/owo-maker" ] || fail "Tier-1 did not remove ~/.cargo/bin/owo-maker"
+[ ! -e "${T1_HOME}/.local/bin/owo-cad-mcp" ] || fail "Tier-1 did not remove ~/.local/bin/owo-cad-mcp"
+[ ! -e "${T1_HOME}/.cargo/bin/owo-cad-mcp" ] || fail "Tier-1 did not remove ~/.cargo/bin/owo-cad-mcp"
 [ ! -e "${T1_HOME}/Library/Application Support/owo/maker/control.sock" ] || fail "Tier-1 did not remove control.sock"
 [ ! -e "${T1_HOME}/Library/Caches/com.owoworkshop.owo-maker" ] || fail "Tier-1 did not remove bundle cache dir"
 [ ! -e "${T1_HOME}/Library/Caches/owo-maker" ] || fail "Tier-1 did not remove owo-maker cache dir"
@@ -241,6 +253,8 @@ mkdir -p -- "$T2_STATE"
 run_uninstall "$T2_HOME" "$T2_LOG" "$T2_STATE" --purge-data --yes >/dev/null
 
 [ ! -e "${T2_HOME}/.local/bin/owo-maker" ] || fail "Tier-2 did not remove ~/.local/bin/owo-maker"
+[ ! -e "${T2_HOME}/.local/libexec/owo-maker" ] || fail "Tier-2 did not remove ~/.local/libexec/owo-maker"
+[ ! -e "${T2_HOME}/.local/bin/owo-cad-mcp" ] || fail "Tier-2 did not remove ~/.local/bin/owo-cad-mcp"
 [ ! -e "${T2_HOME}/Library/Application Support/owo/maker" ] || fail "Tier-2 did not remove ~/Library/Application Support/owo/maker"
 [ ! -e "${T2_HOME}/.config/owo/maker.toml" ] || fail "Tier-2 did not remove ~/.config/owo/maker.toml"
 
@@ -332,5 +346,21 @@ ln -s -- "${SYM_VICTIM}/maker.toml" "${SYM_HOME_D}/.local/bin/owo-maker"
 expect_fail "symlinked ~/.local/bin/owo-maker binary (--yes)" \
   run_uninstall "$SYM_HOME_D" "$STUB_LOG" "$STUB_STATE_DIR" --yes
 [ -f "${SYM_VICTIM}/maker.toml" ] || fail "symlinked binary attack deleted victim file!"
+
+# 7g. Symlinked ~/.local/libexec/owo-maker daemon binary
+SYM_HOME_E="${WORK_DIR}/home-sym-libexec"
+mkdir -p -- "${SYM_HOME_E}/.local/libexec"
+ln -s -- "${SYM_VICTIM}/maker.toml" "${SYM_HOME_E}/.local/libexec/owo-maker"
+expect_fail "symlinked ~/.local/libexec/owo-maker binary (--yes)" \
+  run_uninstall "$SYM_HOME_E" "$STUB_LOG" "$STUB_STATE_DIR" --yes
+[ -f "${SYM_VICTIM}/maker.toml" ] || fail "symlinked libexec attack deleted victim file!"
+
+# 7h. Symlinked ~/.local/bin/owo-cad-mcp legacy binary
+SYM_HOME_F="${WORK_DIR}/home-sym-legacy"
+mkdir -p -- "${SYM_HOME_F}/.local/bin"
+ln -s -- "${SYM_VICTIM}/maker.toml" "${SYM_HOME_F}/.local/bin/owo-cad-mcp"
+expect_fail "symlinked ~/.local/bin/owo-cad-mcp binary (--yes)" \
+  run_uninstall "$SYM_HOME_F" "$STUB_LOG" "$STUB_STATE_DIR" --yes
+[ -f "${SYM_VICTIM}/maker.toml" ] || fail "symlinked legacy binary attack deleted victim file!"
 
 echo "==> ALL UNINSTALL SCRIPT TESTS PASSED"

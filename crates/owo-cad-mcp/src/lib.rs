@@ -1,6 +1,7 @@
-//! Hand-rolled zero-network JSON-RPC 2.0 stdio MCP server and single-binary CLI for OwO CAD MCP.
+//! Internal library crate providing the 12-tool CAD/ECAD/MCAD/Blender/PCBWay/Bambu
+//! registry and [`LocalCadBackend`] powering `libexec/owo-maker`.
 //!
-//! Wires all 7 offline `hardware/cad-mcp` crates (`owo-cad-fs`, `owo-cad-core`,
+//! Wires all 7 offline hardware crates (`owo-cad-fs`, `owo-cad-core`,
 //! `owo-kicad-compiler`, `owo-route`, `owo-mcad-bridge`, `owo-blender-bridge`, and
 //! `owo-fab-pack`) behind one 12-tool registry and shared dispatch path (`RULE-027`).
 
@@ -12,38 +13,28 @@ compile_error!("owo-cad-mcp only supports Apple Silicon macOS (aarch64-apple-dar
 use std::path::PathBuf;
 
 mod backend;
-mod cli;
 mod dispatch;
 mod logger;
 pub mod manifest;
 mod schema;
-mod transport;
 
 pub use backend::LocalCadBackend;
-pub use cli::{CliCommand, parse_cli_args, run_cli};
 pub use dispatch::{CadToolBackend, DispatchOutcome, ToolDomainError, dispatch_tool_call};
 pub use logger::{LogLevel, StructuredStderrLogger, redact_json_value};
 pub use manifest::{BoardManifest, default_board_manifest_path, parse_board_manifest_str};
 pub use schema::{tool_definitions_json, validate_against_schema};
-pub use transport::run_mcp_io;
 
-/// Maximum accepted JSON-RPC line frame size in bytes (1 MiB).
-pub const MAX_FRAME_BYTES: usize = 1_048_576;
-
-/// MCP server name advertised in `initialize.result.serverInfo.name`.
+/// Backend identifier reported in `cad_status` and structured logs.
 pub const SERVER_NAME: &str = "owo-cad-mcp";
 
-/// Default MCP protocol version echoed when a client omits `protocolVersion`.
-pub const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-
-/// Server runtime configuration shared across the stdio MCP server and CLI subcommands.
+/// Runtime configuration shared across [`LocalCadBackend`] and [`dispatch_tool_call`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Workspace root directory resolved for CAD/ECAD/MCAD inputs and staging.
     pub workspace_root: PathBuf,
     /// When `true`, blocks all write tools and `ecad_check_drc(save_board: true)` with `READ_ONLY_MODE`.
     pub read_only: bool,
-    /// Server version advertised in `serverInfo.version`.
+    /// Version reported in `cad_status`.
     pub server_version: String,
 }
 

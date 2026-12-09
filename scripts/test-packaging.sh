@@ -150,9 +150,12 @@ mkdir -p -- "$EXTRACT_DIR"
 tar -xzf "$TARBALL_PATH" -C "$EXTRACT_DIR"
 
 STAGED_DIR="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin"
-BIN_PATH="${STAGED_DIR}/owo-maker"
+BIN_PATH="${STAGED_DIR}/libexec/owo-maker"
+PLIST_PATH="${STAGED_DIR}/dev.constdecimalserrno.owo-maker.plist"
 UNINSTALL_PATH="${STAGED_DIR}/uninstall.sh"
-[ -x "$BIN_PATH" ] || fail "extracted binary missing or not executable: ${BIN_PATH}"
+[ ! -e "${STAGED_DIR}/owo-maker" ] || fail "tarball must not place owo-maker at top level (expected libexec/owo-maker)"
+[ -x "$BIN_PATH" ] || fail "extracted daemon binary missing or not executable: ${BIN_PATH}"
+[ -f "$PLIST_PATH" ] || fail "extracted launchd plist missing: ${PLIST_PATH}"
 [ -x "$UNINSTALL_PATH" ] || fail "extracted uninstall.sh missing or not executable: ${UNINSTALL_PATH}"
 /bin/bash -n "$UNINSTALL_PATH" || fail "extracted uninstall.sh failed /bin/bash -n"
 DRY_HOME="${WORK_DIR}/dry-home"
@@ -169,8 +172,8 @@ case "$VER_OUT" in
 esac
 HELP_OUT="$("$BIN_PATH" --help)"
 case "$HELP_OUT" in
-  *doctor*) ;;
-  *) fail "extracted binary --help missing 'doctor' subcommand" ;;
+  *serve*) ;;
+  *) fail "extracted daemon binary --help missing 'serve' subcommand" ;;
 esac
 ok "extracted binary executes --version and --help cleanly"
 
@@ -205,8 +208,17 @@ grep -qE '^[[:space:]]*license[[:space:]]+"Apache-2\.0"[[:space:]]*$' "$RENDERED
   || fail "formula missing 'license \"Apache-2.0\"'"
 grep -Fq "https://github.com/OwO-Workshop/owo-maker/releases/download/v${VERSION}/${TARBALL_NAME}" "$RENDERED_FORMULA" \
   || fail "formula URL does not match canonical release tarball name"
+grep -qE '^[[:space:]]*libexec\.install[[:space:]]+"libexec/owo-maker"[[:space:]]*$' "$RENDERED_FORMULA" \
+  || fail "formula missing 'libexec.install \"libexec/owo-maker\"'"
+if grep -qE '^[[:space:]]*bin\.install[[:space:]]+' "$RENDERED_FORMULA"; then
+  fail "formula must not use bin.install (One-CLI requires libexec/owo-maker)"
+fi
+grep -qE '^[[:space:]]*refute_path_exists[[:space:]]+bin/"owo-maker"[[:space:]]*$' "$RENDERED_FORMULA" \
+  || fail "formula test block missing 'refute_path_exists bin/\"owo-maker\"'"
 grep -qE '^[[:space:]]*pkgshare\.install[[:space:]]+"uninstall\.sh"[[:space:]]*$' "$RENDERED_FORMULA" \
   || fail "formula missing 'pkgshare.install \"uninstall.sh\"'"
+grep -qE '^[[:space:]]*pkgshare\.install[[:space:]]+"dev\.constdecimalserrno\.owo-maker\.plist"[[:space:]]*$' "$RENDERED_FORMULA" \
+  || fail "formula missing 'pkgshare.install \"dev.constdecimalserrno.owo-maker.plist\"'"
 
 # Zero forced sibling installs (owo-print, owo-mux, owo-speak, owo-macros, owo-hardware)
 if grep -E '^[[:space:]]*depends_on[[:space:]]+.*(owo-print|owo-mux|owo-speak|owo-macros|owo-hardware)' "$RENDERED_FORMULA"; then
