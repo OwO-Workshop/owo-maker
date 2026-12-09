@@ -14,13 +14,11 @@ use std::path::PathBuf;
 
 mod backend;
 mod dispatch;
-mod logger;
 pub mod manifest;
 mod schema;
 
 pub use backend::LocalCadBackend;
 pub use dispatch::{CadToolBackend, DispatchOutcome, ToolDomainError, dispatch_tool_call};
-pub use logger::{LogLevel, StructuredStderrLogger, redact_json_value};
 pub use manifest::{BoardManifest, default_board_manifest_path, parse_board_manifest_str};
 pub use schema::{tool_definitions_json, validate_against_schema};
 

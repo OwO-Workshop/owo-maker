@@ -254,27 +254,11 @@ struct RawPolicyFile {
     #[serde(default = "default_true")]
     immutable_via_mcp: bool,
     #[serde(default)]
-    services: RawServicesPolicy,
+    services: BTreeMap<String, toml::Table>,
     #[serde(default)]
     profiles: BTreeMap<String, RawProfilePolicy>,
     #[serde(default)]
-    #[allow(dead_code)]
     audit: Option<toml::Table>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct RawServicesPolicy {
-    maker: Option<RawMakerServicePolicy>,
-    control: Option<toml::Table>,
-    mux: Option<toml::Table>,
-    speak: Option<toml::Table>,
-    hardware: Option<toml::Table>,
-    macros: Option<toml::Table>,
-    print: Option<toml::Table>,
-    config: Option<toml::Table>,
-    harness: Option<toml::Table>,
 }
 
 #[derive(Deserialize)]
@@ -291,29 +275,13 @@ struct RawMakerServicePolicy {
 #[serde(deny_unknown_fields)]
 struct RawProfilePolicy {
     #[serde(default)]
-    #[allow(dead_code)]
     description: Option<String>,
     #[serde(default)]
-    services: RawProfileServices,
+    services: BTreeMap<String, PolicyTier>,
     #[serde(default)]
     tool_allowlist: Option<Vec<String>>,
     #[serde(default)]
     tool_denylist: Vec<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(dead_code)]
-struct RawProfileServices {
-    maker: Option<PolicyTier>,
-    control: Option<PolicyTier>,
-    mux: Option<PolicyTier>,
-    speak: Option<PolicyTier>,
-    hardware: Option<PolicyTier>,
-    macros: Option<PolicyTier>,
-    print: Option<PolicyTier>,
-    config: Option<PolicyTier>,
-    harness: Option<PolicyTier>,
 }
 
 /// Parses and validates a `mcp-policy.toml` document for `services.maker` (and optional `profile`).
@@ -333,9 +301,19 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
     if !parsed.immutable_via_mcp {
         return Err("immutable_via_mcp must be true (hard invariant)".to_owned());
     }
+    let _ = parsed.audit.as_ref();
 
-    let base_tier = match parsed.services.maker {
-        Some(maker) => {
+    let mut maker_tier = None;
+    for (service_id, table) in &parsed.services {
+        if !is_valid_identifier(service_id) {
+            return Err(format!(
+                "invalid service name '{service_id}' in mcp-policy.toml"
+            ));
+        }
+        if service_id == "maker" {
+            let maker: RawMakerServicePolicy = toml::Value::Table(table.clone())
+                .try_into()
+                .map_err(|err| format!("invalid services.maker policy: {err}"))?;
             if maker.allow_cloud_upload {
                 return Err(
                     "services.maker.allow_cloud_upload must be false (ADR-0014 hard invariant)"
@@ -348,14 +326,21 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
                         .to_owned(),
                 );
             }
-            maker.mode
+            maker_tier = Some(maker.mode);
+        } else {
+            let mode_val = table.get("mode").cloned().ok_or_else(|| {
+                format!("services.{service_id} missing required 'mode' field in mcp-policy.toml")
+            })?;
+            let _tier: PolicyTier = mode_val.try_into().map_err(|err| {
+                format!("invalid services.{service_id}.mode in mcp-policy.toml: {err}")
+            })?;
         }
-        None => parsed.default_action,
-    };
+    }
+    let base_tier = maker_tier.unwrap_or(parsed.default_action);
 
     // Validate every declared profile against mcp-policy.schema.json bounds fail-closed.
     for (name, prof) in &parsed.profiles {
-        if !is_valid_profile_name(name) {
+        if !is_valid_identifier(name) {
             return Err(format!("invalid profile name '{name}' in mcp-policy.toml"));
         }
         if let Some(desc) = &prof.description
@@ -364,6 +349,13 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
             return Err(format!(
                 "profile '{name}' description exceeds 256 characters"
             ));
+        }
+        for service_id in prof.services.keys() {
+            if !is_valid_identifier(service_id) {
+                return Err(format!(
+                    "invalid service name '{service_id}' in profile '{name}'"
+                ));
+            }
         }
         if let Some(allow) = &prof.tool_allowlist {
             if allow.len() > 128 {
@@ -395,7 +387,7 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
                 "requested profile '{profile_name}' not found in mcp-policy.toml"
             ));
         };
-        let effective_tier = prof.services.maker.unwrap_or(base_tier);
+        let effective_tier = prof.services.get("maker").copied().unwrap_or(base_tier);
         return Ok(LoadedPolicy {
             tier: effective_tier,
             tool_allowlist: prof.tool_allowlist.clone(),
@@ -412,8 +404,8 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
     })
 }
 
-/// Validates profile names against `^[a-z0-9][a-z0-9_-]{0,31}$` (`mcp-policy.schema.json`).
-fn is_valid_profile_name(name: &str) -> bool {
+/// Validates service and profile identifiers against `^[a-z0-9][a-z0-9_-]{0,31}$` (`mcp-policy.schema.json`).
+fn is_valid_identifier(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 32 {
         return false;
@@ -443,4 +435,91 @@ fn is_valid_wire_tool_name(name: &str) -> bool {
         && action
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PolicyTier, parse_maker_policy_toml};
+
+    #[test]
+    fn open_world_drop_in_services_and_profiles_parse_cleanly() -> Result<(), String> {
+        let raw = r#"
+schema_version = 1
+default_action = "off"
+
+[audit]
+enabled = true
+
+[services.maker]
+mode = "read-only"
+allow_cloud_upload = false
+allow_unapproved_writes = false
+
+[services.dropin_laser]
+mode = "prompt-user"
+max_power_mw = 5000
+
+[services.owo-cnc-2]
+mode = "allow"
+
+[profiles.maker]
+description = "Maker with drop-in products"
+[profiles.maker.services]
+maker = "allow"
+dropin_laser = "read-only"
+owo-cnc-2 = "off"
+"#;
+
+        let base = parse_maker_policy_toml(raw, None)?;
+        assert_eq!(base.tier, PolicyTier::ReadOnly);
+
+        let prof = parse_maker_policy_toml(raw, Some("maker"))?;
+        assert_eq!(prof.tier, PolicyTier::Allow);
+
+        Ok(())
+    }
+
+    #[test]
+    fn open_world_services_still_reject_invalid_ids_missing_mode_and_unknown_maker_fields() {
+        let bad_service_id = r#"
+schema_version = 1
+default_action = "off"
+[services.BAD_ID]
+mode = "read-only"
+"#;
+        assert!(parse_maker_policy_toml(bad_service_id, None).is_err());
+
+        let bad_profile_service_id = r#"
+schema_version = 1
+default_action = "off"
+[profiles.maker.services]
+BAD_ID = "read-only"
+"#;
+        assert!(parse_maker_policy_toml(bad_profile_service_id, Some("maker")).is_err());
+
+        let missing_mode = r#"
+schema_version = 1
+default_action = "off"
+[services.dropin_laser]
+max_power_mw = 5000
+"#;
+        assert!(parse_maker_policy_toml(missing_mode, None).is_err());
+
+        let invalid_mode = r#"
+schema_version = 1
+default_action = "off"
+[services.dropin_laser]
+mode = "bogus"
+"#;
+        assert!(parse_maker_policy_toml(invalid_mode, None).is_err());
+
+        let unknown_maker_field = r#"
+schema_version = 1
+default_action = "off"
+[services.maker]
+mode = "read-only"
+unexpected_knob = true
+"#;
+        assert!(parse_maker_policy_toml(unknown_maker_field, None).is_err());
+    }
 }
