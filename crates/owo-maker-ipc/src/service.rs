@@ -3,7 +3,9 @@
 
 use std::collections::VecDeque;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,13 +13,16 @@ use owo_cad_mcp::{
     CadToolBackend, DispatchOutcome, ServerConfig, dispatch_tool_call, tool_definitions_json,
     validate_against_schema,
 };
-use owo_ctl::MAX_EVENT_PAYLOAD_BYTES;
+use owo_ctl::{MAX_EVENT_PAYLOAD_BYTES, MAX_STATE_PAYLOAD_BYTES, StatePublishParams, SummaryState};
 use owo_fab_pack::{DfmCheckRequest, DfmMetrics, DfmProfile, ReleaseMode, run_dfm_check};
 use owo_maker_config::{MakerConfig, MakerConfigError, load_from_path, save_to_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::{ApprovalAction, ApprovalDecision, ApprovalStatus, ApprovalStore};
+use crate::approvals::{
+    ApprovalAction, ApprovalBackend, ApprovalDecision, ApprovalStatus, ApprovalStore,
+    MicroApprovalCard,
+};
 use crate::doctor::{BINARY_NAME, FreecadStatus, build_doctor_payload, probe_freecad};
 use crate::error::IpcError;
 use crate::gates::run_dfm_gates_report;
@@ -27,6 +32,7 @@ use crate::rpc::{
     HealthResult, HealthStatus, PingResult, SERVICE_RPC_VERSION, ServiceDescribeResult,
     ServiceHandler, ServiceToolDef, ToolCallParams, ToolCallResult, ToolContent,
 };
+use crate::security::scan_json_for_secrets;
 
 /// Canonical OwO service name for OwO Maker (`services.maker`).
 pub const SERVICE_NAME: &str = "maker";
@@ -156,11 +162,12 @@ pub struct RunRecord {
     pub timestamp_unix: u64,
 }
 
-/// Tracks currently executing long-running CAD/ECAD/Blender/DFM jobs so `update.readiness`
-/// and `update.prepare` report `busy` with a concise `busy_reason` instead of interrupting builds.
+/// Tracks currently executing long-running CAD/ECAD/Blender/DFM jobs so `update.readiness`,
+/// `update.prepare`, and `state.publish` report live active jobs instead of interrupting builds.
 #[derive(Debug, Default)]
 pub struct ActiveJobs {
     active: Mutex<Vec<String>>,
+    revision: Option<Arc<AtomicU64>>,
 }
 
 /// RAII guard registering one active job in [`ActiveJobs`]; removes the job on drop.
@@ -179,6 +186,10 @@ impl Drop for ActiveJobGuard {
         if let Some(pos) = guard.iter().position(|entry| entry == &self.label) {
             guard.remove(pos);
         }
+        drop(guard);
+        if let Some(ref rev) = self.tracker.revision {
+            rev.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -187,6 +198,13 @@ impl ActiveJobs {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn with_revision(revision: Arc<AtomicU64>) -> Self {
+        Self {
+            active: Mutex::new(Vec::new()),
+            revision: Some(revision),
+        }
     }
 
     /// Registers an active job and returns an RAII [`ActiveJobGuard`].
@@ -198,10 +216,24 @@ impl ActiveJobs {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.push(label.clone());
+        drop(guard);
+        if let Some(ref rev) = self.revision {
+            rev.fetch_add(1, Ordering::SeqCst);
+        }
         ActiveJobGuard {
             tracker: Arc::clone(self),
             label,
         }
+    }
+
+    /// Returns a bounded snapshot of currently active job labels.
+    #[must_use]
+    pub fn snapshot_labels(&self) -> Vec<String> {
+        let guard = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.iter().take(8).cloned().collect()
     }
 
     /// Returns the number of currently active long-running jobs.
@@ -299,6 +331,65 @@ impl MakerRunStateEvent {
     }
 }
 
+/// Metadata-only print-handoff readiness published to `owod` `StateTable` for `OwO Print`,
+/// `OwO Mux`, and `OwO Terminal` when a Bambu `.3mf` or STEP fab-pack finishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrintHandoffMetadata {
+    /// Whether a fab-pack artifact is ready for downstream handoff.
+    pub ready: bool,
+    /// Handoff kind (`"bambu"` or `"pcbway"`).
+    pub kind: String,
+    /// Optional generated Bambu `.3mf` plate path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_3mf: Option<String>,
+    /// Optional generated `.step` path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_step: Option<String>,
+    /// Optional fab-pack output directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    /// Optional printer/process profile or preset (e.g. `"bambu_p1s"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Optional target part/project name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_name: Option<String>,
+    /// Optional revision label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// UNIX timestamp in seconds when the fab-pack completed.
+    pub updated_at_unix: u64,
+}
+
+/// Bounded (`<= 4_096` B), metadata-only live `StateTable` snapshot for `service_id = "maker"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MakerLiveStateSnapshot {
+    /// Canonical 6-state `owod` summary badge (`idle`, `working`, `happy`, `alert`, `sleeping`).
+    pub summary_state: SummaryState,
+    /// Metadata-only JSON payload (`<= 4_096` B, `RULE-036` scanned).
+    pub payload: Map<String, Value>,
+}
+
+impl MakerLiveStateSnapshot {
+    /// Converts this snapshot into wire `state.publish` parameters (`service_id = "maker"`, `key = "status"`).
+    #[must_use]
+    pub fn to_state_publish_params(&self) -> StatePublishParams {
+        StatePublishParams {
+            service_id: SERVICE_NAME.to_owned(),
+            key: "status".to_owned(),
+            summary_state: Some(self.summary_state),
+            payload: self.payload.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedBrokeredConfig {
+    config: MakerConfig,
+    blake3: String,
+    generation: u64,
+}
+
 /// Callback sink receiving metadata-only [`MakerRunStateEvent`] transitions.
 pub type RunEventSink = Arc<dyn Fn(MakerRunStateEvent) + Send + Sync>;
 
@@ -307,7 +398,12 @@ pub struct MakerService<B: CadToolBackend> {
     backend: B,
     config: MakerServiceConfig,
     approvals: ApprovalStore,
+    unified_approvals: Mutex<Option<Arc<dyn ApprovalBackend>>>,
+    brokered_config: Mutex<Option<CachedBrokeredConfig>>,
+    brokered_config_error: Mutex<Option<String>>,
+    latest_print_handoff: Mutex<Option<PrintHandoffMetadata>>,
     recent_runs: Mutex<VecDeque<RunRecord>>,
+    state_revision: Arc<AtomicU64>,
     active_jobs: Arc<ActiveJobs>,
     run_event_sink: Mutex<Option<RunEventSink>>,
     freecad_probe: Arc<dyn Fn() -> FreecadStatus + Send + Sync>,
@@ -329,12 +425,19 @@ impl<B: CadToolBackend> MakerService<B> {
         config: MakerServiceConfig,
         approvals: ApprovalStore,
     ) -> Self {
+        let state_revision = Arc::new(AtomicU64::new(1));
+        let active_jobs = Arc::new(ActiveJobs::with_revision(Arc::clone(&state_revision)));
         Self {
             backend,
             config,
             approvals,
+            unified_approvals: Mutex::new(None),
+            brokered_config: Mutex::new(None),
+            brokered_config_error: Mutex::new(None),
+            latest_print_handoff: Mutex::new(None),
             recent_runs: Mutex::new(VecDeque::new()),
-            active_jobs: Arc::new(ActiveJobs::new()),
+            state_revision,
+            active_jobs,
             run_event_sink: Mutex::new(None),
             freecad_probe: Arc::new(probe_freecad),
             started_at: Instant::now(),
@@ -358,6 +461,398 @@ impl<B: CadToolBackend> MakerService<B> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = sink;
+    }
+
+    /// Installs or clears the unified `owod` approval store backend.
+    ///
+    /// When `Some`, `MakerService` stages, lists, and resolves Micro-Approval Cards through the
+    /// unified backend; when `None` (Pillar 1 standalone), it falls back automatically to the
+    /// local `0700`/`0600` `ApprovalStore`.
+    pub fn set_unified_approval_backend(&self, backend: Option<Arc<dyn ApprovalBackend>>) {
+        let mut guard = self
+            .unified_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = backend;
+        drop(guard);
+        self.bump_state_revision();
+    }
+
+    /// Returns the active approval backend identifier (`"owod"` when unified, `"local"` standalone).
+    #[must_use]
+    pub fn active_approval_backend_name(&self) -> &'static str {
+        let guard = self
+            .unified_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_ref().map_or("local", |b| b.backend_name())
+    }
+
+    /// Validates and applies a brokered `maker.toml` payload received from `owod` `config.get`.
+    ///
+    /// Enforces `(file, blake3)` echo suppression and fail-closed `ADR-0014` validation
+    /// (`local_only = true`, `dfm.allow_cloud_upload = false`) through [`MakerConfig::from_toml`]
+    /// and [`MakerConfig::validate`]. On failure, logs the error, marks alert state, and preserves
+    /// the last known good validated config without panicking (`RULE-025`).
+    ///
+    /// Returns `Ok(true)` if a new config digest was applied, `Ok(false)` if echo-suppressed.
+    pub fn apply_brokered_config(
+        &self,
+        config_map: &Map<String, Value>,
+        blake3: &str,
+        generation: u64,
+    ) -> Result<bool, String> {
+        {
+            let cached = self
+                .brokered_config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let err_slot = self
+                .brokered_config_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if err_slot.is_none()
+                && cached
+                    .as_ref()
+                    .is_some_and(|c| c.blake3 == blake3 && c.generation == generation)
+            {
+                return Ok(false);
+            }
+        }
+
+        let validated = if config_map.is_empty() && generation == 0 {
+            MakerConfig::default()
+        } else {
+            let rendered = toml::to_string(&Value::Object(config_map.clone())).map_err(|err| {
+                let msg = format!("brokered maker.toml serialization failed: {err}");
+                self.record_brokered_config_error(msg.clone());
+                msg
+            })?;
+            match MakerConfig::from_toml(&rendered) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    let msg = format!("brokered maker.toml failed fail-closed validation: {err}");
+                    self.record_brokered_config_error(msg.clone());
+                    return Err(msg);
+                }
+            }
+        };
+
+        {
+            let mut cached = self
+                .brokered_config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *cached = Some(CachedBrokeredConfig {
+                config: validated,
+                blake3: blake3.to_owned(),
+                generation,
+            });
+        }
+        {
+            let mut err_slot = self
+                .brokered_config_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *err_slot = None;
+        }
+        self.bump_state_revision();
+        Ok(true)
+    }
+
+    /// Records a brokered config sync error (keeping LKG config untouched and publishing `alert`).
+    pub fn record_brokered_config_error(&self, reason: String) {
+        let bounded = truncate_str(&reason, 256);
+        let _ = writeln!(std::io::stderr(), "owo-maker config sync error: {bounded}");
+        let mut err_slot = self
+            .brokered_config_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *err_slot = Some(bounded);
+        drop(err_slot);
+        self.bump_state_revision();
+    }
+
+    /// Clears cached brokered config on `owod.sock` disconnect so Pillar 1 local disk fallback
+    /// immediately resumes.
+    pub fn clear_brokered_config(&self) {
+        {
+            let mut cached = self
+                .brokered_config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *cached = None;
+        }
+        {
+            let mut err_slot = self
+                .brokered_config_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *err_slot = None;
+        }
+        self.bump_state_revision();
+    }
+
+    /// Returns `true` when a validated brokered config from `owod` is currently cached.
+    #[must_use]
+    pub fn has_brokered_config(&self) -> bool {
+        self.brokered_config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
+    /// Returns the monotonic live state revision counter bumped on job, run, approval, or config changes.
+    #[must_use]
+    pub fn state_revision(&self) -> u64 {
+        self.state_revision.load(Ordering::SeqCst)
+    }
+
+    /// Bumps the live state revision counter so `ctl_daemon` publishes a coalesced `state.publish`.
+    pub fn bump_state_revision(&self) {
+        self.state_revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Returns the most recent print-handoff metadata (if a Bambu/PCBWay fab-pack succeeded).
+    #[must_use]
+    pub fn latest_print_handoff(&self) -> Option<PrintHandoffMetadata> {
+        self.latest_print_handoff
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Builds a bounded (`<= 4_096` B), `RULE-036`-scanned live `StateTable` snapshot for `owod`.
+    #[must_use]
+    pub fn build_live_state_snapshot(&self, sleeping: bool) -> MakerLiveStateSnapshot {
+        let policy = self.effective_policy();
+        let pending_approvals = self
+            .list_approvals()
+            .map(|cards| {
+                cards
+                    .iter()
+                    .filter(|c| c.status == ApprovalStatus::Pending)
+                    .count()
+            })
+            .unwrap_or(0);
+        let active_labels = self.active_jobs.snapshot_labels();
+        let active_count = self.active_jobs.active_count();
+        let latest_run = self
+            .recent_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .front()
+            .cloned();
+        let handoff = self.latest_print_handoff();
+        let (config_source, config_generation) = {
+            let cached = self
+                .brokered_config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match cached.as_ref() {
+                Some(c) => ("owod", Some(c.generation)),
+                None => ("local", None),
+            }
+        };
+        let config_error = self
+            .brokered_config_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+
+        let summary_state = if sleeping {
+            SummaryState::Sleeping
+        } else if active_count > 0 {
+            SummaryState::Working
+        } else if policy.tier == PolicyTier::Off
+            || config_error.is_some()
+            || pending_approvals > 0
+            || latest_run.as_ref().is_some_and(|r| r.status == "error")
+        {
+            SummaryState::Alert
+        } else if latest_run.as_ref().is_some_and(|r| r.status == "ok") {
+            SummaryState::Happy
+        } else {
+            SummaryState::Idle
+        };
+
+        let mut payload = Map::new();
+        payload.insert(
+            "summary_state".to_owned(),
+            Value::String(summary_state_str(summary_state).to_owned()),
+        );
+        payload.insert(
+            "policy_tier".to_owned(),
+            Value::String(policy.tier.as_str().to_owned()),
+        );
+        payload.insert(
+            "approval_backend".to_owned(),
+            Value::String(self.active_approval_backend_name().to_owned()),
+        );
+        payload.insert(
+            "pending_approvals".to_owned(),
+            Value::from(pending_approvals as u64),
+        );
+        payload.insert(
+            "active_jobs".to_owned(),
+            json!({
+                "count": active_count,
+                "jobs": active_labels,
+            }),
+        );
+
+        let mut cfg_sync = Map::new();
+        cfg_sync.insert("source".to_owned(), Value::String(config_source.to_owned()));
+        cfg_sync.insert("valid".to_owned(), Value::Bool(config_error.is_none()));
+        if let Some(gen_val) = config_generation {
+            cfg_sync.insert("generation".to_owned(), Value::from(gen_val));
+        }
+        if let Some(ref err_msg) = config_error {
+            cfg_sync.insert(
+                "error".to_owned(),
+                Value::String(truncate_str(err_msg, 180)),
+            );
+        }
+        payload.insert("config_sync".to_owned(), Value::Object(cfg_sync));
+
+        if let Some(ref run) = latest_run {
+            let run_val = json!({
+                "wire_tool": run.wire_tool,
+                "category": run.category,
+                "status": run.status,
+                "summary": truncate_str(&run.summary, 256),
+                "timestamp_unix": run.timestamp_unix,
+            });
+            if scan_json_for_secrets(&run_val).is_ok() {
+                payload.insert("latest_run".to_owned(), run_val);
+            }
+        }
+
+        if let Some(ref ph) = handoff
+            && let Ok(ph_val) = serde_json::to_value(ph)
+            && scan_json_for_secrets(&ph_val).is_ok()
+        {
+            payload.insert("print_handoff".to_owned(), ph_val);
+        }
+
+        // Enforce strict <= 4_096 B cap and RULE-036 hygiene fail-closed.
+        if serde_json::to_vec(&payload)
+            .map(|b| b.len() > MAX_STATE_PAYLOAD_BYTES)
+            .unwrap_or(true)
+        {
+            payload.remove("latest_run");
+        }
+        if serde_json::to_vec(&payload)
+            .map(|b| b.len() > MAX_STATE_PAYLOAD_BYTES)
+            .unwrap_or(true)
+        {
+            payload.remove("print_handoff");
+        }
+        if scan_json_for_secrets(&Value::Object(payload.clone())).is_err() {
+            let mut safe = Map::new();
+            safe.insert(
+                "summary_state".to_owned(),
+                Value::String(summary_state_str(summary_state).to_owned()),
+            );
+            safe.insert(
+                "policy_tier".to_owned(),
+                Value::String(policy.tier.as_str().to_owned()),
+            );
+            safe.insert(
+                "pending_approvals".to_owned(),
+                Value::from(pending_approvals as u64),
+            );
+            payload = safe;
+        }
+
+        MakerLiveStateSnapshot {
+            summary_state,
+            payload,
+        }
+    }
+
+    fn effective_maker_config(&self) -> Result<(MakerConfig, bool), MakerConfigError> {
+        {
+            let cached = self
+                .brokered_config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref entry) = *cached {
+                return Ok((entry.config.clone(), entry.generation > 0));
+            }
+        }
+        match load_from_path(&self.config.maker_config_path) {
+            Ok(cfg) => Ok((cfg, true)),
+            Err(MakerConfigError::NotFound { .. }) => Ok((MakerConfig::default(), false)),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn stage_approval(
+        &self,
+        wire_tool: &str,
+        summary: &str,
+        target_paths: Vec<String>,
+        diff_preview: &str,
+        action: ApprovalAction,
+    ) -> Result<MicroApprovalCard, IpcError> {
+        let unified = self
+            .unified_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let card = match unified {
+            Some(backend) => {
+                backend.stage(wire_tool, summary, target_paths, diff_preview, action)?
+            }
+            None => self
+                .approvals
+                .stage(wire_tool, summary, target_paths, diff_preview, action)?,
+        };
+        self.bump_state_revision();
+        Ok(card)
+    }
+
+    fn list_approvals(&self) -> Result<Vec<MicroApprovalCard>, IpcError> {
+        let unified = self
+            .unified_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        match unified {
+            Some(backend) => backend.list(),
+            None => self.approvals.list(),
+        }
+    }
+
+    fn resolve_approval_card(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<MicroApprovalCard, IpcError> {
+        let unified = self
+            .unified_approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let card = match unified {
+            Some(backend) => backend.resolve(approval_id, decision)?,
+            None => self.approvals.resolve(approval_id, decision)?,
+        };
+        self.bump_state_revision();
+        Ok(card)
+    }
+
+    fn maybe_record_print_handoff(&self, wire_name: &str, arguments: &Value, payload: &Value) {
+        if let Some(meta) = extract_print_handoff(wire_name, arguments, payload) {
+            let mut guard = self
+                .latest_print_handoff
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(meta);
+            drop(guard);
+            self.bump_state_revision();
+        }
     }
 
     /// Returns a shared handle to the active long-running jobs tracker.
@@ -502,7 +997,7 @@ impl<B: CadToolBackend> MakerService<B> {
                 ));
             }
         }
-        let card = self.approvals.resolve(approval_id, decision)?;
+        let card = self.resolve_approval_card(approval_id, decision)?;
         if decision == ApprovalDecision::Deny {
             return Ok(json!({
                 "status": "denied",
@@ -546,9 +1041,14 @@ impl<B: CadToolBackend> MakerService<B> {
                         "staged tool mapping mismatch: '{wire_tool}' -> '{internal_tool}'"
                     )));
                 }
+                let _job = is_long_running_tool(wire_tool).then(|| {
+                    let label = wire_to_command_name(wire_tool).unwrap_or(wire_tool);
+                    self.active_jobs.begin(label)
+                });
                 let server_cfg = ServerConfig::new(self.config.workspace_root.clone(), false);
                 match dispatch_tool_call(&self.backend, &server_cfg, internal_tool, arguments) {
                     DispatchOutcome::Success(payload) => {
+                        self.maybe_record_print_handoff(wire_tool, arguments, &payload);
                         self.record_run(
                             wire_tool,
                             "ok",
@@ -708,16 +1208,11 @@ impl<B: CadToolBackend> MakerService<B> {
         if let Err(err) = validate_against_schema(arguments, &empty_object_schema()) {
             return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
         }
-        match load_from_path(&self.config.maker_config_path) {
-            Ok(cfg) => ok_json_result(json!({
-                "exists": true,
+        match self.effective_maker_config() {
+            Ok((cfg, exists)) => ok_json_result(json!({
+                "exists": exists,
                 "config_path": self.config.maker_config_path.display().to_string(),
                 "config": cfg,
-            })),
-            Err(MakerConfigError::NotFound { .. }) => ok_json_result(json!({
-                "exists": false,
-                "config_path": self.config.maker_config_path.display().to_string(),
-                "config": MakerConfig::default(),
             })),
             Err(err) => domain_error_result(
                 "CONFIG_INVALID",
@@ -786,14 +1281,14 @@ impl<B: CadToolBackend> MakerService<B> {
         }
 
         let target = self.config.maker_config_path.display().to_string();
-        match self.approvals.stage(
+        match self.stage_approval(
             "owo_maker_config_propose",
-            format!("Overwrite maker.toml: {reason}"),
+            &format!("Overwrite maker.toml: {reason}"),
             vec![target.clone()],
-            canonical_toml.clone(),
+            &canonical_toml,
             ApprovalAction::OverwriteMakerConfig {
                 config_path: target,
-                proposed_toml: canonical_toml,
+                proposed_toml: canonical_toml.clone(),
             },
         ) {
             Ok(card) => ok_json_result(json!({
@@ -810,7 +1305,7 @@ impl<B: CadToolBackend> MakerService<B> {
         if let Err(err) = validate_against_schema(arguments, &empty_object_schema()) {
             return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
         }
-        match self.approvals.list() {
+        match self.list_approvals() {
             Ok(cards) => {
                 let pending = cards
                     .iter()
@@ -830,9 +1325,8 @@ impl<B: CadToolBackend> MakerService<B> {
             return domain_error_result(ERROR_CODE_INVALID_PARAMS, err);
         }
 
-        let maker_cfg = match load_from_path(&self.config.maker_config_path) {
-            Ok(cfg) => cfg,
-            Err(MakerConfigError::NotFound { .. }) => MakerConfig::default(),
+        let maker_cfg = match self.effective_maker_config() {
+            Ok((cfg, _)) => cfg,
             Err(err) => {
                 return domain_error_result(
                     "CONFIG_INVALID",
@@ -992,6 +1486,7 @@ impl<B: CadToolBackend> MakerService<B> {
             timestamp_unix,
         });
         drop(guard);
+        self.bump_state_revision();
         self.emit_run_event(wire_name, status, summary);
     }
 
@@ -1041,11 +1536,11 @@ impl<B: CadToolBackend> MakerService<B> {
             if let Some((reason, targets)) = approval_reason {
                 let preview =
                     serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "{}".to_owned());
-                return match self.approvals.stage(
+                return match self.stage_approval(
                     wire_name,
-                    format!("{wire_name}: {reason}"),
+                    &format!("{wire_name}: {reason}"),
                     targets,
-                    preview,
+                    &preview,
                     ApprovalAction::ToolWrite {
                         wire_tool: wire_name.to_owned(),
                         internal_tool: internal_name.to_owned(),
@@ -1085,6 +1580,7 @@ impl<B: CadToolBackend> MakerService<B> {
         );
         match dispatch_tool_call(&self.backend, &server_cfg, internal_name, arguments) {
             DispatchOutcome::Success(payload) => {
+                self.maybe_record_print_handoff(wire_name, arguments, &payload);
                 self.record_run(wire_name, "ok", format!("{wire_name} succeeded"));
                 ok_json_result(payload)
             }
@@ -1167,8 +1663,7 @@ impl<B: CadToolBackend> MakerService<B> {
     pub fn build_health_result(&self) -> HealthResult {
         let policy = self.effective_policy();
         let pending_approvals = self
-            .approvals
-            .list()
+            .list_approvals()
             .map(|cards| {
                 cards
                     .iter()
@@ -1325,6 +1820,8 @@ fn is_long_running_tool(wire_name: &str) -> bool {
         "owo_maker_mcad_build"
             | "owo_maker_mcad_inspect"
             | "owo_maker_mcad_clash"
+            | "owo_maker_ecad_inspect"
+            | "owo_maker_ecad_test_connections"
             | "owo_maker_ecad_route"
             | "owo_maker_ecad_check_drc"
             | "owo_maker_ecad_export"
@@ -1335,6 +1832,81 @@ fn is_long_running_tool(wire_name: &str) -> bool {
             | "owo_maker_fab_pack_pcbway"
             | "owo_maker_fab_pack_bambu"
     )
+}
+
+fn summary_state_str(state: SummaryState) -> &'static str {
+    match state {
+        SummaryState::Idle => "idle",
+        SummaryState::Thinking => "thinking",
+        SummaryState::Working => "working",
+        SummaryState::Happy => "happy",
+        SummaryState::Alert => "alert",
+        SummaryState::Sleeping => "sleeping",
+        _ => "idle",
+    }
+}
+
+fn truncate_str(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn extract_print_handoff(
+    wire_name: &str,
+    arguments: &Value,
+    payload: &Value,
+) -> Option<PrintHandoffMetadata> {
+    let kind = match normalize_wire_tool_alias(wire_name) {
+        "owo_maker_fab_pack_bambu" => "bambu",
+        "owo_maker_fab_pack_pcbway" => "pcbway",
+        _ => return None,
+    };
+    let pick_str = |key: &str| -> Option<String> {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .or_else(|| arguments.get(key).and_then(Value::as_str))
+            .map(|s| truncate_str(s, 256))
+    };
+    let output_3mf = pick_str("output_3mf").or_else(|| {
+        payload
+            .get("plate")
+            .and_then(|p| p.get("output_3mf"))
+            .and_then(Value::as_str)
+            .map(|s| truncate_str(s, 256))
+    });
+    let output_step = pick_str("output_step").or_else(|| {
+        payload
+            .get("plate")
+            .and_then(|p| p.get("output_step"))
+            .and_then(Value::as_str)
+            .map(|s| truncate_str(s, 256))
+    });
+    let output_dir = pick_str("output_dir");
+    let profile = pick_str("profile").or_else(|| pick_str("preset"));
+    let target_name = pick_str("target_name");
+    let revision = pick_str("revision");
+    let updated_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some(PrintHandoffMetadata {
+        ready: true,
+        kind: kind.to_owned(),
+        output_3mf,
+        output_step,
+        output_dir,
+        profile,
+        target_name,
+        revision,
+        updated_at_unix,
+    })
 }
 
 /// Builds the full `owo_maker_*` Service RPC v1 tool catalog from `owo-cad-mcp` plus Pillar 5 tools.

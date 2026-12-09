@@ -377,6 +377,7 @@ pub fn run_cli<W: Write, E: Write, B: CadToolBackend + Sync>(
                             "owo-maker serve: idle timeout ({}s) elapsed; exiting cleanly",
                             limit.as_secs()
                         );
+                        ctl_state.mark_sleeping();
                         ctl_state.request_shutdown();
                         break;
                     }
