@@ -1,6 +1,6 @@
 //! Integration tests covering the `owo-cad-mcp` internal library crate:
 //! 12-tool registry, recursive `additionalProperties: false` schema validation,
-//! `dispatch_tool_call` read-only enforcement, `StructuredStderrLogger` secret redaction,
+//! `dispatch_tool_call` read-only enforcement,
 //! `LocalCadBackend` path-traversal & forbidden-temp rejection, `cad_status` degradation,
 //! and `Cargo.lock` zero-network/zero-async guard.
 
@@ -12,9 +12,8 @@ use std::sync::Mutex;
 
 use owo_cad_fs::{StagedTempDir, resolve_staging_root};
 use owo_cad_mcp::{
-    CadToolBackend, DispatchOutcome, LocalCadBackend, LogLevel, SERVER_NAME, ServerConfig,
-    StructuredStderrLogger, ToolDomainError, dispatch_tool_call, redact_json_value,
-    tool_definitions_json, validate_against_schema,
+    CadToolBackend, DispatchOutcome, LocalCadBackend, SERVER_NAME, ServerConfig, ToolDomainError,
+    dispatch_tool_call, tool_definitions_json, validate_against_schema,
 };
 use serde_json::{Value, json};
 
@@ -284,51 +283,6 @@ fn read_only_mode_blocks_write_tools_and_drc_save_board_only() -> Result<(), Str
         Err(err) => assert_eq!(err.error_code, "READ_ONLY_MODE"),
         Ok(val) => return Err(format!("expected READ_ONLY_MODE, got {val:?}")),
     }
-
-    Ok(())
-}
-
-#[test]
-fn stderr_logger_redacts_secrets_recursively_and_protects_envelope() -> Result<(), String> {
-    let raw = json!({
-        "service": "spoofed-service",
-        "api_key": "super-secret-1",
-        "nested": {
-            "authToken": "tok-2",
-            "userPassword": "pw-3",
-            "Authorization": "Bearer abc",
-            "client_secret": "sec-4",
-            "safe_field": "kept"
-        },
-        "items": [
-            { "access_token": "tok-5", "name": "pcb" }
-        ]
-    });
-    let redacted = redact_json_value(&raw);
-    assert_eq!(redacted["api_key"], json!("[redacted]"));
-    assert_eq!(redacted["nested"]["authToken"], json!("[redacted]"));
-    assert_eq!(redacted["nested"]["userPassword"], json!("[redacted]"));
-    assert_eq!(redacted["nested"]["Authorization"], json!("[redacted]"));
-    assert_eq!(redacted["nested"]["client_secret"], json!("[redacted]"));
-    assert_eq!(redacted["nested"]["safe_field"], json!("kept"));
-    assert_eq!(redacted["items"][0]["access_token"], json!("[redacted]"));
-    assert_eq!(redacted["items"][0]["name"], json!("pcb"));
-
-    let mut sink = Vec::new();
-    let mut logger = StructuredStderrLogger::new(&mut sink);
-    logger.log(LogLevel::Info, "secret_test", raw);
-    let logged = String::from_utf8(sink).map_err(|err| format!("utf8: {err}"))?;
-    assert!(!logged.contains("super-secret-1"));
-    assert!(!logged.contains("tok-2"));
-    assert!(!logged.contains("pw-3"));
-    assert!(!logged.contains("Bearer abc"));
-    assert!(!logged.contains("sec-4"));
-    assert!(!logged.contains("tok-5"));
-    assert!(logged.contains("[redacted]"));
-    let parsed: Value =
-        serde_json::from_str(logged.trim()).map_err(|err| format!("invalid json log: {err}"))?;
-    assert_eq!(parsed["service"], json!(SERVER_NAME));
-    assert_eq!(parsed["event"], json!("secret_test"));
 
     Ok(())
 }

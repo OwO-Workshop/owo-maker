@@ -14,17 +14,15 @@ use std::path::PathBuf;
 
 mod backend;
 mod dispatch;
-mod logger;
 pub mod manifest;
 mod schema;
 
 pub use backend::LocalCadBackend;
 pub use dispatch::{CadToolBackend, DispatchOutcome, ToolDomainError, dispatch_tool_call};
-pub use logger::{LogLevel, StructuredStderrLogger, redact_json_value};
 pub use manifest::{BoardManifest, default_board_manifest_path, parse_board_manifest_str};
 pub use schema::{tool_definitions_json, validate_against_schema};
 
-/// Backend identifier reported in `cad_status` and structured logs.
+/// Backend identifier reported in `cad_status`.
 pub const SERVER_NAME: &str = "owo-cad-mcp";
 
 /// Runtime configuration shared across [`LocalCadBackend`] and [`dispatch_tool_call`].
