@@ -133,9 +133,9 @@ jobs:
       - name: Preflight Developer ID signing & Apple Notarization secrets
         if: ${{ needs.verify-version-sync.outputs.signed_mode == 'true' }}
         env:
-          SECRET_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
-          SECRET_P12_PASS: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
-          SECRET_SIGN_ID: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          SECRET_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 || secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          SECRET_P12_PASS: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD || secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SECRET_SIGN_ID: ${{ secrets.MACOS_SIGN_IDENTITY || secrets.APPLE_DEVELOPER_ID_IDENTITY }}
           SECRET_NOTARY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
           SECRET_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           SECRET_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
@@ -186,13 +186,13 @@ jobs:
         id: sign_notarize
         if: ${{ needs.verify-version-sync.outputs.signed_mode == 'true' }}
         env:
-          MACOS_SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
-          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 || secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD || secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || secrets.APPLE_DEVELOPER_ID_IDENTITY }}
           APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || secrets.APPLE_DEVELOPER_ID_TEAM_ID }}
         run: |
           set -euo pipefail
           umask 077
@@ -392,7 +392,7 @@ jobs:
       ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
       EXPECTED_SHA256: ${{ needs.build-and-release.outputs.sha256 }}
       EXPECTED_TEAM_ID: ${{ needs.build-and-release.outputs.team_id }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || secrets.APPLE_DEVELOPER_ID_TEAM_ID }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
