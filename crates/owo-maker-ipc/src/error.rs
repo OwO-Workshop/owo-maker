@@ -131,7 +131,10 @@ impl From<owo_ctl::CtlError> for IpcError {
             }
             owo_ctl::CtlError::FrameTooLarge { max, .. } => Self::FrameTooLarge { max_bytes: max },
             owo_ctl::CtlError::LockPoisoned => Self::LockPoisoned,
-            owo_ctl::CtlError::Io { source, .. } => Self::StreamIo(source),
+            owo_ctl::CtlError::Io { context, source } => Self::StreamIo(std::io::Error::new(
+                source.kind(),
+                format!("{context}: {source}"),
+            )),
             other => Self::Protocol(other.to_string()),
         }
     }

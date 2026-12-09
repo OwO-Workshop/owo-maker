@@ -74,23 +74,18 @@ pub fn verify_peer(fd: RawFd) -> Result<PeerCredentials, IpcError> {
     Ok(PeerCredentials::from(verified))
 }
 
-/// Verifies peer credentials on `fd` against an explicit `expected_uid` (test seam for UID-mismatch checks).
+/// Verifies peer credentials on `fd` against an explicit `expected_uid` (same-euid test seam
+/// for UID-mismatch checks).
 pub fn verify_peer_with_expected_uid(
     fd: RawFd,
     expected_uid: u32,
 ) -> Result<PeerCredentials, IpcError> {
-    let verified = owo_ctl::verify_peer_with_policy(fd, &default_peer_auth_policy())?;
-    validate_audit_token_fields(
-        &verified.audit_token,
-        expected_uid,
-        Some(verified.egid),
-        Some(verified.pid),
-    )?;
-    if verified.euid != expected_uid {
+    let creds = verify_peer(fd)?;
+    if creds.uid != expected_uid {
         return Err(IpcError::PeerUidMismatch {
-            peer_uid: verified.euid,
+            peer_uid: creds.uid,
             expected_uid,
         });
     }
-    Ok(PeerCredentials::from(verified))
+    Ok(creds)
 }

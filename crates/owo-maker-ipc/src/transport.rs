@@ -2,7 +2,9 @@
 //! backed by `.owo-spec/crates/owo-ctl`.
 
 use std::ffi::OsString;
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -76,8 +78,9 @@ where
     F: FnMut(&str) -> Option<OsString>,
 {
     let primary = runtime_maker_dir_with_env(get_env, "control.sock path")?.join("control.sock");
+    validate_path_hygiene(&primary, "control.sock path")?;
     if primary.as_os_str().as_bytes().len() <= MAX_SUN_PATH_BYTES {
-        validate_socket_path(&primary)?;
+        owo_ctl::validate_socket_path(&primary)?;
         return Ok(primary);
     }
 
@@ -162,15 +165,55 @@ pub fn validate_socket_path(path: &Path) -> Result<(), IpcError> {
     owo_ctl::validate_socket_path(path).map_err(IpcError::from)
 }
 
-/// Verifies that a private directory is non-symlink, owned by `geteuid()`, and mode `0700`.
+/// Verifies that a private directory is non-symlink, owned by `geteuid()`, and mode `0700`
+/// (rejecting group, world, and special setuid/setgid/sticky bits).
 pub fn verify_private_dir(dir: &Path) -> Result<(), IpcError> {
-    owo_ctl::verify_socket_dir(dir).map_err(IpcError::from)
+    owo_ctl::verify_socket_dir(dir)?;
+    let meta = fs::symlink_metadata(dir).map_err(|source| IpcError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o7077 != 0 {
+        return Err(IpcError::InsecurePermissions {
+            path: dir.to_path_buf(),
+            mode,
+            uid: meta.uid(),
+            expected_uid: crate::peer::current_euid(),
+            reason: "directory exposes group, world, or special permission bits (must be 0700)"
+                .into(),
+        });
+    }
+    Ok(())
 }
 
-/// Verifies an existing socket path via `lstat`: non-symlink, `S_IFSOCK`, owned by `geteuid()`, `0600`.
+/// Verifies an existing socket path via `lstat`: non-symlink, `S_IFSOCK`, owned by `geteuid()`,
+/// and mode `0600` (rejecting execute, group, world, and special bits).
 pub fn verify_socket_file(path: &Path) -> Result<(), IpcError> {
     validate_path_hygiene(path, "socket path")?;
-    owo_ctl::verify_socket_file(path).map_err(IpcError::from)
+    owo_ctl::verify_socket_file(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        verify_private_dir(parent)?;
+    }
+    let meta = fs::symlink_metadata(path).map_err(|source| IpcError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o7177 != 0 {
+        return Err(IpcError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+            uid: meta.uid(),
+            expected_uid: crate::peer::current_euid(),
+            reason:
+                "socket exposes execute, group, world, or special permission bits (must be 0600)"
+                    .into(),
+        });
+    }
+    Ok(())
 }
 
 /// Strict `0700`/`0600` `flock`-guarded macOS `AF_UNIX` server listener backed by `owo-ctl`
@@ -184,7 +227,7 @@ impl UnixIpcListener {
     /// holding an exclusive `flock(LOCK_EX | LOCK_NB)` lockfile and auto-tightening user-owned
     /// `0755` parent directories to `0700` via `O_DIRECTORY | O_NOFOLLOW` + `fchmod`.
     pub fn bind(path: &Path) -> Result<Self, IpcError> {
-        validate_socket_path(path)?;
+        validate_path_hygiene(path, "socket path")?;
         let inner = owo_ctl::CtlUnixListener::bind_with_policy(path, default_peer_auth_policy())?;
         Ok(Self { inner })
     }
@@ -208,7 +251,7 @@ pub fn connect_verified(
     path: &Path,
     timeout: Duration,
 ) -> Result<(UnixStream, PeerCredentials), IpcError> {
-    validate_socket_path(path)?;
+    validate_path_hygiene(path, "socket path")?;
     let (stream, peer) =
         owo_ctl::connect_verified_with_policy(path, timeout, &default_peer_auth_policy())?;
     Ok((stream, PeerCredentials::from(peer)))

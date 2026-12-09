@@ -113,6 +113,21 @@ fn control_socket_path_uses_darwin_user_temp_dir_fallback_and_never_tmp() -> Res
         );
     }
 
+    // Long invalid OWO_RUNTIME_DIR (e.g. /tmp/... or ..) must fail closed, never fall back.
+    let long_tmp =
+        "/tmp/a_very_long_forbidden_runtime_directory_name_exceeding_one_hundred_bytes_path";
+    let rejected_long_tmp = default_control_socket_path_with_env_and_darwin_tmp(
+        |key| match key {
+            "OWO_RUNTIME_DIR" => Some(OsString::from(long_tmp)),
+            _ => None,
+        },
+        Some(darwin_tmp),
+    );
+    assert!(
+        matches!(rejected_long_tmp, Err(IpcError::InvalidPath { .. })),
+        "long /tmp OWO_RUNTIME_DIR must fail closed instead of falling back"
+    );
+
     // Short HOME continues to resolve to ~/Library/Application Support/owo/maker/control.sock.
     let short_home = "/home/tester";
     let normal = default_control_socket_path_with_env_and_darwin_tmp(
