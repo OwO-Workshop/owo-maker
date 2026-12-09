@@ -1,9 +1,8 @@
-//! Shared offline toolchain diagnostics (`owo-maker doctor` / `maker.doctor`),
+//! Shared offline toolchain diagnostics (`owo maker doctor` / `maker.doctor`),
 //! including optional FreeCAD discovery.
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::transport::validate_path_hygiene;
 
-/// Canonical CLI binary name advertised in `owo-maker doctor` and `--version`.
+/// Canonical daemon binary name advertised in `maker.doctor` and `--version`.
 pub const BINARY_NAME: &str = "owo-maker";
 
 /// Environment variable overriding the optional FreeCAD executable path with highest priority.
@@ -230,83 +229,6 @@ pub fn build_doctor_payload(mut cad_status: Value, freecad: &FreecadStatus) -> V
             },
         })
     }
-}
-
-/// Writes a concise human-readable `owo-maker doctor` report to `writer`.
-pub fn write_human_doctor<W: Write>(writer: &mut W, payload: &Value) -> io::Result<()> {
-    let binary = payload
-        .get("binary")
-        .and_then(Value::as_str)
-        .unwrap_or(BINARY_NAME);
-    let version = payload
-        .get("version")
-        .and_then(Value::as_str)
-        .unwrap_or(env!("CARGO_PKG_VERSION"));
-    let workspace = payload
-        .get("workspace_root")
-        .and_then(Value::as_str)
-        .unwrap_or(".");
-    let staging = payload
-        .get("staging_root")
-        .and_then(Value::as_str)
-        .unwrap_or("(unavailable)");
-
-    writeln!(writer, "{binary} v{version} (local-only / ADR-0014)")?;
-    writeln!(writer, "workspace: {workspace}")?;
-    writeln!(writer, "staging:   {staging}")?;
-
-    if let Some(toolchains) = payload.get("toolchains").and_then(Value::as_object) {
-        let ordered = [
-            "mcad_uv",
-            "build123d",
-            "kicad_cli",
-            "blender",
-            "freecad",
-            "cairosvg",
-            "bambu_studio",
-        ];
-        for name in ordered {
-            if let Some(info) = toolchains.get(name) {
-                write_toolchain_line(writer, name, info)?;
-            }
-        }
-        for (name, info) in toolchains {
-            if !ordered.contains(&name.as_str()) {
-                write_toolchain_line(writer, name, info)?;
-            }
-        }
-    }
-    writer.flush()
-}
-
-/// Formats a single toolchain status line for human-readable `doctor` output.
-fn write_toolchain_line<W: Write>(writer: &mut W, name: &str, info: &Value) -> io::Result<()> {
-    let available = info
-        .get("available")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let optional = info
-        .get("optional")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let detail = if available {
-        info.get("version")
-            .or_else(|| info.get("uv_version"))
-            .or_else(|| info.get("path"))
-    } else {
-        info.get("error").or_else(|| info.get("path"))
-    }
-    .and_then(Value::as_str)
-    .unwrap_or("absent");
-
-    let status = if available {
-        "OK"
-    } else if optional {
-        "OPT"
-    } else {
-        "ABSENT"
-    };
-    writeln!(writer, "  {name:<14} [{status:<6}] {detail}")
 }
 
 /// Returns `true` when `path` resolves to an existing regular file with at least one execute bit.

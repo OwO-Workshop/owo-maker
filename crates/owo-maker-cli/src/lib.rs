@@ -8,6 +8,4 @@ compile_error!("owo-maker-cli only supports Apple Silicon macOS (aarch64-apple-d
 
 mod cli;
 
-pub use cli::{
-    CliCommand, HelpTopic, MAX_TIMEOUT_SECS, parse_cli_args, run_cli, usage_text, validate_cli_path,
-};
+pub use cli::{CliCommand, HelpTopic, parse_cli_args, run_cli, usage_text, validate_cli_path};

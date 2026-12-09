@@ -31,7 +31,6 @@ pub use doctor::{
     BINARY_NAME, DEFAULT_MACOS_FREECAD_BIN, DEFAULT_MACOS_FREECAD_CMD, ENV_OWO_FREECAD_BIN,
     FREECAD_PATH_NAMES, FREECAD_PROBE_MAX_OUTPUT_BYTES, FREECAD_PROBE_TIMEOUT, FreecadStatus,
     build_doctor_payload, probe_freecad, resolve_freecad_binary, resolve_freecad_binary_with_seams,
-    write_human_doctor,
 };
 pub use error::IpcError;
 pub use framing::{MAX_FRAME_BYTES, read_frame, read_frame_bytes, write_frame};

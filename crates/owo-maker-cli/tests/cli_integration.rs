@@ -157,13 +157,20 @@ fn serve_rejects_conflicting_flags_invalid_timeouts_traversal_and_tmp_paths() {
     ];
     assert!(parse_cli_args(&conflict).is_err());
 
-    // --idle-timeout-secs 0 must fail closed.
+    // --idle-timeout-secs 0 and > 3600 must fail closed.
     let zero_idle = vec![
         "serve".to_owned(),
         "--idle-timeout-secs".to_owned(),
         "0".to_owned(),
     ];
     assert!(parse_cli_args(&zero_idle).is_err());
+
+    let over_max_idle = vec![
+        "serve".to_owned(),
+        "--idle-timeout-secs".to_owned(),
+        "3601".to_owned(),
+    ];
+    assert!(parse_cli_args(&over_max_idle).is_err());
 
     // Parent traversal and /tmp / /private/tmp must fail closed.
     assert!(validate_cli_path("../escape", "--workspace").is_err());

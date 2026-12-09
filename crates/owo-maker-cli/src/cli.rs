@@ -19,7 +19,7 @@ use owo_maker_ipc::{
 const FORBIDDEN_TEMP_ROOTS: [&str; 2] = ["/tmp", "/private/tmp"];
 
 /// Upper bound for `--idle-timeout-secs` so timeouts stay strictly bounded (`security.md`).
-pub const MAX_TIMEOUT_SECS: u64 = 3_600;
+const MAX_TIMEOUT_SECS: u64 = 3_600;
 
 /// Help topics supported by `owo-maker [--help]` and `owo-maker serve --help`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,19 +92,18 @@ pub fn validate_cli_path(raw: &str, label: &str) -> Result<String, String> {
     Ok(raw.to_owned())
 }
 
-/// Consumes a required argument following `flag_name`, rejecting missing values and (optionally)
+/// Consumes a required argument following `flag_name`, rejecting missing values and
 /// dash-prefixed sibling flags so `--workspace --read-only` fails closed.
 fn take_flag_value<'a>(
     args: &'a [String],
     idx: &mut usize,
     flag_name: &str,
-    reject_dash_prefix: bool,
 ) -> Result<&'a str, String> {
     *idx += 1;
     let Some(val) = args.get(*idx).map(String::as_str) else {
         return Err(format!("missing value after {flag_name}"));
     };
-    if val.is_empty() || (reject_dash_prefix && val.starts_with('-')) {
+    if val.is_empty() || val.starts_with('-') {
         return Err(format!(
             "invalid value '{val}' after {flag_name} (expected non-flag argument)"
         ));
@@ -114,7 +113,7 @@ fn take_flag_value<'a>(
 
 /// Consumes a required path flag value and validates it fail-closed.
 fn take_path_flag(args: &[String], idx: &mut usize, flag_name: &str) -> Result<String, String> {
-    let raw = take_flag_value(args, idx, flag_name, true)?;
+    let raw = take_flag_value(args, idx, flag_name)?;
     validate_cli_path(raw, flag_name)
 }
 
@@ -174,7 +173,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
                 policy_path = Some(PathBuf::from(take_path_flag(args, &mut idx, "--policy")?))
             }
             "--profile" => {
-                let val = take_flag_value(args, &mut idx, "--profile", true)?;
+                let val = take_flag_value(args, &mut idx, "--profile")?;
                 profile = Some(val.to_owned());
             }
             "--socket" => {
@@ -193,7 +192,7 @@ fn parse_serve_args(args: &[String]) -> Result<CliCommand, String> {
             "--read-only" => read_only = true,
             "--launchd" => launchd = true,
             "--idle-timeout-secs" => {
-                let raw = take_flag_value(args, &mut idx, "--idle-timeout-secs", true)?;
+                let raw = take_flag_value(args, &mut idx, "--idle-timeout-secs")?;
                 let secs: u64 = raw.parse().map_err(|_| {
                     format!("invalid --idle-timeout-secs '{raw}' (expected positive integer)")
                 })?;
