@@ -21,6 +21,10 @@ SYSTEM_BINS=(
   "/opt/homebrew/share/owo/components/schemas/maker.schema.json"
   "/usr/local/share/owo/components/schemas/maker.schema.json"
 )
+SYSTEM_UI_DIRS=(
+  "/opt/homebrew/share/owo/components/ui/maker"
+  "/usr/local/share/owo/components/ui/maker"
+)
 HOMEBREW_OPT_PREFIXES=(
   "/opt/homebrew/opt/owo-maker"
   "/usr/local/opt/owo-maker"
@@ -247,6 +251,7 @@ HOME_BIN_LEGACY_CARGO="${HOME_ROOT}/.cargo/bin/owo-cad-mcp"
 HOME_LIBEXEC_LOCAL="${HOME_ROOT}/.local/libexec/owo-maker"
 HOME_MANIFEST_LOCAL="${HOME_ROOT}/.local/share/owo/components/maker.json"
 HOME_SCHEMA_LOCAL="${HOME_ROOT}/.local/share/owo/components/schemas/maker.schema.json"
+HOME_UI_DIR_LOCAL="${HOME_ROOT}/.local/share/owo/components/ui/maker"
 
 # Pre-flight symlink and path safety checks for the entire footprint BEFORE any mutation.
 assert_safe_subpath "$RUNTIME_ROOT" "$CONTROL_SOCK" "control.sock"
@@ -260,11 +265,13 @@ assert_safe_subpath "$HOME_ROOT" "$HOME_BIN_LEGACY_CARGO" "cargo bin legacy owo-
 assert_safe_subpath "$HOME_ROOT" "$HOME_LIBEXEC_LOCAL" "local libexec owo-maker"
 assert_safe_subpath "$HOME_ROOT" "$HOME_MANIFEST_LOCAL" "local component manifest"
 assert_safe_subpath "$HOME_ROOT" "$HOME_SCHEMA_LOCAL" "local component schema"
+assert_safe_subpath "$HOME_ROOT" "$HOME_UI_DIR_LOCAL" "local component ui bundle"
 if [ "$PURGE_DATA" -eq 1 ]; then
   assert_safe_subpath "$HOME_ROOT" "$CONFIG_FILE" "maker.toml"
 fi
 
 SYSTEM_BINS_TO_REMOVE=()
+SYSTEM_DIRS_TO_REMOVE=()
 SYSTEM_BINS_HOMEBREW=()
 if [ "${OWO_UNINSTALL_HOME_ONLY:-0}" != "1" ]; then
   for bin_path in "${SYSTEM_BINS[@]}"; do
@@ -296,6 +303,59 @@ if [ "${OWO_UNINSTALL_HOME_ONLY:-0}" != "1" ]; then
       else
         SYSTEM_BINS_TO_REMOVE+=("$bin_path")
       fi
+    fi
+  done
+  for ui_dir in "${SYSTEM_UI_DIRS[@]}"; do
+    [ -e "$ui_dir" ] || [ -L "$ui_dir" ] || continue
+    if [ -L "$ui_dir" ]; then
+      link_target="$(readlink -- "$ui_dir" || true)"
+      case "$link_target" in
+        *Cellar/owo-maker/*)
+          SYSTEM_BINS_HOMEBREW+=("${ui_dir} -> ${link_target}")
+          ;;
+        *)
+          echo "ERROR: refusing to remove unexpected symlink UI bundle dir: ${ui_dir} -> ${link_target}" >&2
+          exit 1
+          ;;
+      esac
+    elif [ -d "$ui_dir" ]; then
+      parent_dir="$(dirname -- "$ui_dir")"
+      resolved_parent="$(cd -- "$parent_dir" && pwd -P)"
+      if [ "$resolved_parent" != "$parent_dir" ]; then
+        case "$resolved_parent" in
+          */Cellar/owo-maker/*)
+            SYSTEM_BINS_HOMEBREW+=("${ui_dir} (via ${resolved_parent})")
+            ;;
+          *)
+            echo "ERROR: refusing to remove UI bundle dir under unexpected symlinked directory: ${ui_dir} (resolved parent: ${resolved_parent})" >&2
+            exit 1
+            ;;
+        esac
+      else
+        has_hb_link=0
+        for ui_entry in "${ui_dir}"/*; do
+          [ -e "$ui_entry" ] || [ -L "$ui_entry" ] || continue
+          if [ -L "$ui_entry" ]; then
+            entry_target="$(readlink -- "$ui_entry" || true)"
+            case "$entry_target" in
+              *Cellar/owo-maker/*)
+                has_hb_link=1
+                SYSTEM_BINS_HOMEBREW+=("${ui_entry} -> ${entry_target}")
+                ;;
+              *)
+                echo "ERROR: refusing to remove unexpected symlink in UI bundle dir: ${ui_entry} -> ${entry_target}" >&2
+                exit 1
+                ;;
+            esac
+          fi
+        done
+        if [ "$has_hb_link" -eq 0 ]; then
+          SYSTEM_DIRS_TO_REMOVE+=("$ui_dir")
+        fi
+      fi
+    else
+      echo "ERROR: refusing to remove non-directory at UI bundle path: ${ui_dir}" >&2
+      exit 1
     fi
   done
   for opt_prefix in "${HOMEBREW_OPT_PREFIXES[@]}"; do
@@ -477,6 +537,7 @@ remove_path -f "$HOME_BIN_LEGACY_CARGO" "legacy binary" 0
 remove_path -f "$HOME_LIBEXEC_LOCAL" "libexec daemon binary" 0
 remove_path -f "$HOME_MANIFEST_LOCAL" "component manifest" 0
 remove_path -f "$HOME_SCHEMA_LOCAL" "component config schema" 0
+remove_path -rf "$HOME_UI_DIR_LOCAL" "component ui bundle" 0
 if [ "${#SYSTEM_BINS_HOMEBREW[@]}" -gt 0 ]; then
   for hb in "${SYSTEM_BINS_HOMEBREW[@]}"; do
     printf '[homebrew] %s is managed by Homebrew; run: brew uninstall owo-maker\n' "$hb"
@@ -485,6 +546,11 @@ fi
 if [ "${#SYSTEM_BINS_TO_REMOVE[@]}" -gt 0 ]; then
   for bin_path in "${SYSTEM_BINS_TO_REMOVE[@]}"; do
     remove_path -f "$bin_path" "binary" 0
+  done
+fi
+if [ "${#SYSTEM_DIRS_TO_REMOVE[@]}" -gt 0 ]; then
+  for dir_path in "${SYSTEM_DIRS_TO_REMOVE[@]}"; do
+    remove_path -rf "$dir_path" "component ui bundle" 0
   done
 fi
 remove_path -f "$CONTROL_SOCK" "runtime socket" 1

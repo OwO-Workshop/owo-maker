@@ -13,6 +13,11 @@ class OwoMaker < Formula
     libexec.install "libexec/owo-maker"
     (share/"owo/components").install "share/owo/components/maker.json"
     (share/"owo/components/schemas").install "share/owo/components/schemas/maker.schema.json"
+    (share/"owo/components/ui/maker").install(
+      "share/owo/components/ui/maker/index.html",
+      "share/owo/components/ui/maker/maker.css",
+      "share/owo/components/ui/maker/maker.js",
+    )
     inreplace share/"owo/components/maker.json",
               '"binary_path": "/opt/homebrew/opt/owo-maker/libexec/owo-maker"',
               "\"binary_path\": \"#{opt_libexec}/owo-maker\""
@@ -60,6 +65,10 @@ class OwoMaker < Formula
     assert_path_exists resolved_schema
     schema = JSON.parse(resolved_schema.read)
     assert_equal "OwO Maker Configuration (maker.toml)", schema["title"]
+    resolved_ui_dir = (share/"owo/components")/manifest.dig("ui_surface", "bundle_dir")
+    assert_path_exists resolved_ui_dir/"index.html"
+    assert_path_exists resolved_ui_dir/"maker.css"
+    assert_path_exists resolved_ui_dir/"maker.js"
     assert_path_exists pkgshare/"dev.constdecimalserrno.owo-maker.plist"
     assert_path_exists pkgshare/"uninstall.sh"
     assert_predicate pkgshare/"uninstall.sh", :executable?

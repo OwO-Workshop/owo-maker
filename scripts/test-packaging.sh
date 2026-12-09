@@ -153,6 +153,7 @@ STAGED_DIR="${EXTRACT_DIR}/owo-maker-${VERSION}-aarch64-apple-darwin"
 BIN_PATH="${STAGED_DIR}/libexec/owo-maker"
 MANIFEST_PATH="${STAGED_DIR}/share/owo/components/maker.json"
 STAGED_SCHEMA_PATH="${STAGED_DIR}/share/owo/components/schemas/maker.schema.json"
+STAGED_UI_DIR="${STAGED_DIR}/share/owo/components/ui/maker"
 SPEC_MANIFEST_SCHEMA="${REPO_ROOT}/.owo-spec/schemas/v1/component-manifest.schema.json"
 SPEC_MAKER_SCHEMA="${REPO_ROOT}/.owo-spec/schemas/v1/maker.schema.json"
 PLIST_PATH="${STAGED_DIR}/dev.constdecimalserrno.owo-maker.plist"
@@ -161,6 +162,9 @@ UNINSTALL_PATH="${STAGED_DIR}/uninstall.sh"
 [ -x "$BIN_PATH" ] || fail "extracted daemon binary missing or not executable: ${BIN_PATH}"
 [ -f "$MANIFEST_PATH" ] || fail "extracted component manifest missing: ${MANIFEST_PATH}"
 [ -f "$STAGED_SCHEMA_PATH" ] || fail "extracted config schema missing: ${STAGED_SCHEMA_PATH}"
+for ui_file in index.html maker.css maker.js; do
+  [ -f "${STAGED_UI_DIR}/${ui_file}" ] || fail "extracted UI bundle asset missing: ${STAGED_UI_DIR}/${ui_file}"
+done
 [ -f "$SPEC_MANIFEST_SCHEMA" ] || fail "synced component-manifest schema missing: ${SPEC_MANIFEST_SCHEMA}"
 [ -f "$SPEC_MAKER_SCHEMA" ] || fail "synced maker schema missing: ${SPEC_MAKER_SCHEMA}"
 [ -f "$PLIST_PATH" ] || fail "extracted launchd plist missing: ${PLIST_PATH}"
@@ -189,14 +193,14 @@ ok "extracted binary executes --version and --help cleanly"
 ok "extracted release binary passed zero-network audit"
 
 echo "==> 4b. Validating packaged component manifest against .owo-spec schema and ADR-0014"
-python3 - "$SPEC_MANIFEST_SCHEMA" "$MANIFEST_PATH" "$SPEC_MAKER_SCHEMA" "$STAGED_DIR" <<'PY'
+python3 - "$SPEC_MANIFEST_SCHEMA" "$MANIFEST_PATH" "$SPEC_MAKER_SCHEMA" "$STAGED_DIR" "$REPO_ROOT" <<'PY'
 import json
 import pathlib
 import re
 import sys
 
-schema_path, manifest_path, spec_maker_schema_path, staged_dir = (
-    pathlib.Path(p) for p in sys.argv[1:5]
+schema_path, manifest_path, spec_maker_schema_path, staged_dir, repo_root = (
+    pathlib.Path(p) for p in sys.argv[1:6]
 )
 
 schema = json.loads(schema_path.read_text(encoding="utf-8"))
@@ -291,8 +295,18 @@ rel_schema = manifest["config_schema_path"]
 resolved_schema = manifest_path.parent / rel_schema
 assert resolved_schema.is_file() and not resolved_schema.is_symlink(), f"missing schema: {resolved_schema}"
 assert resolved_schema.read_bytes() == spec_maker_schema_path.read_bytes(), "schema bytes differ from .owo-spec"
+
+rel_ui_dir = manifest["ui_surface"]["bundle_dir"]
+assert rel_ui_dir == "ui/maker", f"unexpected ui_surface.bundle_dir: {rel_ui_dir!r}"
+resolved_ui_dir = manifest_path.parent / rel_ui_dir
+assert resolved_ui_dir.is_dir() and not resolved_ui_dir.is_symlink(), f"missing ui bundle dir: {resolved_ui_dir}"
+for ui_name in ("index.html", "maker.css", "maker.js"):
+    staged_ui = resolved_ui_dir / ui_name
+    src_ui = repo_root / "ui" / ui_name
+    assert staged_ui.is_file() and not staged_ui.is_symlink(), f"missing ui asset: {staged_ui}"
+    assert staged_ui.read_bytes() == src_ui.read_bytes(), f"ui asset bytes differ from ui/{ui_name}"
 PY
-ok "packaged component manifest validated against .owo-spec schema, ADR-0014, and byte-for-byte config schema"
+ok "packaged component manifest validated against .owo-spec schema, ADR-0014, config schema, and UI bundle"
 
 echo "==> 5. Testing Homebrew formula template"
 TMPL_PATH="${REPO_ROOT}/packaging/homebrew/owo-maker.rb.tmpl"
@@ -337,10 +351,18 @@ grep -qE '^[[:space:]]*\(share/"owo/components"\)\.install[[:space:]]+"share/owo
   || fail "formula missing '(share/\"owo/components\").install \"share/owo/components/maker.json\"'"
 grep -qE '^[[:space:]]*\(share/"owo/components/schemas"\)\.install[[:space:]]+"share/owo/components/schemas/maker\.schema\.json"[[:space:]]*$' "$RENDERED_FORMULA" \
   || fail "formula missing '(share/\"owo/components/schemas\").install \"share/owo/components/schemas/maker.schema.json\"'"
+grep -Fq '(share/"owo/components/ui/maker").install(' "$RENDERED_FORMULA" \
+  || fail "formula missing '(share/\"owo/components/ui/maker\").install(...)'"
+for ui_file in index.html maker.css maker.js; do
+  grep -Fq "\"share/owo/components/ui/maker/${ui_file}\"" "$RENDERED_FORMULA" \
+    || fail "formula missing UI bundle install entry for share/owo/components/ui/maker/${ui_file}"
+done
 grep -Fq 'share/"owo/components/maker.json"' "$RENDERED_FORMULA" \
   || fail "formula test block missing share/\"owo/components/maker.json\" verification"
 grep -Fq 'manifest["config_schema_path"]' "$RENDERED_FORMULA" \
   || fail "formula test block missing config_schema_path resolution check"
+grep -Fq 'manifest.dig("ui_surface", "bundle_dir")' "$RENDERED_FORMULA" \
+  || fail "formula test block missing ui_surface.bundle_dir resolution check"
 
 # Zero forced sibling installs (owo-print, owo-mux, owo-speak, owo-macros, owo-hardware)
 if grep -E '^[[:space:]]*depends_on[[:space:]]+.*(owo-print|owo-mux|owo-speak|owo-macros|owo-hardware)' "$RENDERED_FORMULA"; then

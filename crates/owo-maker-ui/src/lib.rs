@@ -61,9 +61,8 @@ const FONT_SPACE_GROTESK: &[u8] =
     include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-SpaceGrotesk-700.woff2");
 const FONT_JETBRAINS_MONO: &[u8] =
     include_bytes!("../../../.owo-spec/ui-kit/fonts/sub-JetBrainsMono-400.woff2");
-// shortcut: uses owo-line.svg until owo-maker.svg lands in .owo-spec/assets/product-icons/svg/.
-const ICON_OWO_LINE: &[u8] =
-    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-line.svg");
+const ICON_OWO_MAKER: &[u8] =
+    include_bytes!("../../../.owo-spec/assets/product-icons/svg/owo-maker.svg");
 
 /// Normalizes a theme preset or alias into one of the 9 canonical preset IDs.
 #[must_use]
@@ -173,9 +172,9 @@ pub fn embedded_asset(path: &str) -> Option<EmbeddedAsset> {
             content_type: "font/woff2",
             bytes: FONT_JETBRAINS_MONO,
         }),
-        "/icons/owo-line.svg" | "icons/owo-line.svg" => Some(EmbeddedAsset {
+        "/icons/owo-maker.svg" | "icons/owo-maker.svg" => Some(EmbeddedAsset {
             content_type: "image/svg+xml",
-            bytes: ICON_OWO_LINE,
+            bytes: ICON_OWO_MAKER,
         }),
         _ => None,
     }

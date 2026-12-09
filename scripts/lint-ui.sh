@@ -45,8 +45,16 @@ REQUIRED_ASSETS=(
   ".owo-spec/ui-kit/fonts/sub-JetBrainsMono-400.woff2"
   ".owo-spec/ui-kit/fonts/OFL-SpaceGrotesk.txt"
   ".owo-spec/ui-kit/fonts/OFL-JetBrainsMono.txt"
-  ".owo-spec/assets/product-icons/svg/owo-line.svg"
+  ".owo-spec/assets/product-icons/svg/owo-maker.svg"
 )
+if ! grep -Fq 'src="./icons/owo-maker.svg"' ui/index.html; then
+  echo "ERROR: ui/index.html must reference canonical ./icons/owo-maker.svg" >&2
+  exit 1
+fi
+if grep -Fq 'owo-line.svg' ui/index.html crates/owo-maker-ui/src/lib.rs; then
+  echo "ERROR: placeholder owo-line.svg reference remains in UI sources" >&2
+  exit 1
+fi
 for asset in "${REQUIRED_ASSETS[@]}"; do
   if [ ! -f "$asset" ]; then
     echo "ERROR: Required self-hosted UI asset missing: $asset" >&2
