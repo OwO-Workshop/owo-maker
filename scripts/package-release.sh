@@ -160,6 +160,7 @@ trap 'exit 143' TERM
 
 MANIFEST_SRC="${REPO_ROOT}/packaging/components/maker.json"
 SCHEMA_SRC="${REPO_ROOT}/.owo-spec/schemas/v1/maker.schema.json"
+UI_SRC_DIR="${REPO_ROOT}/ui"
 if [ ! -f "$MANIFEST_SRC" ]; then
   echo "ERROR: component manifest not found: ${MANIFEST_SRC}" >&2
   exit 1
@@ -168,12 +169,21 @@ if [ ! -f "$SCHEMA_SRC" ]; then
   echo "ERROR: synced config schema not found: ${SCHEMA_SRC}" >&2
   exit 1
 fi
+for ui_file in index.html maker.css maker.js; do
+  if [ ! -f "${UI_SRC_DIR}/${ui_file}" ]; then
+    echo "ERROR: UI bundle asset not found: ${UI_SRC_DIR}/${ui_file}" >&2
+    exit 1
+  fi
+done
 
 STAGE_ROOT="${STAGE_WORK}/${ARCHIVE_STEM}"
-mkdir -p -- "${STAGE_ROOT}/libexec" "${STAGE_ROOT}/share/owo/components/schemas"
+mkdir -p -- "${STAGE_ROOT}/libexec" "${STAGE_ROOT}/share/owo/components/schemas" "${STAGE_ROOT}/share/owo/components/ui/maker"
 install -m 0755 -- "$BIN_PATH" "${STAGE_ROOT}/libexec/owo-maker"
 install -m 0644 -- "$MANIFEST_SRC" "${STAGE_ROOT}/share/owo/components/maker.json"
 install -m 0644 -- "$SCHEMA_SRC" "${STAGE_ROOT}/share/owo/components/schemas/maker.schema.json"
+install -m 0644 -- "${UI_SRC_DIR}/index.html" "${STAGE_ROOT}/share/owo/components/ui/maker/index.html"
+install -m 0644 -- "${UI_SRC_DIR}/maker.css" "${STAGE_ROOT}/share/owo/components/ui/maker/maker.css"
+install -m 0644 -- "${UI_SRC_DIR}/maker.js" "${STAGE_ROOT}/share/owo/components/ui/maker/maker.js"
 install -m 0644 -- "${REPO_ROOT}/packaging/launchd/dev.constdecimalserrno.owo-maker.plist" "${STAGE_ROOT}/dev.constdecimalserrno.owo-maker.plist"
 install -m 0755 -- "${REPO_ROOT}/scripts/uninstall.sh" "${STAGE_ROOT}/uninstall.sh"
 install -m 0644 -- "${REPO_ROOT}/LICENSE" "${STAGE_ROOT}/LICENSE"
@@ -187,6 +197,9 @@ COPYFILE_DISABLE=1 tar -C "$STAGE_WORK" -czf "$TARBALL_TMP" \
   "${ARCHIVE_STEM}/libexec/owo-maker" \
   "${ARCHIVE_STEM}/share/owo/components/maker.json" \
   "${ARCHIVE_STEM}/share/owo/components/schemas/maker.schema.json" \
+  "${ARCHIVE_STEM}/share/owo/components/ui/maker/index.html" \
+  "${ARCHIVE_STEM}/share/owo/components/ui/maker/maker.css" \
+  "${ARCHIVE_STEM}/share/owo/components/ui/maker/maker.js" \
   "${ARCHIVE_STEM}/uninstall.sh"
 
 chmod 0644 "$TARBALL_TMP"

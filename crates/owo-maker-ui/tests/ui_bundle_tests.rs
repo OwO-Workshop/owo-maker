@@ -28,7 +28,7 @@ fn embedded_assets_are_non_empty_and_zero_external_urls() {
         "/ui-kit/owo-ui.js",
         "/ui-kit/fonts/sub-SpaceGrotesk-700.woff2",
         "/ui-kit/fonts/sub-JetBrainsMono-400.woff2",
-        "/icons/owo-line.svg",
+        "/icons/owo-maker.svg",
     ];
 
     for path in paths {
@@ -36,6 +36,17 @@ fn embedded_assets_are_non_empty_and_zero_external_urls() {
         assert!(asset.is_some(), "missing embedded asset {path}");
         if let Some(a) = asset {
             assert!(!a.bytes.is_empty(), "empty embedded asset {path}");
+            if path == "/index.html" {
+                let text = String::from_utf8_lossy(a.bytes);
+                assert!(
+                    text.contains("./icons/owo-maker.svg"),
+                    "index.html must reference canonical ./icons/owo-maker.svg"
+                );
+                assert!(
+                    !text.contains("owo-line.svg"),
+                    "index.html must not reference placeholder owo-line.svg"
+                );
+            }
             if matches!(path, "/index.html" | "/maker.css" | "/maker.js") {
                 let text = String::from_utf8_lossy(a.bytes);
                 assert!(
@@ -55,6 +66,7 @@ fn embedded_assets_are_non_empty_and_zero_external_urls() {
         }
     }
 
+    assert!(embedded_asset("/icons/owo-line.svg").is_none());
     assert!(embedded_asset("/../etc/passwd").is_none());
     assert!(embedded_asset("/unknown.js").is_none());
     assert!(self_hosted_font_bytes() <= MAX_SELF_HOSTED_FONT_BYTES);
