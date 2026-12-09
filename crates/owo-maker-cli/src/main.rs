@@ -1,4 +1,4 @@
-//! Binary entrypoint for `owo-maker`.
+//! Binary entrypoint for the `libexec/owo-maker` daemon.
 
 #![forbid(unsafe_code)]
 
@@ -22,10 +22,8 @@ fn main() -> ExitCode {
             }
         }
     }
-    let stdin = io::stdin();
     let stdout = io::stdout();
     let stderr = io::stderr();
-    let backend = LocalCadBackend;
-    let code = run_cli(&args, stdin.lock(), stdout.lock(), stderr.lock(), &backend);
+    let code = run_cli(&args, stdout.lock(), stderr.lock(), LocalCadBackend);
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

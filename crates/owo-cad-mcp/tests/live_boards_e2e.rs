@@ -4,7 +4,7 @@
 //! suites, OwO 7-Rule linter, negative mutation tests, headless `kicad-cli 10.x` ERC/DRC,
 //! OpenCASCADE `build123d` B-Rep inspection & clash checks, headless Blender 5.2 LTS BVH/datum/USB-C
 //! verification, Gate 1 `#22` gated PCBWay turnkey packaging (`validate_pcbway_package.py` GREEN),
-//! Bambu Lab multi-plate bench-coupon `.3mf` export, and live stdio MCP `--read-only` sessions.
+//! Bambu Lab multi-plate bench-coupon `.3mf` export, and read-only `dispatch_tool_call` sessions.
 //!
 //! All pure-Rust live-board checks run unconditionally in headless CI (`macos-15`); subprocess
 //! stages requiring local KiCad 10, `hardware/.venv` (`build123d`/`cairosvg`), or Blender 5.2 LTS
@@ -14,9 +14,8 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use owo_blender_bridge::{resolve_blender_binary, verify_blender_version};
 use owo_cad_core::connectivity::collect_design_passive_skus;
@@ -174,21 +173,6 @@ fn call_local_tool(
             Err(format!("tool '{tool_name}' invalid params: {msg}"))
         }
     }
-}
-
-/// Parses newline-delimited JSON frames from a captured stdio byte buffer.
-fn parse_json_lines(bytes: &[u8], label: &str) -> Result<Vec<Value>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|err| format!("{label} invalid UTF-8: {err}"))?;
-    let mut out = Vec::new();
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let val: Value = serde_json::from_str(line)
-            .map_err(|err| format!("{label} invalid JSON line `{line}`: {err}"))?;
-        out.push(val);
-    }
-    Ok(out)
 }
 
 /// Parses one CSV row honoring quoted fields with embedded commas.
@@ -1281,13 +1265,10 @@ fn stage_7_live_fab_pack_bambu_gate1_coupon_plate() -> Result<(), String> {
 }
 
 #[test]
-fn stage_8_live_stdio_mcp_read_only_session_rejects_writes_and_keeps_repo_clean()
--> Result<(), String> {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_owo-cad-mcp"));
+fn stage_8_live_read_only_dispatch_rejects_writes_and_keeps_repo_clean() -> Result<(), String> {
     let Some(root) = live_board_workspace_root()? else {
         return Ok(());
     };
-    let staged = make_staging_dir("live-mcp-ro-session")?;
 
     let git_status_before = Command::new("git")
         .arg("-C")
@@ -1300,108 +1281,54 @@ fn stage_8_live_stdio_mcp_read_only_session_rejects_writes_and_keeps_repo_clean(
         "git status (before) exited non-zero"
     );
 
-    let mut child = Command::new(&bin)
-        .env("OWO_CAD_TMPDIR", staged.path())
-        .arg("--workspace")
-        .arg(&root)
-        .arg("--read-only")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("spawn owo-cad-mcp failed: {err}"))?;
+    let backend = LocalCadBackend;
+    let config = ServerConfig::new(root.clone(), true);
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let frames = [
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "live-e2e", "version": "1.0" } }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/initialized"
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list"
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "tools/call",
-                "params": { "name": "ecad_test_connections", "arguments": { "target": "owo-terminal" } }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "tools/call",
-                "params": { "name": "ecad_test_connections", "arguments": { "target": "owo-pad" } }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": { "name": "fab_pack_pcbway", "arguments": {} }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": { "name": "ecad_check_drc", "arguments": { "target": "owo-terminal", "save_board": true } }
-            }),
-        ];
-        for frame in frames {
-            writeln!(stdin, "{frame}").map_err(|err| format!("write frame failed: {err}"))?;
+    assert_eq!(
+        owo_cad_mcp::tool_definitions_json(true).len(),
+        6,
+        "read-only tool registry must expose 6 read-capable tools"
+    );
+
+    for target in ["owo-terminal", "owo-pad"] {
+        match dispatch_tool_call(
+            &backend,
+            &config,
+            "ecad_test_connections",
+            &json!({ "target": target }),
+        ) {
+            DispatchOutcome::Success(payload) => {
+                assert_eq!(
+                    payload["passed"],
+                    json!(true),
+                    "{target} ecad_test_connections failed: {payload}"
+                );
+            }
+            other => {
+                return Err(format!(
+                    "{target} ecad_test_connections failed in read-only dispatch: {other:?}"
+                ));
+            }
         }
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("wait owo-cad-mcp failed: {err}"))?;
-    assert!(
-        output.status.success(),
-        "stdio MCP --read-only exited non-zero: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let responses = parse_json_lines(&output.stdout, "live stdio stdout")?;
-    assert_eq!(responses.len(), 6, "expected 6 responses: {responses:?}");
-    assert_eq!(
-        responses[0]["result"]["serverInfo"]["name"],
-        json!(SERVER_NAME)
-    );
-    assert_eq!(
-        responses[1]["result"]["tools"].as_array().map(Vec::len),
-        Some(6),
-        "--read-only tools/list must expose 6 read-capable tools"
-    );
-
-    for (idx, label) in [(2, "owo-terminal"), (3, "owo-pad")] {
-        assert_eq!(
-            responses[idx]["result"]["isError"],
-            json!(false),
-            "{label} ecad_test_connections failed over stdio MCP: {}",
-            responses[idx]
-        );
-        let text = responses[idx]["result"]["content"][0]["text"]
-            .as_str()
-            .ok_or("missing tool content text")?;
-        let payload: Value =
-            serde_json::from_str(text).map_err(|err| format!("invalid content json: {err}"))?;
-        assert_eq!(payload["passed"], json!(true));
-    }
-
-    for idx in [4, 5] {
-        assert_eq!(responses[idx]["result"]["isError"], json!(true));
-        let text = responses[idx]["result"]["content"][0]["text"]
-            .as_str()
-            .ok_or("missing error content text")?;
-        let payload: Value =
-            serde_json::from_str(text).map_err(|err| format!("invalid error json: {err}"))?;
-        assert_eq!(payload["error_code"], json!("READ_ONLY_MODE"));
+    for (tool_name, args) in [
+        ("fab_pack_pcbway", json!({})),
+        (
+            "ecad_check_drc",
+            json!({ "target": "owo-terminal", "save_board": true }),
+        ),
+    ] {
+        match dispatch_tool_call(&backend, &config, tool_name, &args) {
+            DispatchOutcome::DomainError(err) => {
+                assert_eq!(err.error_code, "READ_ONLY_MODE");
+            }
+            other => {
+                return Err(format!(
+                    "expected READ_ONLY_MODE for {tool_name}, got {other:?}"
+                ));
+            }
+        }
     }
 
     let git_status_after = Command::new("git")
@@ -1417,7 +1344,7 @@ fn stage_8_live_stdio_mcp_read_only_session_rejects_writes_and_keeps_repo_clean(
     assert_eq!(
         git_status_before.stdout,
         git_status_after.stdout,
-        "read-only stdio MCP session mutated repository working tree!\nBefore: {}\nAfter: {}",
+        "read-only library dispatch mutated repository working tree!\nBefore: {}\nAfter: {}",
         String::from_utf8_lossy(&git_status_before.stdout),
         String::from_utf8_lossy(&git_status_after.stdout)
     );

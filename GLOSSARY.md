@@ -21,8 +21,8 @@ A deterministic, locally generated 3D visual model (`.glb` asset and 4K Apple Si
 _Avoid_: Cloud render, preview mockup, external 3D viewer
 
 **Service RPC v1**:
-The local `0600` `AF_UNIX` Unix domain socket protocol (`~/Library/Application Support/owo/maker/control.sock`, authenticated via `getpeereid()` + `LOCAL_PEERTOKEN`) exposing `owo_maker_*` tools standalone and through `owo mcp --service maker`, `owo mcp --profile maker`, and `owo ui maker`.
-_Avoid_: HTTP API, local web server, TCP RPC
+The local `0600` `AF_UNIX` Unix domain socket protocol (`~/Library/Application Support/owo/maker/control.sock`, authenticated via `getpeereid()` + `LOCAL_PEERTOKEN`) served by the headless `libexec/owo-maker` daemon alongside `owo-ctl/v1` (`owod.sock`), exposing `owo_maker_*` tools through One-CLI (`owo maker <action>`), `owo mcp --service maker`, `owo mcp --profile maker`, and `owo ui maker`.
+_Avoid_: HTTP API, local web server, TCP RPC, standalone `owo-maker` CLI subcommands
 
 **Micro-Approval Card**:
 The mandatory Pillar 5 1-click human confirmation card rendered in `owo ui maker` (or `OwO Mux` `--surface maker`) whenever a `prompt-user` MCP tool requests a trust-boundary write (such as overwriting frozen baseline CAD/ECAD sources or `~/.config/owo/maker.toml`), failing closed on cancel or `Escape`.

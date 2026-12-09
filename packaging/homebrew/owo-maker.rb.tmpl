@@ -1,5 +1,5 @@
 class OwoMaker < Formula
-  desc "Apple Silicon local-only CAD, ECAD, Blender, and offline DFM CLI"
+  desc "Headless Apple Silicon local-only CAD, ECAD, Blender, and offline DFM daemon"
   homepage "https://github.com/OwO-Workshop/owo-maker"
   url "https://github.com/OwO-Workshop/owo-maker/releases/download/v__VERSION__/owo-maker-__VERSION__-aarch64-apple-darwin.tar.gz"
   sha256 "__SHA256__"
@@ -10,21 +10,22 @@ class OwoMaker < Formula
   depends_on "owo-workshop/owo/owo"
 
   def install
-    bin.install "owo-maker"
+    libexec.install "libexec/owo-maker"
     pkgshare.install "uninstall.sh"
+    pkgshare.install "dev.constdecimalserrno.owo-maker.plist"
   end
 
   def caveats
     <<~EOS
-      `owo-maker` runs with zero forced sibling installs, zero cloud or
-      internet connections (100% local FOSS CAD/ECAD/Blender/DFM per ADR-0014),
-      and never modifies ~/.claude, ~/.codex, ~/.gemini, or your shell rc files
-      automatically.
+      `owo-maker` installs as a headless daemon at #{libexec}/owo-maker with
+      zero forced sibling installs, zero cloud or internet connections (100%
+      local FOSS CAD/ECAD/Blender/DFM per ADR-0014), and never modifies
+      ~/.claude, ~/.codex, ~/.gemini, or your shell rc files automatically.
 
       Config lives in ~/.config/owo/maker.toml (0600).
-      Verify local FOSS toolchains, run the MCP bridge, or open the WebView:
-        owo-maker doctor
-        owo-maker mcp
+      Invoke Maker through the unified One-CLI, MCP proxy, or WebView:
+        owo maker doctor
+        owo mcp --service maker
         owo ui maker
 
       Clean removal (policies/release-and-versioning.md §6):
@@ -34,14 +35,16 @@ class OwoMaker < Formula
   end
 
   test do
-    assert_path_exists bin/"owo-maker"
-    assert_predicate bin/"owo-maker", :executable?
+    refute_path_exists bin/"owo-maker"
+    assert_path_exists libexec/"owo-maker"
+    assert_predicate libexec/"owo-maker", :executable?
+    assert_path_exists pkgshare/"dev.constdecimalserrno.owo-maker.plist"
     assert_path_exists pkgshare/"uninstall.sh"
     assert_predicate pkgshare/"uninstall.sh", :executable?
     system "/bin/bash", "-n", pkgshare/"uninstall.sh"
     assert_match "Tier-1 dry-run complete", shell_output("HOME=\"#{pkgshare}\" OWO_UNINSTALL_HOME_ONLY=1 \"#{pkgshare}/uninstall.sh\" --dry-run")
-    assert_match "arm64", shell_output("file \"#{bin}/owo-maker\"")
-    assert_match version.to_s, shell_output("\"#{bin}/owo-maker\" --version")
-    assert_match "doctor", shell_output("\"#{bin}/owo-maker\" --help")
+    assert_match "arm64", shell_output("file \"#{libexec}/owo-maker\"")
+    assert_match version.to_s, shell_output("\"#{libexec}/owo-maker\" --version")
+    assert_match "serve", shell_output("\"#{libexec}/owo-maker\" --help")
   end
 end

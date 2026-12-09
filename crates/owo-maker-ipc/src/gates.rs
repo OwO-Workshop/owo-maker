@@ -1,4 +1,4 @@
-//! Shared offline `release-gates.toml` confinement and evaluation (`owo-maker dfm gates` / `maker.dfm_gates`).
+//! Shared offline `release-gates.toml` confinement and evaluation (`owo maker dfm gates` / `maker.dfm_gates`).
 
 use std::fs;
 use std::path::{Path, PathBuf};

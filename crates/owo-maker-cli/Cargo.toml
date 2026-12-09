@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Unified Apple Silicon zero-network CLI (doctor, mcad, ecad, blender, dfm, mcp) for OwO Maker."
+description = "Headless Apple Silicon zero-network daemon (libexec/owo-maker) for OwO Maker Service RPC v1 and owo-ctl/v1."
 
 [lints]
 workspace = true
@@ -15,10 +15,6 @@ name = "owo-maker"
 path = "src/main.rs"
 
 [dependencies]
-owo-cad-fs = { version = "=0.1.0", path = "../owo-cad-fs" }
 owo-cad-mcp = { version = "=0.1.0", path = "../owo-cad-mcp" }
-owo-fab-pack = { version = "=0.1.0", path = "../owo-fab-pack" }
 owo-maker-config = { version = "=0.1.0", path = "../owo-maker-config" }
 owo-maker-ipc = { version = "=0.1.0", path = "../owo-maker-ipc" }
-serde.workspace = true
-serde_json.workspace = true
