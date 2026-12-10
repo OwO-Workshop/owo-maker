@@ -774,29 +774,78 @@ fn open_regular_file_via_openat(
     }
 
     current_path.push(leaf);
-    let parent_raw = owned_dir
-        .as_ref()
-        .map_or_else(|| root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-    let c_leaf = cstring_from_os_str(leaf)?;
-    // SAFETY: `parent_raw` is an open directory fd and `c_leaf.as_ptr()` is a valid NUL-terminated
-    // filename. `O_NONBLOCK` prevents blocking if the target is a FIFO before `fstat` rejects it.
-    let file_fd = unsafe {
+    let parent_dir = owned_dir.as_ref().unwrap_or(root_fd);
+    let file = open_file_nofollow(parent_dir, leaf).map_err(|source| {
+        if source.kind() == std::io::ErrorKind::InvalidInput {
+            CadFsError::UnsafePath {
+                reason: "path component contains interior NUL byte".to_owned(),
+            }
+        } else {
+            map_open_dir_error(&current_path, source, "open private file for bounded read")
+        }
+    })?;
+    Ok((file, current_path))
+}
+
+/// Opens `file_name` relative to open directory descriptor `dir_fd` with
+/// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
+///
+/// Prevents parent-directory TOCTOU races, rejects leaf symlinks, and avoids blocking on FIFOs.
+pub fn open_file_nofollow(dir_fd: &File, file_name: &OsStr) -> std::io::Result<File> {
+    let c_name = CString::new(file_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "filename contains interior NUL byte",
+        )
+    })?;
+    // SAFETY: `dir_fd.as_raw_fd()` is a live open directory descriptor owned by `dir_fd`, and
+    // `c_name.as_ptr()` is a valid NUL-terminated single filename.
+    let raw_fd = unsafe {
         libc::openat(
-            parent_raw,
-            c_leaf.as_ptr(),
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
-    if file_fd < 0 {
-        return Err(map_open_dir_error(
-            &current_path,
-            std::io::Error::last_os_error(),
-            "open private file for bounded read",
-        ));
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: `file_fd >= 0` is a freshly opened owned file descriptor returned by `openat`.
-    let owned_file = unsafe { OwnedFd::from_raw_fd(file_fd) };
-    Ok((File::from(owned_file), current_path))
+    // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor returned by `openat(2)`.
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    Ok(File::from(owned))
+}
+
+/// RAII exclusive advisory `flock(LOCK_EX)` guard on a `0600` `O_NOFOLLOW` lockfile.
+#[derive(Debug)]
+pub struct FileLockGuard(File);
+
+impl FileLockGuard {
+    /// Opens or creates `path` with `0600` permissions and `O_NOFOLLOW | O_CLOEXEC`, then acquires
+    /// a blocking exclusive `flock(LOCK_EX)`.
+    pub fn lock_exclusive(path: &Path) -> std::io::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        // SAFETY: `file` is a valid open file descriptor owned by this process.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
 }
 
 /// Converts a single validated `OsStr` path component into a `CString` for `openat(2)`.
@@ -830,7 +879,8 @@ fn map_open_dir_error(path: &Path, source: std::io::Error, context: &'static str
 }
 
 /// Returns the process effective UID via `geteuid(2)`.
-fn current_euid() -> u32 {
+#[must_use]
+pub fn current_euid() -> u32 {
     // SAFETY: `geteuid` takes no arguments, has no preconditions, and never fails.
     unsafe { libc::geteuid() }
 }

@@ -1,14 +1,12 @@
 //! Fail-closed POSIX filesystem I/O for `~/.config/owo/maker.toml`.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use owo_cad_fs::atomic_write_private;
+use owo_cad_fs::{atomic_write_private, current_euid, open_file_nofollow};
 
 use crate::error::{MakerConfigError, MakerConfigResult};
 use crate::{MAX_CONFIG_TOML_BYTES, MakerConfig, default_config_path, validate_safe_absolute_path};
@@ -134,32 +132,20 @@ fn open_config_file_via_openat(
     file_name: &OsStr,
     full_path: &Path,
 ) -> MakerConfigResult<File> {
-    let c_name = CString::new(file_name.as_bytes()).map_err(|_| MakerConfigError::UnsafePath {
-        reason: "config filename must not contain NUL bytes".to_owned(),
-    })?;
-
-    // SAFETY: `dir_fd.as_raw_fd()` is a live open directory descriptor owned by `dir_fd`, and
-    // `c_name.as_ptr()` is a valid NUL-terminated single filename. `O_NONBLOCK` prevents blocking
-    // if the leaf is a FIFO before `fstat` rejects it.
-    let raw_fd = unsafe {
-        libc::openat(
-            dir_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(map_open_error(
-            full_path,
-            full_path,
-            std::io::Error::last_os_error(),
-            "open config file with O_NOFOLLOW",
-        ));
-    }
-
-    // SAFETY: `raw_fd >= 0` is a freshly opened owned descriptor returned by `openat(2)`.
-    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    Ok(File::from(owned))
+    open_file_nofollow(dir_fd, file_name).map_err(|source| {
+        if source.kind() == ErrorKind::InvalidInput {
+            MakerConfigError::UnsafePath {
+                reason: "config filename must not contain NUL bytes".to_owned(),
+            }
+        } else {
+            map_open_error(
+                full_path,
+                full_path,
+                source,
+                "open config file with O_NOFOLLOW",
+            )
+        }
+    })
 }
 
 /// Verifies regular-file type, UID, strict `0600` permissions, and reads up to
@@ -240,10 +226,4 @@ fn map_open_error(
         };
     }
     MakerConfigError::Io { context, source }
-}
-
-/// Returns the effective UID of the current process.
-fn current_euid() -> u32 {
-    // SAFETY: `geteuid(2)` is thread-safe, takes no arguments, and has no error condition.
-    unsafe { libc::geteuid() }
 }

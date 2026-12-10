@@ -31,12 +31,12 @@ use crate::obstacles::{
     collect_occupied_cells, octilinear_astar, octilinear_doglegs, polyline_to_segments,
     via_to_segment_required_distance_mm, via_to_via_required_distance_mm,
 };
-use crate::sha256::sha256_hex;
 use crate::spec::{
     DEFAULT_VIA_SIZE_MM, DEFAULT_ZONE_CLEARANCE_MM, DEFAULT_ZONE_MIN_THICKNESS_MM, DiffPairSpec,
     LayoutSpec, NetClassSpec, PCBWAY_MIN_CLEARANCE_MM, PCBWAY_MIN_DRILL_MM,
     PCBWAY_MIN_TRACK_WIDTH_MM, RoutingStage,
 };
+use owo_cad_fs::sha256_hex;
 
 /// Margin in millimeters between clipped copper zone polygons and keepout boundaries.
 const ZONE_KEEPOUT_MARGIN_MM: f64 = 0.25;
