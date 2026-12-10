@@ -4,7 +4,7 @@
   "title": "owo-ctl/v1 Ability Manifest & abilities.get",
   "description": "Schemas for product Ability Manifests (commands, events, surfaces) and abilities.get discovery requests/responses.",
   "type": "object",
-  "additionalProperties": false,
+  "additionalProperties": true,
   "required": ["commands", "events", "surfaces"],
   "properties": {
     "commands": {
@@ -39,7 +39,7 @@
     },
     "commandAbility": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["name", "description", "input_schema", "output_schema", "risk_tier", "requires_approval"],
       "properties": {
         "name": {
@@ -63,13 +63,32 @@
         "risk_tier": { "$ref": "#/$defs/riskTier" },
         "requires_approval": {
           "type": "boolean",
-          "description": "True if invocation requires a Pillar 5 Micro-Approval Card by default."
+          "description": "Advisory UI metadata indicating a mutating or high-impact command (e.g., for badges or opt-in policy presets). Does NOT force prompts or override mcp-policy.toml (which defaults to 'allow')."
+        },
+        "async_job": {
+          "type": "boolean",
+          "default": false,
+          "description": "True when the command returns a job_id immediately and reports progress via <service_id>.job.progress + job.status / job.cancel."
+        },
+        "idempotent": {
+          "type": "boolean",
+          "default": false,
+          "description": "True when repeated invocations with identical arguments produce the same effect."
+        },
+        "deprecated": {
+          "type": "boolean",
+          "default": false,
+          "description": "True when the command is scheduled for removal in a future major release."
+        },
+        "since_version": {
+          "$ref": "hello.schema.json#/$defs/semver",
+          "description": "Optional product or protocol SemVer version in which this command was introduced."
         }
       }
     },
     "eventAbility": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["topic", "description"],
       "properties": {
         "topic": { "$ref": "event.schema.json#/$defs/eventTopic" },
@@ -86,7 +105,7 @@
     },
     "surfaceAbility": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["surface", "title", "description"],
       "properties": {
         "surface": { "$ref": "#/$defs/surfaceId" },
@@ -104,6 +123,15 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256
+        },
+        "route_params": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          },
+          "description": "Optional named query/route parameter keys accepted by ui.open for this surface."
         }
       }
     },
@@ -120,13 +148,17 @@
     },
     "productAbilitiesRecord": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["service_id", "version", "online", "capabilities", "abilities"],
       "properties": {
         "service_id": { "$ref": "#/$defs/serviceId" },
         "version": { "type": "string", "minLength": 1, "maxLength": 64 },
         "online": { "type": "boolean" },
         "pid": { "type": "integer", "minimum": 1 },
+        "protocol_version": { "$ref": "hello.schema.json#/$defs/semverOrLegacy" },
+        "negotiated_protocol_version": { "$ref": "hello.schema.json#/$defs/semverOrLegacy" },
+        "transport": { "$ref": "hello.schema.json#/$defs/protocolTransport" },
+        "protocol_compat": { "$ref": "hello.schema.json#/$defs/protocolCompat" },
         "capabilities": {
           "type": "array",
           "maxItems": 64,
@@ -137,7 +169,7 @@
     },
     "abilitiesGetResult": {
       "type": "object",
-      "additionalProperties": false,
+      "additionalProperties": true,
       "required": ["products"],
       "properties": {
         "products": {

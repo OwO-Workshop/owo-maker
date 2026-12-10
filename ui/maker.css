@@ -1,18 +1,87 @@
 /* OwO Maker local WebView layout extensions built strictly on .owo-spec/tokens & themes. */
 
-.owo-brand-icon {
-  flex: none;
-  border-radius: var(--owo-radius-sm, 4px);
-  display: block;
+.owo-shell {
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.owo-topbar {
+  height: auto;
+  min-height: var(--owo-topbar-height);
+  padding: var(--owo-space-2) var(--owo-canvas-pad);
+  flex-wrap: wrap;
+}
+
+.owo-topbar-title {
+  min-width: 0;
 }
 
 .owo-topbar-subtitle {
+  margin-top: 2px;
   font-size: 12px;
+  line-height: 1.35;
+  color: var(--owo-text-secondary);
+}
+
+.owo-topbar-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  flex-shrink: 1;
+  min-width: 0;
 }
 
 .owo-theme-select {
   width: auto;
-  min-width: 150px;
+  min-width: 140px;
+}
+
+.owo-card-header {
+  flex-wrap: wrap;
+}
+
+.owo-segmented {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+
+/* Keep status pill labels at WCAG AA/AAA contrast across all 9 themes while preserving semantic status dots. */
+.owo-pill {
+  font-size: var(--owo-font-mono-min);
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--owo-text-primary);
+}
+
+.owo-pill.owo-pill--idle,
+.owo-pill.owo-pill--thinking,
+.owo-pill.owo-pill--working,
+.owo-pill.owo-pill--happy,
+.owo-pill.owo-pill--alert,
+.owo-pill.owo-pill--sleeping {
+  color: var(--owo-text-primary);
+}
+
+.owo-pill--idle::before {
+  background: var(--owo-state-idle);
+}
+
+.owo-pill--thinking::before {
+  background: var(--owo-state-thinking);
+}
+
+.owo-pill--working::before {
+  background: var(--owo-state-working);
+}
+
+.owo-pill--happy::before {
+  background: var(--owo-state-happy);
+}
+
+.owo-pill--alert::before {
+  background: var(--owo-state-alert);
+}
+
+.owo-pill--sleeping::before {
+  background: var(--owo-state-sleeping);
 }
 
 .owo-sr-only {
@@ -30,35 +99,43 @@
 .maker-kv {
   display: grid;
   grid-template-columns: 180px minmax(0, 1fr);
-  gap: 8px 12px;
+  gap: var(--owo-space-2) var(--owo-space-3);
+  padding-top: var(--owo-space-3);
+  border-top: 1px solid var(--owo-border-subtle);
   font-size: 13px;
 }
 
 .maker-kv-key {
-  color: var(--owo-text-muted, #8c8f96);
+  color: var(--owo-text-secondary);
   font-weight: 600;
 }
 
 .maker-kv-val {
-  color: var(--owo-text-primary, #eceae4);
-  word-break: break-word;
+  color: var(--owo-text-primary);
+  overflow-wrap: anywhere;
 }
 
 .maker-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--owo-space-2);
 }
 
 .maker-row-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  border-radius: var(--owo-radius-md, 6px);
-  border: 1px solid var(--owo-border-subtle, #262930);
-  background: var(--owo-bg-surface, #121417);
+  flex-wrap: wrap;
+  gap: var(--owo-space-3);
+  padding: var(--owo-space-2) var(--owo-space-3);
+  border-radius: var(--owo-radius-md);
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-surface);
+}
+
+.maker-row-item > .owo-row {
+  flex-shrink: 0;
+  justify-content: flex-end;
 }
 
 .maker-row-meta {
@@ -66,32 +143,108 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1 1 200px;
+  overflow-wrap: anywhere;
+}
+
+.maker-row-meta > strong,
+.maker-row-title > strong {
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--owo-text-primary);
+}
+
+.maker-row-meta > .owo-muted {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--owo-text-secondary);
+}
+
+.maker-row-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--owo-space-2);
+}
+
+.maker-category-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--owo-space-2);
+  border-radius: var(--owo-radius-sm);
+  border: 1px solid var(--owo-border-subtle);
+  background: var(--owo-bg-panel);
+  color: var(--owo-text-secondary);
+  font-family: var(--owo-font-mono);
+  font-size: var(--owo-font-mono-min);
+  font-weight: 600;
+  line-height: 1.35;
 }
 
 .maker-empty {
-  padding: 16px;
-  border: 1px dashed var(--owo-border-subtle, #262930);
-  border-radius: var(--owo-radius-md, 6px);
-  color: var(--owo-text-muted, #8c8f96);
+  padding: var(--owo-space-4);
+  border: 1px dashed var(--owo-border-subtle);
+  border-radius: var(--owo-radius-md);
+  color: var(--owo-text-secondary);
   font-size: 13px;
+  line-height: 1.5;
 }
 
 .maker-form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--owo-space-3);
 }
 
 .maker-checkbox-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--owo-space-2);
+  padding: var(--owo-space-2) var(--owo-space-3);
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: var(--owo-radius-md);
+  background: var(--owo-bg-surface);
   font-size: 13px;
-  color: var(--owo-text-primary, #eceae4);
+  color: var(--owo-text-primary);
+  cursor: pointer;
+}
+
+.maker-checkbox-row input[type="checkbox"] {
+  accent-color: var(--owo-accent-primary);
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.maker-checkbox-row:has(input:disabled) {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .maker-approval-host {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: var(--owo-space-3);
+}
+
+.maker-approval-host:empty {
+  display: none;
+}
+
+@media (max-width: 700px) {
+  .owo-shell {
+    grid-template-rows: auto auto minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .maker-kv {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--owo-space-1);
+  }
+
+  .maker-kv-val {
+    margin-bottom: var(--owo-space-2);
+  }
 }

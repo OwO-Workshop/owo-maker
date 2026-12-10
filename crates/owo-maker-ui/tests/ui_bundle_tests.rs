@@ -120,3 +120,60 @@ fn render_index_html_injects_theme_subpath_and_loopback_token_safely() {
     assert!(render_index_html("owo_brass", Some("unknown-tab"), None).is_err());
     assert!(render_index_html("owo_brass", None, Some("not-hex!")).is_err());
 }
+
+#[test]
+fn ui_standardization_assets_have_product_badge_favicon_and_no_dark_hex_fallbacks() {
+    let html_asset = embedded_asset("/index.html");
+    assert!(html_asset.is_some());
+    if let Some(asset) = html_asset {
+        let html = String::from_utf8_lossy(asset.bytes);
+        assert!(
+            html.contains(r#"<link rel="icon" href="./icons/owo-maker.svg" type="image/svg+xml">"#),
+            "index.html must declare SVG favicon to eliminate /favicon.ico 404s"
+        );
+        assert!(
+            html.contains(r#"class="owo-product-badge""#),
+            "index.html must include canonical top-right .owo-product-badge"
+        );
+        assert!(
+            !html.contains(r#"alt="OwO Maker""#),
+            "decorative brand icon must use empty alt to avoid duplicate screen-reader announcement"
+        );
+        assert!(
+            !html.contains("maker-local-pill"),
+            "redundant static #maker-local-pill must be removed from topbar"
+        );
+    }
+
+    let css_asset = embedded_asset("/maker.css");
+    assert!(css_asset.is_some());
+    if let Some(asset) = css_asset {
+        let css = String::from_utf8_lossy(asset.bytes);
+        for forbidden in ["#8c8f96", "#eceae4", "#262930", "#121417"] {
+            assert!(
+                !css.contains(forbidden),
+                "maker.css must rely on semantic theme variables instead of hardcoded dark fallback {forbidden}"
+            );
+        }
+    }
+
+    let kit_css = embedded_asset("/ui-kit/owo-ui.css");
+    assert!(kit_css.is_some());
+    if let Some(asset) = kit_css {
+        let text = String::from_utf8_lossy(asset.bytes);
+        assert!(
+            text.contains(".owo-product-badge"),
+            "synced owo-ui.css must include UI-KIT-01 .owo-product-badge"
+        );
+    }
+
+    let kit_js = embedded_asset("/ui-kit/owo-ui.js");
+    assert!(kit_js.is_some());
+    if let Some(asset) = kit_js {
+        let text = String::from_utf8_lossy(asset.bytes);
+        assert!(
+            text.contains("mountProductBadge"),
+            "synced owo-ui.js must include UI-KIT-01 mountProductBadge"
+        );
+    }
+}

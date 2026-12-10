@@ -136,6 +136,13 @@
     return payload;
   }
 
+  function formatRunTimestamp(timestampUnix) {
+    if (typeof timestampUnix !== 'number' || !Number.isFinite(timestampUnix) || timestampUnix <= 0) {
+      return '';
+    }
+    return new Date(timestampUnix * 1000).toLocaleString();
+  }
+
   function renderMakerToml(form) {
     const rawPath = String(form.control_socket_path || '~/Library/Application Support/owo/maker/control.sock');
     const socketPath = rawPath
@@ -179,6 +186,8 @@
       configEnvelope: null,
       approvals: [],
       activeApprovalId: null,
+      isRefreshing: false,
+      isProposing: false,
       lastError: null,
     };
 
@@ -200,10 +209,10 @@
     }
 
     function updateChrome() {
+      const mode = ui && typeof ui.transport === 'function' ? ui.transport() : 'offline';
       const transportPill = doc.getElementById('maker-transport-pill');
-      if (transportPill && ui && typeof ui.transport === 'function') {
-        const mode = ui.transport();
-        transportPill.textContent = mode === 'owo-ui' ? 'owo-ui:// AF_UNIX' : mode === 'loopback' ? '127.0.0.1 loopback' : 'offline';
+      if (transportPill) {
+        transportPill.textContent = mode === 'owo-ui' ? 'AF_UNIX' : mode === 'loopback' ? 'Loopback' : 'Offline';
         transportPill.className = mode === 'offline' ? 'owo-pill owo-pill--working' : 'owo-pill owo-pill--happy';
       }
 
@@ -219,6 +228,17 @@
         approvalsBadge.className = pendingCount > 0 ? 'owo-pill owo-pill--working' : 'owo-pill owo-pill--idle';
       }
 
+      const productBadge = doc.getElementById('maker-product-badge');
+      if (productBadge) {
+        const badgeState = state.lastError
+          ? 'alert'
+          : pendingCount > 0 || state.isRefreshing || mode === 'offline'
+            ? 'working'
+            : 'happy';
+        productBadge.setAttribute('data-owo-state', badgeState);
+      }
+
+      const approvalLocked = Boolean(state.activeApprovalId);
       const navItems = doc.querySelectorAll('.owo-nav-item[data-section]');
       for (const item of navItems) {
         const active = item.getAttribute('data-section') === state.section;
@@ -229,6 +249,29 @@
           item.setAttribute('aria-current', 'page');
         } else {
           item.removeAttribute('aria-current');
+        }
+        item.disabled = approvalLocked;
+        if (approvalLocked) {
+          item.setAttribute('aria-disabled', 'true');
+        } else {
+          item.removeAttribute('aria-disabled');
+        }
+      }
+
+      const refreshBtn = doc.getElementById('maker-refresh-btn');
+      if (refreshBtn) {
+        refreshBtn.disabled = approvalLocked || state.isRefreshing;
+        if (approvalLocked) {
+          refreshBtn.setAttribute('aria-disabled', 'true');
+        } else {
+          refreshBtn.removeAttribute('aria-disabled');
+        }
+        if (state.isRefreshing) {
+          refreshBtn.setAttribute('aria-busy', 'true');
+          refreshBtn.textContent = 'Refreshing…';
+        } else {
+          refreshBtn.removeAttribute('aria-busy');
+          refreshBtn.textContent = 'Refresh';
         }
       }
     }
@@ -249,7 +292,7 @@
       const card = el('section', 'owo-card');
       const header = el('div', 'owo-card-header');
       header.appendChild(el('h2', '', 'Local Apple Silicon Toolchain Health'));
-      header.appendChild(el('span', 'owo-pill owo-pill--happy', 'ADR-0014 100% FOSS'));
+      header.appendChild(el('span', 'owo-pill owo-pill--happy', 'FOSS Local'));
       card.appendChild(header);
 
       const body = el('div', 'owo-card-body');
@@ -316,7 +359,7 @@
     function renderRuns(main) {
       const card = el('section', 'owo-card');
       const header = el('div', 'owo-card-header');
-      header.appendChild(el('h2', '', 'Recent MCAD / ECAD / DFM / Render Runs'));
+      header.appendChild(el('h2', '', 'Recent Runs'));
 
       const filterBar = el('div', 'owo-segmented');
       for (const cat of RUN_CATEGORIES) {
@@ -339,14 +382,26 @@
           : state.runs.filter((run) => run && String(run.category || '').toLowerCase() === state.runCategory);
 
       if (filtered.length === 0) {
-        body.appendChild(el('div', 'maker-empty', 'No recorded runs in this category yet.'));
+        body.appendChild(
+          el(
+            'div',
+            'maker-empty',
+            'No recorded runs yet. Run a CAD/ECAD/Blender/DFM check via owo maker or an MCP agent (owo_maker_*) to see history here.'
+          )
+        );
       } else {
         const list = el('div', 'maker-list');
         for (const run of filtered) {
           const row = el('div', 'maker-row-item');
           const meta = el('div', 'maker-row-meta');
-          meta.appendChild(el('strong', 'owo-mono', run.wire_tool || run.tool || 'owo_maker_run'));
-          const when = typeof run.timestamp_unix === 'number' && run.timestamp_unix > 0 ? ` · @${run.timestamp_unix}` : '';
+          const titleRow = el('div', 'maker-row-title');
+          titleRow.appendChild(el('strong', 'owo-mono', run.wire_tool || run.tool || 'owo_maker_run'));
+          if (state.runCategory === 'all' && run.category) {
+            titleRow.appendChild(el('span', 'maker-category-tag', String(run.category).toUpperCase()));
+          }
+          meta.appendChild(titleRow);
+          const formattedWhen = formatRunTimestamp(run.timestamp_unix);
+          const when = formattedWhen ? ` · ${formattedWhen}` : '';
           meta.appendChild(el('span', 'owo-muted', `${run.summary || `${run.category || 'run'} completed`}${when}`));
           row.appendChild(meta);
           row.appendChild(el('span', statusPillClass(run.status), run.status || 'ok'));
@@ -363,7 +418,7 @@
       const card = el('section', 'owo-card');
       const header = el('div', 'owo-card-header');
       header.appendChild(el('h2', '', 'maker.toml Settings'));
-      header.appendChild(el('span', 'owo-pill owo-pill--thinking', 'Micro-Approval Gated'));
+      header.appendChild(el('span', 'owo-pill owo-pill--thinking', 'Approval Gated'));
       card.appendChild(header);
 
       const cfg = (state.configEnvelope && state.configEnvelope.config) || {
@@ -375,6 +430,9 @@
         dfm: { enabled: true, allow_cloud_upload: false },
       };
 
+      const form = el('form');
+      form.id = 'maker-config-form';
+
       const body = el('div', 'owo-card-body');
       body.appendChild(
         el(
@@ -384,7 +442,6 @@
         )
       );
 
-      const form = el('form', 'owo-stack');
       const grid = el('div', 'maker-form-grid');
 
       function checkboxField(id, labelText, checked) {
@@ -404,12 +461,18 @@
       const metalField = checkboxField('cfg-blender-metal', 'Apple Silicon Metal GPU', cfg.blender && cfg.blender.metal_gpu !== false);
       const dfmField = checkboxField('cfg-dfm-enabled', 'Offline DFM enabled', cfg.dfm && cfg.dfm.enabled !== false);
 
+      function syncMetalAvailability() {
+        metalField.input.disabled = !blenderField.input.checked;
+      }
+      syncMetalAvailability();
+      blenderField.input.addEventListener('change', syncMetalAvailability);
+
       grid.appendChild(mcadField.label);
       grid.appendChild(ecadField.label);
       grid.appendChild(blenderField.label);
       grid.appendChild(metalField.label);
       grid.appendChild(dfmField.label);
-      form.appendChild(grid);
+      body.appendChild(grid);
 
       const sockField = el('div', 'owo-field');
       const sockLabel = el('label', 'owo-label', 'Control Socket Path (0600 AF_UNIX)');
@@ -420,7 +483,7 @@
       sockInput.value = cfg.control_socket_path || '~/Library/Application Support/owo/maker/control.sock';
       sockField.appendChild(sockLabel);
       sockField.appendChild(sockInput);
-      form.appendChild(sockField);
+      body.appendChild(sockField);
 
       const reasonField = el('div', 'owo-field');
       const reasonLabel = el('label', 'owo-label', 'Approval Summary');
@@ -431,13 +494,13 @@
       reasonInput.value = 'Update maker.toml from owo ui maker';
       reasonField.appendChild(reasonLabel);
       reasonField.appendChild(reasonInput);
-      form.appendChild(reasonField);
+      body.appendChild(reasonField);
 
-      const actions = el('div', 'owo-row');
+      const footer = el('div', 'owo-card-footer');
       const submitBtn = el('button', 'owo-btn owo-btn-primary', 'Propose maker.toml Update');
+      submitBtn.id = 'maker-config-submit';
       submitBtn.type = 'submit';
-      actions.appendChild(submitBtn);
-      form.appendChild(actions);
+      footer.appendChild(submitBtn);
 
       form.addEventListener('submit', async (event) => {
         if (event && typeof event.preventDefault === 'function') {
@@ -448,18 +511,28 @@
           mcad_enabled: mcadField.input.checked,
           ecad_enabled: ecadField.input.checked,
           blender_enabled: blenderField.input.checked,
-          blender_metal_gpu: metalField.input.checked,
+          blender_metal_gpu: blenderField.input.checked && metalField.input.checked,
           dfm_enabled: dfmField.input.checked,
         });
-        await proposeConfig(proposedToml, reasonInput.value);
+        await proposeConfig(proposedToml, reasonInput.value, submitBtn);
       });
 
-      body.appendChild(form);
-      card.appendChild(body);
+      form.appendChild(body);
+      form.appendChild(footer);
+      card.appendChild(form);
       main.appendChild(card);
     }
 
-    async function proposeConfig(tomlText, reason) {
+    async function proposeConfig(tomlText, reason, submitBtn) {
+      if (state.isProposing) {
+        return;
+      }
+      state.isProposing = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.setAttribute('aria-busy', 'true');
+        submitBtn.textContent = 'Staging…';
+      }
       try {
         const res = await ui.call('/api/svc/maker/owo_maker_config_propose', {
           toml: tomlText,
@@ -476,6 +549,13 @@
         if (ui && typeof ui.toast === 'function') {
           ui.toast(err.message || 'Failed to propose maker.toml update', 'error');
         }
+      } finally {
+        state.isProposing = false;
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.removeAttribute('aria-busy');
+          submitBtn.textContent = 'Propose maker.toml Update';
+        }
       }
     }
 
@@ -484,6 +564,10 @@
         return false;
       }
       state.activeApprovalId = card.approval_id;
+      updateChrome();
+      if (hostEl && typeof hostEl.scrollIntoView === 'function') {
+        hostEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
       const diffLines = String(card.diff_preview || '').split('\n');
       let approved = false;
       try {
@@ -498,6 +582,7 @@
         });
       } finally {
         state.activeApprovalId = null;
+        updateChrome();
       }
 
       try {
@@ -524,12 +609,13 @@
       const card = el('section', 'owo-card');
       const header = el('div', 'owo-card-header');
       header.appendChild(el('h2', '', 'Pillar 5 Micro-Approval Cards'));
-      header.appendChild(el('span', 'owo-pill owo-pill--working', 'allow_unapproved_writes = false'));
+      header.appendChild(el('span', 'owo-pill owo-pill--working', 'Approval Gated'));
       card.appendChild(header);
 
       const body = el('div', 'owo-card-body');
       const host = el('div', 'maker-approval-host');
       host.id = 'maker-approval-host';
+      body.appendChild(host);
 
       if (state.approvals.length === 0) {
         body.appendChild(el('div', 'maker-empty', 'No staged Micro-Approval Cards.'));
@@ -558,7 +644,6 @@
         body.appendChild(list);
       }
 
-      body.appendChild(host);
       card.appendChild(body);
       main.appendChild(card);
     }
@@ -574,7 +659,9 @@
       if (state.lastError) {
         const errCard = el('section', 'owo-card');
         const errBody = el('div', 'owo-card-body');
-        errBody.appendChild(el('span', 'owo-pill owo-pill--alert', 'Service RPC Offline'));
+        const errRow = el('div', 'owo-row');
+        errRow.appendChild(el('span', 'owo-pill owo-pill--alert', 'Service RPC Offline'));
+        errBody.appendChild(errRow);
         errBody.appendChild(el('p', '', state.lastError));
         errCard.appendChild(errBody);
         main.appendChild(errCard);
@@ -597,12 +684,17 @@
     }
 
     async function refresh() {
+      if (state.isRefreshing) {
+        return;
+      }
       if (!ui || typeof ui.call !== 'function') {
         state.lastError = 'OwOUI runtime helper is unavailable.';
         render();
         return;
       }
+      state.isRefreshing = true;
       state.lastError = null;
+      updateChrome();
       try {
         const [statusRes, runsRes, configRes, approvalsRes] = await Promise.all([
           ui.call('/api/svc/maker/owo_maker_status', {}),
@@ -618,6 +710,9 @@
         state.approvals = Array.isArray(approvalsPayload.approvals) ? approvalsPayload.approvals : [];
       } catch (err) {
         state.lastError = err && err.message ? err.message : 'Unable to reach owo-maker Service RPC';
+      } finally {
+        state.isRefreshing = false;
+        updateChrome();
       }
       if (!state.activeApprovalId) {
         render();
@@ -704,6 +799,7 @@
 
   const api = Object.freeze({
     VALID_SECTIONS,
+    formatRunTimestamp,
     hydrateFragmentToken,
     parseToolPayload,
     renderMakerToml,

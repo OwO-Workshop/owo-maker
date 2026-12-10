@@ -2,12 +2,17 @@
 //!
 //! All types strictly mirror `protocols/owo-ctl/v1/schemas/*.schema.json`.
 
+use std::collections::BTreeMap;
+
 use serde::de::{self, Deserializer};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::error::{CtlError, ErrorObject, is_valid_approval_id};
+use crate::error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
+use crate::version::{
+    ProtocolCompat, ProtocolTransport, ProtocolVersion, is_valid_semver_or_legacy,
+};
 use crate::{
     MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_STATE_PAYLOAD_BYTES, MAX_SUN_PATH_BYTES,
     PROTOCOL_NAME,
@@ -472,7 +477,6 @@ pub enum PeerRole {
 
 /// Client identity metadata carried in `hello` params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ClientIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_id: Option<String>,
@@ -483,11 +487,12 @@ pub struct ClientIdentity {
 
 /// Mandatory frame #1 `hello` request params (`hello.schema.json#/$defs/helloParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HelloParams {
     pub protocol: String,
-    pub protocol_version: u32,
-    pub min_version: u32,
+    pub protocol_version: ProtocolVersion,
+    pub min_protocol_version: ProtocolVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_version: Option<String>,
     #[serde(default = "default_max_frame_bytes")]
     pub max_frame_bytes: u32,
     pub role: PeerRole,
@@ -499,7 +504,7 @@ pub struct HelloParams {
 /// Alias matching the issue/spec short name `Hello`.
 pub type Hello = HelloParams;
 
-const fn default_max_frame_bytes() -> u32 {
+pub(crate) const fn default_max_frame_bytes() -> u32 {
     MAX_FRAME_BYTES as u32
 }
 
@@ -512,14 +517,16 @@ impl HelloParams {
                 self.protocol
             )));
         }
-        if self.protocol_version < 1 || self.min_version < 1 {
+        if self.min_protocol_version > self.protocol_version {
             return Err(CtlError::InvalidParams(
-                "protocol_version and min_version must be >= 1".into(),
+                "min_protocol_version must be <= protocol_version".into(),
             ));
         }
-        if self.min_version > self.protocol_version {
+        if let Some(ref sv) = self.spec_version
+            && (sv.is_empty() || sv.len() > 64)
+        {
             return Err(CtlError::InvalidParams(
-                "min_version must be <= protocol_version".into(),
+                "spec_version length must be 1..=64".into(),
             ));
         }
         if self.max_frame_bytes < MIN_NEGOTIATED_FRAME_BYTES
@@ -561,7 +568,6 @@ impl HelloParams {
 
 /// Authoritative daemon state snapshot returned inside `hello` responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HelloSnapshot {
     pub theme_preset: ThemePreset,
     pub config_rev: u64,
@@ -569,10 +575,13 @@ pub struct HelloSnapshot {
 
 /// `hello` response result (`hello.schema.json#/$defs/helloResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HelloResult {
     pub protocol: String,
-    pub negotiated_version: u32,
+    pub negotiated_protocol_version: ProtocolVersion,
+    pub server_protocol_version: ProtocolVersion,
+    pub server_min_protocol_version: ProtocolVersion,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_compat: Option<ProtocolCompat>,
     pub daemon_version: String,
     pub session_id: String,
     pub max_frame_bytes: u32,
@@ -591,10 +600,21 @@ impl HelloResult {
                 self.protocol
             )));
         }
-        if self.negotiated_version != 1 {
+        if self.server_min_protocol_version > self.server_protocol_version {
+            return Err(CtlError::InvalidParams(
+                "server_min_protocol_version must be <= server_protocol_version".into(),
+            ));
+        }
+        if self.negotiated_protocol_version.major != self.server_protocol_version.major
+            || self.negotiated_protocol_version < self.server_min_protocol_version
+            || self.negotiated_protocol_version > self.server_protocol_version
+        {
             return Err(CtlError::InvalidParams(format!(
-                "helloResult.negotiated_version must be 1, got {}",
-                self.negotiated_version
+                "negotiated_protocol_version {} outside server range {}..={} (major {})",
+                self.negotiated_protocol_version,
+                self.server_min_protocol_version,
+                self.server_protocol_version,
+                self.server_protocol_version.major
             )));
         }
         if self.daemon_version.is_empty() || self.daemon_version.len() > 64 {
@@ -656,19 +676,35 @@ pub enum RiskTier {
 
 /// Specification of a single command in a product's `AbilityManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CommandSpec {
     pub name: String,
     pub description: String,
     pub input_schema: Map<String, Value>,
     pub output_schema: Map<String, Value>,
     pub risk_tier: RiskTier,
+    /// Advisory UI metadata indicating a mutating or high-impact command.
+    /// Does NOT block execution or override `~/.config/owo/mcp-policy.toml` (which defaults to `allow`).
     pub requires_approval: bool,
+    /// True when the command returns a `job_id` immediately and streams `<service_id>.job.progress`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub async_job: bool,
+    /// True when repeated invocations with identical arguments produce the same effect.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub idempotent: bool,
+    /// True when the command is scheduled for removal in a future major release.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deprecated: bool,
+    /// Optional SemVer version in which this command was introduced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_version: Option<String>,
+}
+
+const fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Specification of an event topic in a product's `AbilityManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct EventSpec {
     pub topic: String,
     pub description: String,
@@ -678,18 +714,18 @@ pub struct EventSpec {
 
 /// Specification of a UI surface in a product's `AbilityManifest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SurfaceSpec {
     pub surface: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub title: String,
     pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_params: Vec<String>,
 }
 
 /// Live Ability Manifest advertised by each OwO product (`abilities.schema.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AbilityManifest {
     pub commands: Vec<CommandSpec>,
     pub events: Vec<EventSpec>,
@@ -725,6 +761,14 @@ impl AbilityManifest {
             if desc_len == 0 || desc_len > 512 {
                 return Err(CtlError::InvalidParams(format!(
                     "command '{}' description length {desc_len} outside 1..=512",
+                    cmd.name
+                )));
+            }
+            if let Some(ref since) = cmd.since_version
+                && since.parse::<ProtocolVersion>().is_err()
+            {
+                return Err(CtlError::InvalidParams(format!(
+                    "command '{}' has invalid since_version '{since}'",
                     cmd.name
                 )));
             }
@@ -772,6 +816,20 @@ impl AbilityManifest {
                     surf.surface
                 )));
             }
+            if surf.route_params.len() > 32 {
+                return Err(CtlError::InvalidParams(format!(
+                    "surface '{}' route_params exceeds maxItems 32",
+                    surf.surface
+                )));
+            }
+            for param in &surf.route_params {
+                if !is_lower_ident(param) || param.len() > 32 {
+                    return Err(CtlError::InvalidParams(format!(
+                        "surface '{}' has invalid route_param '{param}'",
+                        surf.surface
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -779,7 +837,6 @@ impl AbilityManifest {
 
 /// Product `register` request params (`hello.schema.json#/$defs/registerParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegisterParams {
     pub service_id: String,
     pub version: String,
@@ -818,7 +875,6 @@ impl RegisterParams {
 
 /// Product `register` response result (`hello.schema.json#/$defs/registerResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RegisterResult {
     pub registered: bool,
     pub service_id: String,
@@ -854,13 +910,20 @@ impl AbilitiesGetParams {
 
 /// Single product record inside `abilities.get` responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProductAbilitiesRecord {
     pub service_id: String,
     pub version: String,
     pub online: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<ProtocolTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_compat: Option<ProtocolCompat>,
     pub capabilities: Vec<String>,
     pub abilities: AbilityManifest,
 }
@@ -887,6 +950,22 @@ impl ProductAbilitiesRecord {
                 self.service_id
             )));
         }
+        if let Some(ref pv) = self.protocol_version
+            && !is_valid_semver_or_legacy(pv)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "product '{}' invalid protocol_version '{pv}'",
+                self.service_id
+            )));
+        }
+        if let Some(ref npv) = self.negotiated_protocol_version
+            && !is_valid_semver_or_legacy(npv)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "product '{}' invalid negotiated_protocol_version '{npv}'",
+                self.service_id
+            )));
+        }
         if self.capabilities.len() > 64 {
             return Err(CtlError::InvalidParams(format!(
                 "product '{}' capabilities exceeds maxItems 64",
@@ -899,7 +978,6 @@ impl ProductAbilitiesRecord {
 
 /// `abilities.get` response result (`abilities.schema.json#/$defs/abilitiesGetResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AbilitiesGetResult {
     pub products: Vec<ProductAbilitiesRecord>,
 }
@@ -1018,7 +1096,6 @@ pub enum FleetHealthStatus {
 
 /// Subsystem health detail inside `health.report` and `health.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SubsystemHealth {
     pub name: String,
     pub status: ServiceHealthStatus,
@@ -1028,7 +1105,6 @@ pub struct SubsystemHealth {
 
 /// Last error record inside `health.report` and `health.get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct LastError {
     pub code: String,
     pub message: String,
@@ -1037,7 +1113,6 @@ pub struct LastError {
 
 /// `health.report` notification params (`health.schema.json#/$defs/healthReportParams`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HealthReportParams {
     pub service_id: String,
     pub status: ServiceHealthStatus,
@@ -1099,11 +1174,18 @@ impl HealthGetParams {
 
 /// Per-service entry in `health.get` responses (`health.schema.json#/$defs/fleetHealthEntry`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FleetHealthEntry {
     pub service_id: String,
     pub status: FleetHealthStatus,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiated_protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<ProtocolTransport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_compat: Option<ProtocolCompat>,
     pub uptime_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_age_ms: Option<u64>,
@@ -1116,10 +1198,15 @@ pub struct FleetHealthEntry {
 
 /// `health.get` response result (`health.schema.json#/$defs/healthGetResult`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HealthGetResult {
     pub daemon_status: ServiceHealthStatus,
     pub daemon_uptime_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_protocol_version: Option<ProtocolVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_min_protocol_version: Option<ProtocolVersion>,
     pub services: Vec<FleetHealthEntry>,
 }
 
@@ -2183,6 +2270,998 @@ impl StateDeltaParams {
         }
         if let Some(ref payload) = self.payload {
             validate_payload_size(payload, MAX_STATE_PAYLOAD_BYTES)?;
+        }
+        Ok(())
+    }
+}
+
+
+/// Validates an opaque job or artifact identifier (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+#[must_use]
+pub fn is_valid_job_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Validates an opaque `ArtifactRef.artifact_id` (`^[a-z0-9][a-z0-9_-]{0,63}$`).
+#[must_use]
+pub fn is_valid_artifact_id(s: &str) -> bool {
+    is_valid_job_id(s)
+}
+
+/// Validates a normalized MIME type (`^[a-z0-9!#$&^_.+-]{1,64}/[a-z0-9!#$&^_.+-]{1,64}$`).
+#[must_use]
+pub fn is_valid_mime_type(s: &str) -> bool {
+    let Some((major, minor)) = s.split_once('/') else {
+        return false;
+    };
+    if minor.contains('/') {
+        return false;
+    }
+    let valid_part = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 64
+            && p.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-')
+            })
+    };
+    valid_part(major) && valid_part(minor)
+}
+
+/// Validates an `ArtifactRef.path`: non-empty, `2..=1024` bytes, absolute (`/`-prefixed,
+/// never bare `"/"`), zero NUL/control/DEL bytes, and zero `..` path traversal segments.
+pub fn validate_artifact_path(path: &str) -> Result<(), CtlError> {
+    if path.len() < 2 || path.len() > 1024 {
+        return Err(CtlError::InvalidParams(
+            "artifact_ref.path length must be 2..=1024 bytes".into(),
+        ));
+    }
+    if !path.starts_with('/') {
+        return Err(CtlError::InvalidParams(format!(
+            "artifact_ref.path '{path}' must be an absolute path"
+        )));
+    }
+    if path.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(CtlError::InvalidParams(
+            "artifact_ref.path must not contain NUL or control bytes".into(),
+        ));
+    }
+    if path.split('/').any(|seg| seg == "..") {
+        return Err(CtlError::InvalidParams(format!(
+            "artifact_ref.path '{path}' must not contain '..' traversal segments"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates a reserved `<service_id>.job.progress` notification method/topic
+/// (must also satisfy `is_valid_event_topic` / `Envelope::Notify` method grammar).
+#[must_use]
+pub fn is_valid_job_progress_topic(s: &str) -> bool {
+    is_valid_event_topic(s) && s.ends_with(".job.progress")
+}
+
+/// Enforces `approval.status` / `approval.cancel` peer-scoping (`audit_token_hash`).
+///
+/// Uses constant-time byte comparison on lowercase 64-hex hashes and fails closed with
+/// `ErrorCode::PolicyDenied` on mismatch or malformed hashes.
+pub fn verify_approval_peer_scope(
+    owner_audit_token_hash: &str,
+    caller_audit_token_hash: &str,
+) -> Result<(), CtlError> {
+    if !is_valid_sha256_hex(owner_audit_token_hash)
+        || !is_valid_sha256_hex(caller_audit_token_hash)
+    {
+        return Err(CtlError::Remote(ErrorObject::new(
+            ErrorCode::PolicyDenied,
+            "approval peer scope denied: invalid audit_token_hash",
+        )));
+    }
+    let mut diff = 0u8;
+    for (a, b) in owner_audit_token_hash
+        .bytes()
+        .zip(caller_audit_token_hash.bytes())
+    {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(CtlError::Remote(ErrorObject::new(
+            ErrorCode::PolicyDenied,
+            "approval peer scope denied: caller audit_token_hash does not match originating peer",
+        )));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// G5: ArtifactRef (`artifact.schema.json#/$defs/artifactRef`)
+// ---------------------------------------------------------------------------
+
+/// Typed control-plane metadata handle pointing to a local `0600`/`0700` artifact file
+/// (`artifact.schema.json#/$defs/artifactRef`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactRef {
+    pub artifact_id: String,
+    pub path: String,
+    pub mime_type: String,
+    pub byte_len: u64,
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+}
+
+impl ArtifactRef {
+    /// Validates `ArtifactRef` invariants (non-empty absolute path without `..`, valid sha256 hex,
+    /// valid artifact_id and mime_type).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_artifact_id(&self.artifact_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid artifact_id '{}'",
+                self.artifact_id
+            )));
+        }
+        validate_artifact_path(&self.path)?;
+        if !is_valid_mime_type(&self.mime_type) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid mime_type '{}'",
+                self.mime_type
+            )));
+        }
+        if !is_valid_sha256_hex(&self.sha256) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid artifact sha256 '{}'",
+                self.sha256
+            )));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G1: config.set & config.validate (`theme-config.schema.json`)
+// ---------------------------------------------------------------------------
+
+/// `config.set` request params (`theme-config.schema.json#/$defs/configSetParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSetParams {
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_token: Option<String>,
+}
+
+/// Alias matching the spec short name `ConfigSet`.
+pub type ConfigSet = ConfigSetParams;
+
+impl ConfigSetParams {
+    /// Validates `config.set` params: valid `file`, mutually exclusive `patch` vs `config`,
+    /// and valid optional `approval_token`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_config_file(&self.file) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid config file '{}'",
+                self.file
+            )));
+        }
+        match (&self.patch, &self.config) {
+            (Some(_), Some(_)) => {
+                return Err(CtlError::InvalidParams(
+                    "config.set must not supply both 'patch' and 'config'".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(CtlError::InvalidParams(
+                    "config.set requires exactly one of 'patch' or 'config'".into(),
+                ));
+            }
+            _ => {}
+        }
+        if let Some(ref token) = self.approval_token
+            && !is_valid_approval_id(token)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid approval_token '{token}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `config.set` response result (`theme-config.schema.json#/$defs/configSetResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigSetResult {
+    pub file: String,
+    pub generation: u64,
+    pub blake3: String,
+    pub changed_keys: Vec<String>,
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notified_services: Vec<String>,
+}
+
+impl ConfigSetResult {
+    /// Validates `config.set` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_config_file(&self.file) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid config file '{}'",
+                self.file
+            )));
+        }
+        if !is_valid_blake3_hex(&self.blake3) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid blake3 '{}'",
+                self.blake3
+            )));
+        }
+        if self.changed_keys.len() > 128 {
+            return Err(CtlError::InvalidParams(
+                "changed_keys exceeds maxItems 128".into(),
+            ));
+        }
+        for key in &self.changed_keys {
+            if key.is_empty() || key.len() > 128 {
+                return Err(CtlError::InvalidParams(format!(
+                    "changed_key '{key}' length outside 1..=128"
+                )));
+            }
+        }
+        if self.notified_services.len() > 64 {
+            return Err(CtlError::InvalidParams(
+                "notified_services exceeds maxItems 64".into(),
+            ));
+        }
+        for svc in &self.notified_services {
+            if !is_valid_service_id(svc) {
+                return Err(CtlError::InvalidParams(format!(
+                    "invalid notified service_id '{svc}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `config.validate` request params (`theme-config.schema.json#/$defs/configValidateParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigValidateParams {
+    pub file: String,
+    pub config: Map<String, Value>,
+}
+
+/// Alias matching the spec short name `ConfigValidate`.
+pub type ConfigValidate = ConfigValidateParams;
+
+impl ConfigValidateParams {
+    /// Validates `config.validate` params.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_config_file(&self.file) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid config file '{}'",
+                self.file
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Single validation issue returned in `config.validate` results.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigValidationIssue {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// `config.validate` response result (`theme-config.schema.json#/$defs/configValidateResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigValidateResult {
+    pub file: String,
+    pub valid: bool,
+    pub errors: Vec<ConfigValidationIssue>,
+}
+
+impl ConfigValidateResult {
+    /// Validates `config.validate` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_config_file(&self.file) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid config file '{}'",
+                self.file
+            )));
+        }
+        if self.errors.len() > 128 {
+            return Err(CtlError::InvalidParams(
+                "config.validate errors exceeds maxItems 128".into(),
+            ));
+        }
+        for issue in &self.errors {
+            if issue.path.is_empty() || issue.path.len() > 256 {
+                return Err(CtlError::InvalidParams(
+                    "validation issue path length outside 1..=256".into(),
+                ));
+            }
+            if issue.code.is_empty() || issue.code.len() > 64 {
+                return Err(CtlError::InvalidParams(
+                    "validation issue code length outside 1..=64".into(),
+                ));
+            }
+            if issue.message.is_empty() || issue.message.len() > 512 {
+                return Err(CtlError::InvalidParams(
+                    "validation issue message length outside 1..=512".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G2: Async Jobs & Cancellation (`job.schema.json`)
+// ---------------------------------------------------------------------------
+
+/// Canonical lifecycle state of an async job (`job.schema.json#/$defs/jobState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum JobState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// `job.status` request params (`job.schema.json#/$defs/jobStatusParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobStatusParams {
+    pub service_id: String,
+    pub job_id: String,
+}
+
+/// Alias matching the spec short name `JobStatus`.
+pub type JobStatus = JobStatusParams;
+
+impl JobStatusParams {
+    /// Validates `job.status` params.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        if !is_valid_job_id(&self.job_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid job_id '{}'",
+                self.job_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `job.status` response result (`job.schema.json#/$defs/jobStatusResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobStatusResult {
+    pub service_id: String,
+    pub job_id: String,
+    pub state: JobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_unix_ms: Option<u64>,
+}
+
+fn validate_job_progress_fields(
+    job_id: &str,
+    progress_pct: Option<u8>,
+    detail: Option<&str>,
+    result_ref: Option<&ArtifactRef>,
+    error: Option<&ErrorObject>,
+) -> Result<(), CtlError> {
+    if !is_valid_job_id(job_id) {
+        return Err(CtlError::InvalidParams(format!("invalid job_id '{job_id}'")));
+    }
+    if let Some(pct) = progress_pct
+        && pct > 100
+    {
+        return Err(CtlError::InvalidParams(format!(
+            "progress_pct {pct} exceeds 100"
+        )));
+    }
+    if let Some(detail) = detail {
+        let len = detail.chars().count();
+        if len == 0 || len > 512 {
+            return Err(CtlError::InvalidParams(format!(
+                "job detail length {len} outside 1..=512"
+            )));
+        }
+    }
+    if let Some(artifact) = result_ref {
+        artifact.validate()?;
+    }
+    if let Some(err) = error {
+        err.validate()?;
+    }
+    Ok(())
+}
+
+impl JobStatusResult {
+    /// Validates `job.status` result fields including `progress_pct <= 100` and `ArtifactRef`.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        validate_job_progress_fields(
+            &self.job_id,
+            self.progress_pct,
+            self.detail.as_deref(),
+            self.result_ref.as_ref(),
+            self.error.as_ref(),
+        )
+    }
+}
+
+/// `job.cancel` request params (`job.schema.json#/$defs/jobCancelParams`).
+pub type JobCancelParams = JobStatusParams;
+
+/// Alias matching the spec short name `JobCancel`.
+pub type JobCancel = JobCancelParams;
+
+/// `job.cancel` response result (`job.schema.json#/$defs/jobCancelResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobCancelResult {
+    pub service_id: String,
+    pub job_id: String,
+    pub cancelled: bool,
+    pub state: JobState,
+}
+
+impl JobCancelResult {
+    /// Validates `job.cancel` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        if !is_valid_job_id(&self.job_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid job_id '{}'",
+                self.job_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `<service_id>.job.progress` notification params (`job.schema.json#/$defs/jobProgressParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobProgressParams {
+    pub job_id: String,
+    pub state: JobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_ref: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ErrorObject>,
+}
+
+/// Alias matching the spec short name `JobProgress`.
+pub type JobProgress = JobProgressParams;
+
+impl JobProgressParams {
+    /// Validates `<service_id>.job.progress` notification params (`progress_pct <= 100`, `ArtifactRef`).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        validate_job_progress_fields(
+            &self.job_id,
+            self.progress_pct,
+            self.detail.as_deref(),
+            self.result_ref.as_ref(),
+            self.error.as_ref(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G3: UI Deep-Link & Active Surface (`ui.schema.json`)
+// ---------------------------------------------------------------------------
+
+/// Rendering mode of an active or opened UI surface (`ui.schema.json#/$defs/uiMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum UiMode {
+    MuxWebview,
+    LoopbackBrowser,
+    Standalone,
+}
+
+fn validate_ui_query(query: &BTreeMap<String, String>) -> Result<(), CtlError> {
+    if query.len() > 32 {
+        return Err(CtlError::InvalidParams(
+            "ui query map exceeds 32 entries".into(),
+        ));
+    }
+    for (k, v) in query {
+        if k.is_empty() || k.len() > 64 {
+            return Err(CtlError::InvalidParams(format!(
+                "ui query key '{k}' length outside 1..=64"
+            )));
+        }
+        if v.len() > 256 {
+            return Err(CtlError::InvalidParams(format!(
+                "ui query value for '{k}' exceeds 256 bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `ui.open` request params (`ui.schema.json#/$defs/uiOpenParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiOpenParams {
+    pub surface: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<BTreeMap<String, String>>,
+}
+
+/// Alias matching the spec short name `UiOpen`.
+pub type UiOpen = UiOpenParams;
+
+impl UiOpenParams {
+    /// Validates `ui.open` params.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_surface_id(&self.surface) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid surface id '{}'",
+                self.surface
+            )));
+        }
+        if let Some(ref path) = self.path
+            && !is_valid_surface_path(path)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid surface path '{path}'"
+            )));
+        }
+        if let Some(ref query) = self.query {
+            validate_ui_query(query)?;
+        }
+        Ok(())
+    }
+}
+
+/// `ui.open` response result (`ui.schema.json#/$defs/uiOpenResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiOpenResult {
+    pub opened: bool,
+    pub surface: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<BTreeMap<String, String>>,
+    pub mode: UiMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl UiOpenResult {
+    /// Validates `ui.open` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_surface_id(&self.surface) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid surface id '{}'",
+                self.surface
+            )));
+        }
+        if let Some(ref path) = self.path
+            && !is_valid_surface_path(path)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid surface path '{path}'"
+            )));
+        }
+        if let Some(ref query) = self.query {
+            validate_ui_query(query)?;
+        }
+        if let Some(ref url) = self.url
+            && (url.is_empty() || url.len() > 512)
+        {
+            return Err(CtlError::InvalidParams(
+                "ui.open url length outside 1..=512".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `ui.active_surface` request params (`ui.schema.json#/$defs/uiActiveSurfaceParams`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiActiveSurfaceParams {}
+
+/// Alias matching the spec short name `UiActiveSurface`.
+pub type UiActiveSurface = UiActiveSurfaceParams;
+
+/// `ui.active_surface` response result (`ui.schema.json#/$defs/uiActiveSurfaceResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiActiveSurfaceResult {
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<UiMode>,
+}
+
+impl UiActiveSurfaceResult {
+    /// Validates `ui.active_surface` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if self.active && (self.surface.is_none() || self.mode.is_none()) {
+            return Err(CtlError::InvalidParams(
+                "ui.active_surface with active=true requires surface and mode".into(),
+            ));
+        }
+        if let Some(ref surface) = self.surface
+            && !is_valid_surface_id(surface)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid surface id '{surface}'"
+            )));
+        }
+        if let Some(ref path) = self.path
+            && !is_valid_surface_path(path)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid surface path '{path}'"
+            )));
+        }
+        if let Some(ref query) = self.query {
+            validate_ui_query(query)?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G4: Component Lifecycle (`component.schema.json`)
+// ---------------------------------------------------------------------------
+
+/// Observed runtime lifecycle state of a component (`component.schema.json#/$defs/componentState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ComponentState {
+    Running,
+    Stopped,
+    Starting,
+    Stopping,
+    Failed,
+    NotInstalled,
+}
+
+/// Discovered component record (`component.schema.json#/$defs/componentInfo`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentInfo {
+    pub service_id: String,
+    pub display_name: String,
+    pub state: ComponentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub cold_start_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_path: Option<String>,
+}
+
+impl ComponentInfo {
+    /// Validates a component info record.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        let name_len = self.display_name.chars().count();
+        if name_len == 0 || name_len > 64 {
+            return Err(CtlError::InvalidParams(format!(
+                "display_name length {name_len} outside 1..=64"
+            )));
+        }
+        if let Some(ref version) = self.version {
+            let ver_len = version.chars().count();
+            if ver_len == 0 || ver_len > 64 {
+                return Err(CtlError::InvalidParams(format!(
+                    "component version length {ver_len} outside 1..=64"
+                )));
+            }
+        }
+        if let Some(pid) = self.pid
+            && pid == 0
+        {
+            return Err(CtlError::InvalidParams("component pid must be >= 1".into()));
+        }
+        if let Some(ref mp) = self.manifest_path
+            && (mp.is_empty() || mp.len() > 512)
+        {
+            return Err(CtlError::InvalidParams(
+                "manifest_path length outside 1..=512".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `component.list` request params (`component.schema.json#/$defs/componentListParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentListParams {
+    #[serde(default = "default_true")]
+    pub include_stopped: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for ComponentListParams {
+    fn default() -> Self {
+        Self {
+            include_stopped: true,
+        }
+    }
+}
+
+/// Alias matching the spec short name `ComponentList`.
+pub type ComponentList = ComponentListParams;
+
+/// `component.list` response result (`component.schema.json#/$defs/componentListResult`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentListResult {
+    pub components: Vec<ComponentInfo>,
+}
+
+impl ComponentListResult {
+    /// Validates `component.list` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if self.components.len() > 64 {
+            return Err(CtlError::InvalidParams(
+                "components exceeds maxItems 64".into(),
+            ));
+        }
+        for comp in &self.components {
+            comp.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Shared request params for `component.start`, `component.stop`, and `component.restart`
+/// (`component.schema.json#/$defs/componentActionParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentActionParams {
+    pub service_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_token: Option<String>,
+}
+
+/// Method-specific aliases for `ComponentActionParams`.
+pub type ComponentStartParams = ComponentActionParams;
+pub type ComponentStopParams = ComponentActionParams;
+pub type ComponentRestartParams = ComponentActionParams;
+
+impl ComponentActionParams {
+    /// Validates `component.{start,stop,restart}` params.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        if let Some(timeout) = self.timeout_ms
+            && !(500..=60_000).contains(&timeout)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "component action timeout_ms {timeout} outside 500..=60000"
+            )));
+        }
+        if let Some(ref token) = self.approval_token
+            && !is_valid_approval_id(token)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid approval_token '{token}'"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Response result for `component.start`, `component.stop`, and `component.restart`
+/// (`component.schema.json#/$defs/componentActionResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentActionResult {
+    pub service_id: String,
+    pub state: ComponentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_state: Option<ComponentState>,
+}
+
+impl ComponentActionResult {
+    /// Validates `component.{start,stop,restart}` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_service_id(&self.service_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid service_id '{}'",
+                self.service_id
+            )));
+        }
+        if let Some(pid) = self.pid
+            && pid == 0
+        {
+            return Err(CtlError::InvalidParams("component pid must be >= 1".into()));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G6: Approval Lifecycle Introspection (`approval.schema.json`)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle state of a staged Pillar 5 Micro-Approval Card (`approval.schema.json#/$defs/approvalState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ApprovalState {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    Cancelled,
+}
+
+/// `approval.status` request params (`approval.schema.json#/$defs/approvalStatusParams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalStatusParams {
+    pub approval_id: String,
+}
+
+/// Alias matching the spec short name `ApprovalStatus`.
+pub type ApprovalStatus = ApprovalStatusParams;
+
+impl ApprovalStatusParams {
+    /// Validates `approval.status` params.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_approval_id(&self.approval_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid approval_id '{}'",
+                self.approval_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `approval.status` response result (`approval.schema.json#/$defs/approvalStatusResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalStatusResult {
+    pub approval_id: String,
+    pub state: ApprovalState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_token: Option<String>,
+}
+
+impl ApprovalStatusResult {
+    /// Validates `approval.status` result fields (including that `approval_token` is only
+    /// populated when `state == ApprovalState::Approved`).
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_approval_id(&self.approval_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid approval_id '{}'",
+                self.approval_id
+            )));
+        }
+        if let Some(ref cmd) = self.command
+            && !is_valid_command_name(cmd)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid command name '{cmd}'"
+            )));
+        }
+        if let Some(ref token) = self.approval_token {
+            if self.state != ApprovalState::Approved {
+                return Err(CtlError::InvalidParams(
+                    "approval_token may only be present when state == 'approved'".into(),
+                ));
+            }
+            if !is_valid_approval_id(token) {
+                return Err(CtlError::InvalidParams(format!(
+                    "invalid approval_token '{token}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `approval.cancel` request params (`approval.schema.json#/$defs/approvalCancelParams`).
+pub type ApprovalCancelParams = ApprovalStatusParams;
+
+/// Alias matching the spec short name `ApprovalCancel`.
+pub type ApprovalCancel = ApprovalCancelParams;
+
+/// `approval.cancel` response result (`approval.schema.json#/$defs/approvalCancelResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalCancelResult {
+    pub approval_id: String,
+    pub cancelled: bool,
+    pub state: ApprovalState,
+}
+
+impl ApprovalCancelResult {
+    /// Validates `approval.cancel` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !is_valid_approval_id(&self.approval_id) {
+            return Err(CtlError::InvalidParams(format!(
+                "invalid approval_id '{}'",
+                self.approval_id
+            )));
         }
         Ok(())
     }

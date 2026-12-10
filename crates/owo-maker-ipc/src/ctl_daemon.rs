@@ -119,6 +119,10 @@ pub fn build_maker_ability_manifest() -> AbilityManifest {
             output_schema: command_output_schema(cmd_name),
             risk_tier,
             requires_approval,
+            async_job: false,
+            idempotent: false,
+            deprecated: false,
+            since_version: None,
         });
     }
 
@@ -137,18 +141,21 @@ pub fn build_maker_ability_manifest() -> AbilityManifest {
             title: "OwO Maker".to_owned(),
             description: "Local Apple Silicon MCAD, ECAD, Blender, and offline DFM workbench."
                 .to_owned(),
+            route_params: Vec::new(),
         },
         SurfaceSpec {
             surface: "maker".to_owned(),
             path: Some("health".to_owned()),
             title: "Toolchain Health".to_owned(),
             description: "Offline toolchain doctor status and daemon readiness.".to_owned(),
+            route_params: Vec::new(),
         },
         SurfaceSpec {
             surface: "maker".to_owned(),
             path: Some("runs".to_owned()),
             title: "Recent Runs".to_owned(),
             description: "Recent local MCAD, ECAD, DFM, and Blender render runs.".to_owned(),
+            route_params: Vec::new(),
         },
         SurfaceSpec {
             surface: "maker".to_owned(),
@@ -156,6 +163,7 @@ pub fn build_maker_ability_manifest() -> AbilityManifest {
             title: "Maker Config".to_owned(),
             description: "Validated local ~/.config/owo/maker.toml viewer and proposal staging."
                 .to_owned(),
+            route_params: Vec::new(),
         },
         SurfaceSpec {
             surface: "maker".to_owned(),
@@ -163,6 +171,7 @@ pub fn build_maker_ability_manifest() -> AbilityManifest {
             title: "Approvals".to_owned(),
             description: "Pillar 5 Micro-Approval Cards awaiting human 1-click confirmation."
                 .to_owned(),
+            route_params: Vec::new(),
         },
     ];
 
@@ -919,7 +928,8 @@ where
     let hello = HelloParams {
         protocol: PROTOCOL_NAME.to_owned(),
         protocol_version: PROTOCOL_VERSION,
-        min_version: PROTOCOL_VERSION,
+        min_protocol_version: PROTOCOL_VERSION,
+        spec_version: None,
         max_frame_bytes: MAX_FRAME_BYTES as u32,
         role: PeerRole::Product,
         client: ClientIdentity {
