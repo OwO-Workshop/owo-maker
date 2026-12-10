@@ -20,6 +20,9 @@ use crate::transport::connect_verified;
 /// OwO Service RPC protocol version.
 pub const SERVICE_RPC_VERSION: u32 = 1;
 
+/// SemVer 2.0.0 representation of the OwO Service RPC protocol version.
+pub const SERVICE_RPC_SEMVER: &str = "1.0.0";
+
 /// JSON-RPC 2.0 request envelope used over `AF_UNIX` Service RPC v1 sockets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -170,6 +173,9 @@ pub struct ServiceDescribeResult {
     pub version: String,
     /// Service RPC protocol version (`1`).
     pub protocol_version: u32,
+    /// Optional SemVer 2.0.0 representation of the Service RPC protocol version (`"1.0.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_semver: Option<String>,
     /// Advertised tools permitted under the active `mcp-policy.toml`.
     pub tools: Vec<ServiceToolDef>,
 }

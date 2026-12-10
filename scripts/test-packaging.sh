@@ -261,6 +261,10 @@ bad_traversal = dict(manifest, binary_path="../libexec/owo-maker")
 assert validate(schema, schema, bad_traversal), "validator must reject '..' in binary_path"
 bad_extra = dict(manifest, unexpected_key="nope")
 assert validate(schema, schema, bad_extra), "validator must reject unknown properties"
+bad_semver_leading_zero = dict(manifest, protocol_version="02.0.0")
+assert validate(schema, schema, bad_semver_leading_zero), "validator must reject leading-zero protocol_version"
+bad_semver_prerelease = dict(manifest, min_protocol_version="2.0.0-alpha")
+assert validate(schema, schema, bad_semver_prerelease), "validator must reject pre-release min_protocol_version"
 
 errs = validate(schema, schema, manifest)
 if errs:
@@ -268,6 +272,8 @@ if errs:
 
 # Canonical Maker identity & purge metadata invariants.
 assert manifest["schema_version"] == 1
+assert manifest["protocol_version"] == "2.0.0"
+assert manifest["min_protocol_version"] == "2.0.0"
 assert manifest["service_id"] == "maker"
 assert manifest["config_file"] == "maker.toml"
 assert manifest["default_policy_tier"] == "read-only"

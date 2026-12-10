@@ -33,11 +33,11 @@ use owo_ctl::{
     CtlClient, CtlError, DirWatcher, Envelope, ErrorCode, ErrorObject, EventSpec,
     EventSubscribeParams, FrameDecoder, HealthReportParams, HelloParams, HubDrainingParams,
     MAX_EVENT_PAYLOAD_BYTES, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MAX_SUN_PATH_BYTES,
-    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest, ReadinessState,
-    ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus, SplitStream, SubsystemHealth,
-    SurfaceSpec, ThemePreset, ThemeSetParams, ThemeSetResult, UpdateDrainParams, UpdateDrainResult,
-    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, encode_frame,
-    is_valid_approval_id, wait_ready,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest,
+    ReadinessState, ReconnectMachine, RegisterParams, RiskTier, ServiceHealthStatus, SplitStream,
+    SubsystemHealth, SurfaceSpec, ThemePreset, ThemeSetParams, ThemeSetResult,
+    UnsupportedVersionData, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams,
+    UpdatePrepareResult, UpdateReadinessParams, encode_frame, is_valid_approval_id, wait_ready,
 };
 use owo_maker_config::load_from_path;
 use serde_json::{Map, Value, json};
@@ -94,6 +94,26 @@ pub fn maker_capabilities() -> Vec<String> {
         "event.emit".to_owned(),
         "state.publish".to_owned(),
     ]
+}
+
+/// Builds the canonical `owo-ctl` SemVer 2.0.0 `hello` request payload for `service_id = "maker"`.
+#[must_use]
+pub fn build_hello_params(version: String, pid: u32, capabilities: Vec<String>) -> HelloParams {
+    HelloParams {
+        protocol: PROTOCOL_NAME.to_owned(),
+        protocol_version: PROTOCOL_VERSION,
+        min_protocol_version: MIN_PROTOCOL_VERSION,
+        spec_version: None,
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        role: PeerRole::Product,
+        client: ClientIdentity {
+            service_id: Some(SERVICE_NAME.to_owned()),
+            version,
+            pid,
+            instance_id: format!("{SERVICE_NAME}-{pid}"),
+        },
+        capabilities,
+    }
 }
 
 /// Builds the complete `owo-ctl/v1` [`AbilityManifest`] for `service_id = "maker"`:
@@ -386,6 +406,8 @@ pub struct CtlDaemonState {
     last_hashes: Mutex<HashMap<String, String>>,
     config_reload_count: AtomicUsize,
     theme_update_count: AtomicUsize,
+    negotiated_session: Mutex<Option<(String, Vec<String>)>>,
+    version_mismatch_diagnostic: Mutex<Option<String>>,
 }
 
 impl Default for CtlDaemonState {
@@ -409,6 +431,8 @@ impl CtlDaemonState {
             last_hashes: Mutex::new(HashMap::new()),
             config_reload_count: AtomicUsize::new(0),
             theme_update_count: AtomicUsize::new(0),
+            negotiated_session: Mutex::new(None),
+            version_mismatch_diagnostic: Mutex::new(None),
         }
     }
 
@@ -496,6 +520,71 @@ impl CtlDaemonState {
     #[must_use]
     pub fn theme_update_count(&self) -> usize {
         self.theme_update_count.load(Ordering::SeqCst)
+    }
+
+    /// Returns the `owo-ctl` SemVer 2.0.0 version negotiated for the active `owod` session.
+    #[must_use]
+    pub fn negotiated_protocol_semver(&self) -> Option<String> {
+        self.negotiated_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|(semver, _)| semver.clone())
+    }
+
+    /// Returns the server capabilities advertised by `owod` in `hello` for the active session.
+    #[must_use]
+    pub fn server_capabilities(&self) -> Vec<String> {
+        self.negotiated_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map(|(_, caps)| caps.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the latest plain-English `UNSUPPORTED_VERSION` diagnostic, if any.
+    #[must_use]
+    pub fn version_mismatch_diagnostic(&self) -> Option<String> {
+        self.version_mismatch_diagnostic
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn record_session_negotiation(
+        &self,
+        negotiated_semver: String,
+        server_capabilities: Vec<String>,
+    ) {
+        *self
+            .negotiated_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((negotiated_semver, server_capabilities));
+        *self
+            .version_mismatch_diagnostic
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn clear_session_negotiation(&self) {
+        *self
+            .negotiated_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn record_version_mismatch_diagnostic(&self, diagnostic: String) {
+        let bounded = truncate_utf8(&diagnostic, 512);
+        let mut slot = self
+            .version_mismatch_diagnostic
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_deref() != Some(bounded.as_str()) {
+            *slot = Some(bounded.clone());
+            let _ = writeln!(std::io::stderr(), "{bounded}");
+        }
     }
 
     /// Records a `(file, blake3)` digest for echo suppression.
@@ -692,7 +781,10 @@ pub fn run_ctl_reconnect_loop_ref<B>(
                         ));
                         return;
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        if let Some(diagnostic) = extract_unsupported_version_diagnostic(&err) {
+                            state.record_version_mismatch_diagnostic(diagnostic);
+                        }
                         let _ = machine.on_failure();
                     }
                 }
@@ -780,6 +872,45 @@ fn is_security_halt_error(err: &CtlError) -> bool {
             | CtlError::PeerAuth(_)
             | CtlError::PtyAncestryDenied(_)
     )
+}
+
+fn format_unsupported_version_data(data: &UnsupportedVersionData) -> String {
+    format!(
+        "owo-maker owo-ctl protocol version mismatch: client {} is incompatible with server {}..={} (run '{}')",
+        data.client_version, data.server_min_version, data.server_version, data.upgrade_cmd
+    )
+}
+
+fn extract_unsupported_version_diagnostic(err: &CtlError) -> Option<String> {
+    match err {
+        CtlError::UnsupportedVersion(data) => Some(format_unsupported_version_data(data)),
+        CtlError::Remote(obj) if obj.code == ErrorCode::UnsupportedVersion => {
+            if let Some(ref data_map) = obj.data
+                && let Ok(parsed) = serde_json::from_value::<UnsupportedVersionData>(Value::Object(
+                    data_map.clone(),
+                ))
+            {
+                return Some(format_unsupported_version_data(&parsed));
+            }
+            Some(format!(
+                "owo-maker owo-ctl protocol version mismatch: {}",
+                obj.message
+            ))
+        }
+        _ => None,
+    }
+}
+
+struct NegotiationResetGuard<'a, B: CadToolBackend> {
+    state: &'a CtlDaemonState,
+    service: &'a MakerService<B>,
+}
+
+impl<B: CadToolBackend> Drop for NegotiationResetGuard<'_, B> {
+    fn drop(&mut self) {
+        self.service.set_negotiated_protocol_semver(None);
+        self.state.clear_session_negotiation();
+    }
 }
 
 enum SessionExit {
@@ -925,23 +1056,13 @@ where
     let version = service.config().service_version.clone();
     let capabilities = maker_capabilities();
 
-    let hello = HelloParams {
-        protocol: PROTOCOL_NAME.to_owned(),
-        protocol_version: PROTOCOL_VERSION,
-        min_protocol_version: PROTOCOL_VERSION,
-        spec_version: None,
-        max_frame_bytes: MAX_FRAME_BYTES as u32,
-        role: PeerRole::Product,
-        client: ClientIdentity {
-            service_id: Some(SERVICE_NAME.to_owned()),
-            version: version.clone(),
-            pid,
-            instance_id: format!("{SERVICE_NAME}-{pid}"),
-        },
-        capabilities: capabilities.clone(),
-    };
+    let hello = build_hello_params(version.clone(), pid, capabilities.clone());
     let hello_res = client.handshake(&hello)?;
     let max_frame_bytes = (hello_res.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
+    let negotiated_semver = hello_res.negotiated_protocol_version.to_string();
+    service.set_negotiated_protocol_semver(Some(negotiated_semver.clone()));
+    state.record_session_negotiation(negotiated_semver, hello_res.capabilities.clone());
+    let _negotiation_guard = NegotiationResetGuard { state, service };
 
     // Apply initial theme snapshot from owod.
     {
@@ -1984,4 +2105,39 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_unsupported_version_diagnostic_handles_local_remote_fallback_and_truncation() {
+        let local =
+            CtlError::UnsupportedVersion(UnsupportedVersionData::new("3.0.0", "3.0.0", "2.0.0"));
+        let local_msg = extract_unsupported_version_diagnostic(&local);
+        assert!(local_msg.as_deref().is_some_and(|s| {
+            s.contains("2.0.0") && s.contains("3.0.0") && s.contains("owo update")
+        }));
+
+        let fallback = CtlError::Remote(ErrorObject::new(
+            ErrorCode::UnsupportedVersion,
+            "legacy major mismatch",
+        ));
+        let fallback_msg = extract_unsupported_version_diagnostic(&fallback);
+        assert!(
+            fallback_msg
+                .as_deref()
+                .is_some_and(|s| s.contains("legacy major mismatch"))
+        );
+
+        assert!(extract_unsupported_version_diagnostic(&CtlError::HandshakeRequired).is_none());
+
+        let state = CtlDaemonState::new();
+        state.record_version_mismatch_diagnostic("x".repeat(2_048));
+        assert_eq!(
+            state.version_mismatch_diagnostic().map(|s| s.len()),
+            Some(512)
+        );
+    }
 }

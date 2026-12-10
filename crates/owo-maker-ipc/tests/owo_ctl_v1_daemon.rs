@@ -15,15 +15,18 @@ use std::time::{Duration, Instant};
 use owo_cad_fs::{StagedTempDir, resolve_staging_root};
 use owo_cad_mcp::{CadToolBackend, ServerConfig, ToolDomainError};
 use owo_ctl::{
-    BackoffConfig, CtlServerSession, CtlUnixListener, Envelope, ErrorCode, HelloSnapshot,
-    PeerAuthPolicy, ServerConfig as CtlServerConfig, ThemePreset, is_valid_approval_id, read_frame,
+    BackoffConfig, CtlClient, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode,
+    ErrorObject, HelloSnapshot, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, ProtocolCompat, ProtocolVersion,
+    ServerConfig as CtlServerConfig, ThemePreset, VerifiedPeer, is_valid_approval_id, read_frame,
     write_frame,
 };
 use owo_maker_ipc::{
-    ApprovalTokenStore, ControlSocketListener, CtlDaemonConfig, FreecadStatus,
+    ApprovalTokenStore, ControlSocketListener, CtlDaemonConfig, CtlDaemonState, FreecadStatus,
     MAKER_COMMAND_MAPPINGS, MakerRunStateEvent, MakerService, MakerServiceConfig, RpcClient,
-    build_maker_ability_manifest, command_to_wire_tool, serve_rpc_connection_with_shutdown,
-    spawn_ctl_daemon, wire_to_command_name,
+    SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler,
+    build_hello_params, build_maker_ability_manifest, command_to_wire_tool, maker_capabilities,
+    serve_rpc_connection_with_shutdown, spawn_ctl_daemon, wire_to_command_name,
 };
 use serde_json::{Map, Value, json};
 
@@ -1020,5 +1023,500 @@ fn maker_dfm_gates_rejects_absolute_path_outside_workspace() -> TestResult {
         res.is_error,
         "maker.dfm_gates MUST reject absolute paths outside workspace_root: {res:?}"
     );
+    Ok(())
+}
+
+// ============================================================================
+// Ticket #39: owo-ctl SemVer 2.0.0 Negotiation, Diagnostics & Metadata Tests
+// ============================================================================
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    pred()
+}
+
+#[test]
+fn t39_unit_hello_params_and_service_describe_and_health_semver() -> TestResult {
+    // 1. HelloParams advertises strict SemVer 2.0.0 and MIN_PROTOCOL_VERSION.
+    let hello = build_hello_params("0.2.0".to_owned(), 4242, maker_capabilities());
+    hello
+        .validate()
+        .map_err(|e| format!("hello.validate: {e}"))?;
+    assert_eq!(hello.protocol, PROTOCOL_NAME);
+    assert_eq!(hello.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(hello.min_protocol_version, MIN_PROTOCOL_VERSION);
+    assert_eq!(hello.role, PeerRole::Product);
+    let hello_json = serde_json::to_value(&hello).map_err(|e| format!("serialize hello: {e}"))?;
+    assert_eq!(hello_json["protocol_version"], PROTOCOL_VERSION_STR);
+    assert_eq!(hello_json["min_protocol_version"], PROTOCOL_VERSION_STR);
+
+    // 2. ServiceDescribeResult serializes protocol_semver when present and omits when None.
+    let desc_with = ServiceDescribeResult {
+        service: "maker".to_owned(),
+        version: "0.2.0".to_owned(),
+        protocol_version: SERVICE_RPC_VERSION,
+        protocol_semver: Some(SERVICE_RPC_SEMVER.to_owned()),
+        tools: Vec::new(),
+    };
+    let val_with = serde_json::to_value(&desc_with).map_err(|e| format!("ser desc_with: {e}"))?;
+    assert_eq!(val_with["protocol_semver"], SERVICE_RPC_SEMVER);
+
+    let desc_without = ServiceDescribeResult {
+        service: "maker".to_owned(),
+        version: "0.2.0".to_owned(),
+        protocol_version: SERVICE_RPC_VERSION,
+        protocol_semver: None,
+        tools: Vec::new(),
+    };
+    let val_without =
+        serde_json::to_value(&desc_without).map_err(|e| format!("ser desc_without: {e}"))?;
+    assert!(
+        val_without.get("protocol_semver").is_none(),
+        "protocol_semver must be omitted when None"
+    );
+    let roundtrip: ServiceDescribeResult =
+        serde_json::from_value(val_without).map_err(|e| format!("de legacy desc: {e}"))?;
+    assert_eq!(roundtrip.protocol_semver, None);
+
+    // 3. MakerService::build_health_result & describe() report SemVer metadata accurately.
+    let temp = new_staged_dir("t39-unit-health")?;
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+
+    let disconnected_health = service.build_health_result();
+    assert_eq!(
+        disconnected_health.details["owo_ctl_protocol_semver"],
+        PROTOCOL_VERSION_STR
+    );
+    assert!(
+        disconnected_health
+            .details
+            .get("negotiated_protocol_semver")
+            .is_none(),
+        "negotiated_protocol_semver must be omitted while disconnected"
+    );
+
+    service.set_negotiated_protocol_semver(Some("2.0.0".to_owned()));
+    let connected_health = service.build_health_result();
+    assert_eq!(
+        connected_health.details["owo_ctl_protocol_semver"],
+        PROTOCOL_VERSION_STR
+    );
+    assert_eq!(
+        connected_health.details["negotiated_protocol_semver"],
+        "2.0.0"
+    );
+
+    service.set_negotiated_protocol_semver(None);
+    assert!(
+        service
+            .build_health_result()
+            .details
+            .get("negotiated_protocol_semver")
+            .is_none()
+    );
+
+    let peer = owo_maker_ipc::PeerCredentials {
+        uid: 0,
+        gid: 0,
+        pid: Some(1),
+        pidversion: 1,
+        audit_token: owo_ctl::INVALID_AUDIT_TOKEN,
+        code_signing: None,
+    };
+    let described = service
+        .describe(&peer)
+        .map_err(|e| format!("describe: {e}"))?;
+    assert_eq!(described.protocol_version, SERVICE_RPC_VERSION);
+    assert_eq!(
+        described.protocol_semver.as_deref(),
+        Some(SERVICE_RPC_SEMVER)
+    );
+
+    // 4. Fresh CtlDaemonState starts empty.
+    let state = CtlDaemonState::new();
+    assert_eq!(state.negotiated_protocol_semver(), None);
+    assert!(state.server_capabilities().is_empty());
+    assert_eq!(state.version_mismatch_diagnostic(), None);
+    Ok(())
+}
+
+#[test]
+fn t39_integration_hello_negotiates_compatible_minor_and_clears_on_disconnect() -> TestResult {
+    let temp = new_staged_dir("t39-compat")?;
+    let sock_path = temp.path().join("owod.sock");
+    let listener = CtlUnixListener::bind_with_policy(&sock_path, PeerAuthPolicy::default())
+        .map_err(|e| format!("bind owod.sock: {e}"))?;
+
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+    let mut cfg = CtlDaemonConfig::new(sock_path.clone(), None, None);
+    cfg.peer_auth_policy = PeerAuthPolicy::default();
+    cfg.health_interval = Duration::from_secs(60);
+    cfg.backoff = BackoffConfig {
+        initial_ms: 50,
+        max_ms: 200,
+        jitter_pct: 0,
+    };
+
+    let handle = spawn_ctl_daemon(Arc::clone(&service), cfg);
+    let state = handle.state();
+
+    // Server advertises minor-ahead 2.1.0 with min 2.0.0 -> negotiates 2.0.0 cleanly.
+    let (stream, peer) = listener
+        .accept_verified()
+        .map_err(|e| format!("accept_verified: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
+
+    let server_cfg = CtlServerConfig {
+        protocol_version: ProtocolVersion::new(2, 1, 0),
+        min_protocol_version: ProtocolVersion::new(2, 0, 0),
+        capabilities: vec!["registry".to_owned(), "state".to_owned()],
+        ..CtlServerConfig::default()
+    };
+
+    let mut session = CtlServerSession::new(stream, peer);
+    let hello_params = session
+        .accept_hello(
+            &server_cfg,
+            "ses_0123456789abcdef0123456789abcdef".to_owned(),
+            HelloSnapshot {
+                theme_preset: ThemePreset::OwoBrass,
+                config_rev: 1,
+            },
+        )
+        .map_err(|e| format!("accept_hello: {e}"))?;
+
+    assert_eq!(hello_params.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(hello_params.min_protocol_version, MIN_PROTOCOL_VERSION);
+
+    // Complete register handshake.
+    let reg_env = session
+        .recv_envelope()
+        .map_err(|e| format!("recv register: {e}"))?;
+    let reg_id = match reg_env {
+        Envelope::Req { id, method, .. } if method == "register" => id,
+        other => return Err(format!("expected register req, got {other:?}")),
+    };
+    let mut reg_res = Map::new();
+    reg_res.insert("registered".to_owned(), Value::Bool(true));
+    reg_res.insert("service_id".to_owned(), Value::String("maker".to_owned()));
+    reg_res.insert("registry_rev".to_owned(), Value::from(1u64));
+    session
+        .send_response_ok(reg_id, reg_res)
+        .map_err(|e| format!("send register ok: {e}"))?;
+
+    // Wait for CtlDaemonState & MakerService to reflect negotiated SemVer and server capabilities.
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.negotiated_protocol_semver().as_deref() == Some("2.0.0")
+            && !state.server_capabilities().is_empty()
+            && service.build_health_result().details["negotiated_protocol_semver"] == "2.0.0"
+    }));
+    assert_eq!(state.negotiated_protocol_semver().as_deref(), Some("2.0.0"));
+    assert_eq!(
+        state.server_capabilities(),
+        vec!["registry".to_owned(), "state".to_owned()]
+    );
+    assert_eq!(state.version_mismatch_diagnostic(), None);
+
+    // Drop the server session + listener and shut down; verify disconnect clears state.
+    drop(session);
+    drop(listener);
+    let _ = fs::remove_file(&sock_path);
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.negotiated_protocol_semver().is_none()
+            && state.server_capabilities().is_empty()
+            && service
+                .build_health_result()
+                .details
+                .get("negotiated_protocol_semver")
+                .is_none()
+    }));
+
+    handle.shutdown_and_join();
+    Ok(())
+}
+
+#[test]
+fn t39_integration_unsupported_version_surfaces_diagnostic_and_legacy_fails_closed() -> TestResult {
+    let temp = new_staged_dir("t39-mismatch")?;
+    let sock_path = temp.path().join("owod.sock");
+    let listener = CtlUnixListener::bind_with_policy(&sock_path, PeerAuthPolicy::default())
+        .map_err(|e| format!("bind owod.sock: {e}"))?;
+
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+    let mut cfg = CtlDaemonConfig::new(sock_path.clone(), None, None);
+    cfg.peer_auth_policy = PeerAuthPolicy::default();
+    cfg.backoff = BackoffConfig {
+        initial_ms: 120,
+        max_ms: 400,
+        jitter_pct: 0,
+    };
+
+    let handle = spawn_ctl_daemon(Arc::clone(&service), cfg);
+    let state = handle.state();
+
+    // Server demands major 3.0.0 -> accept_hello returns UnsupportedVersion to client.
+    let (stream, peer) = listener
+        .accept_verified()
+        .map_err(|e| format!("accept_verified: {e}"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set_write_timeout: {e}"))?;
+
+    let mismatch_cfg = CtlServerConfig {
+        protocol_version: ProtocolVersion::new(3, 0, 0),
+        min_protocol_version: ProtocolVersion::new(3, 0, 0),
+        ..CtlServerConfig::default()
+    };
+
+    let mut session = CtlServerSession::new(stream, peer);
+    let err = session.accept_hello(
+        &mismatch_cfg,
+        "ses_0123456789abcdef0123456789abcdef".to_owned(),
+        HelloSnapshot {
+            theme_preset: ThemePreset::OwoBrass,
+            config_rev: 1,
+        },
+    );
+    assert!(err.is_err(), "server must reject 2.0.0 against 3.0.0");
+    drop(session);
+
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.version_mismatch_diagnostic().is_some()
+    }));
+    let diag = state
+        .version_mismatch_diagnostic()
+        .ok_or("expected version_mismatch_diagnostic to be recorded on CtlDaemonState")?;
+    assert!(
+        diag.contains("3.0.0") && diag.contains("2.0.0") && diag.contains("owo update"),
+        "diagnostic should explain client/server versions and upgrade command, got: {diag}"
+    );
+    assert!(
+        !state.is_security_halted(),
+        "version mismatch must not permanently trigger SecurityHalted"
+    );
+    assert_eq!(state.negotiated_protocol_semver(), None);
+
+    // Also test a legacy v1 server omitting negotiated_protocol_version (fails closed cleanly).
+    let (mut legacy_stream, _peer) = listener
+        .accept_verified()
+        .map_err(|e| format!("accept legacy: {e}"))?;
+    legacy_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    let env = read_frame(&mut legacy_stream, owo_ctl::MAX_FRAME_BYTES)
+        .map_err(|e| format!("read hello: {e}"))?;
+    let hello_id = match env {
+        Envelope::Req { id, method, .. } if method == "hello" => id,
+        other => return Err(format!("expected hello req, got {other:?}")),
+    };
+    let legacy_res = json!({
+        "protocol": "owo-ctl",
+        "negotiated_version": 1,
+        "daemon_version": "0.1.0",
+        "session_id": "ses_0123456789abcdef0123456789abcdef",
+        "max_frame_bytes": 262144,
+        "ping_interval_ms": 15000,
+        "idle_timeout_ms": 45000,
+        "capabilities": ["registry"],
+        "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
+    });
+    let legacy_map = legacy_res
+        .as_object()
+        .cloned()
+        .ok_or("legacy_res not object")?;
+    write_frame(
+        &mut legacy_stream,
+        &Envelope::ResOk {
+            id: hello_id,
+            result: legacy_map,
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| format!("write legacy hello res: {e}"))?;
+    drop(legacy_stream);
+
+    // Client must stay disconnected (fail closed) without panicking.
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(state.negotiated_protocol_semver(), None);
+
+    handle.shutdown_and_join();
+    Ok(())
+}
+
+#[test]
+fn t39_sim_mismatch_backoff_no_tight_spin_then_upgrade_recovery() -> TestResult {
+    let temp = new_staged_dir("t39-sim-recovery")?;
+    let sock_path = temp.path().join("owod.sock");
+    let listener = CtlUnixListener::bind_with_policy(&sock_path, PeerAuthPolicy::default())
+        .map_err(|e| format!("bind owod.sock: {e}"))?;
+
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+    let mut cfg = CtlDaemonConfig::new(sock_path.clone(), None, None);
+    cfg.peer_auth_policy = PeerAuthPolicy::default();
+    cfg.backoff = BackoffConfig {
+        initial_ms: 120,
+        max_ms: 500,
+        jitter_pct: 0,
+    };
+
+    let handle = spawn_ctl_daemon(Arc::clone(&service), cfg);
+    let state = handle.state();
+
+    let mismatch_cfg = CtlServerConfig {
+        protocol_version: ProtocolVersion::new(3, 0, 0),
+        min_protocol_version: ProtocolVersion::new(3, 0, 0),
+        ..CtlServerConfig::default()
+    };
+
+    // Two consecutive version mismatches must observe reconnect backoff (no tight retry spin).
+    let mut mismatch_times = Vec::new();
+    for _ in 0..2 {
+        let (stream, peer) = listener
+            .accept_verified()
+            .map_err(|e| format!("accept mismatch: {e}"))?;
+        mismatch_times.push(Instant::now());
+        let mut session = CtlServerSession::new(stream, peer);
+        let _ = session.accept_hello(
+            &mismatch_cfg,
+            "ses_0123456789abcdef0123456789abcdef".to_owned(),
+            HelloSnapshot {
+                theme_preset: ThemePreset::OwoBrass,
+                config_rev: 1,
+            },
+        );
+    }
+    let gap = mismatch_times[1].saturating_duration_since(mismatch_times[0]);
+    assert!(
+        gap >= Duration::from_millis(90),
+        "reconnect after UnsupportedVersion must back off instead of spinning tightly (gap={gap:?})"
+    );
+    assert!(state.version_mismatch_diagnostic().is_some());
+
+    // Now simulate owod upgrading to compatible 2.0.0 on the next reconnect.
+    let (session, _reg_params) = accept_hello_and_register(&listener)?;
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.negotiated_protocol_semver().as_deref() == Some("2.0.0")
+            && state.version_mismatch_diagnostic().is_none()
+    }));
+
+    // Simulate owod restart (drop session) and verify clean state reset.
+    drop(session);
+    drop(listener);
+    let _ = fs::remove_file(&sock_path);
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.negotiated_protocol_semver().is_none() && state.server_capabilities().is_empty()
+    }));
+
+    handle.shutdown_and_join();
+    Ok(())
+}
+
+#[test]
+fn t39_fuzz_malformed_hello_result_payloads_fail_closed_zero_panics() -> TestResult {
+    let oversized = "2.".to_owned() + &"0".repeat(256) + ".0";
+    let cases: Vec<(&str, Value)> = vec![
+        ("oversized_semver", Value::String(oversized)),
+        ("leading_zero_major", Value::String("02.0.0".to_owned())),
+        ("leading_zero_minor", Value::String("2.01.0".to_owned())),
+        (
+            "prerelease_garbage",
+            Value::String("2.0.0-rc.1+build".to_owned()),
+        ),
+        ("major_mismatch_3", Value::String("3.0.0".to_owned())),
+        ("major_mismatch_1", Value::String("1.0.0".to_owned())),
+        ("non_string_int", json!(2)),
+        ("empty_string", Value::String(String::new())),
+        ("nul_byte", Value::String("2.0.0\0".to_owned())),
+    ];
+
+    let hello = build_hello_params("0.2.0".to_owned(), 1234, maker_capabilities());
+    let run_handshake_with = |make_reply: Box<
+        dyn FnOnce(u64) -> Result<Envelope, String> + Send,
+    >|
+     -> Result<Result<owo_ctl::HelloResult, CtlError>, String> {
+        let (client_stream, mut server_stream) =
+            std::os::unix::net::UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
+        let peer = VerifiedPeer {
+            euid: 0,
+            egid: 0,
+            pid: 1,
+            pidversion: 1,
+            audit_token: owo_ctl::INVALID_AUDIT_TOKEN,
+            code_signing: None,
+            origin: owo_ctl::CallerOrigin::LocalCli,
+        };
+        let mut client = CtlClient::from_stream(client_stream, peer);
+        let server_thread = thread::spawn(move || -> Result<(), String> {
+            let env = read_frame(&mut server_stream, owo_ctl::MAX_FRAME_BYTES)
+                .map_err(|e| format!("server read: {e}"))?;
+            let id = match env {
+                Envelope::Req { id, .. } => id,
+                other => return Err(format!("expected req, got {other:?}")),
+            };
+            let reply = make_reply(id)?;
+            write_frame(&mut server_stream, &reply, owo_ctl::MAX_FRAME_BYTES)
+                .map_err(|e| format!("server write: {e}"))
+        });
+        let res = client.handshake(&hello);
+        let _ = server_thread.join();
+        Ok(res)
+    };
+
+    for (label, bad_ver) in cases {
+        let res = run_handshake_with(Box::new(move |id| {
+            let result_val = json!({
+                "protocol": "owo-ctl",
+                "negotiated_protocol_version": bad_ver,
+                "server_protocol_version": "3.0.0",
+                "server_min_protocol_version": "3.0.0",
+                "protocol_compat": ProtocolCompat::Incompatible,
+                "daemon_version": "0.2.0",
+                "session_id": "ses_0123456789abcdef0123456789abcdef",
+                "max_frame_bytes": 262144,
+                "ping_interval_ms": 15000,
+                "idle_timeout_ms": 45000,
+                "capabilities": ["registry"],
+                "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
+            });
+            let map = result_val.as_object().cloned().ok_or("not object")?;
+            Ok(Envelope::ResOk { id, result: map })
+        }))?;
+        assert!(
+            res.is_err(),
+            "fuzz case '{label}' must fail closed, got Ok({res:?})"
+        );
+        if label == "major_mismatch_3" {
+            assert!(
+                matches!(res, Err(CtlError::UnsupportedVersion(_))),
+                "major_mismatch_3 should return CtlError::UnsupportedVersion, got {res:?}"
+            );
+        }
+    }
+
+    let remote_res = run_handshake_with(Box::new(|id| {
+        Ok(Envelope::ResErr {
+            id,
+            error: ErrorObject::new(ErrorCode::UnsupportedVersion, "major version mismatch"),
+        })
+    }))?;
+    assert!(matches!(
+        remote_res,
+        Err(CtlError::Remote(ref obj)) if obj.code == ErrorCode::UnsupportedVersion
+    ));
     Ok(())
 }
