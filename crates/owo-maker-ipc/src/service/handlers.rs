@@ -14,7 +14,7 @@ use crate::approvals::{ApprovalAction, ApprovalDecision, ApprovalStatus};
 use crate::doctor::{BINARY_NAME, build_doctor_payload};
 use crate::error::IpcError;
 use crate::gates::run_dfm_gates_report;
-use crate::policy::PolicyTier;
+use crate::policy::{LoadedPolicy, PolicyTier};
 use crate::rpc::{HealthResult, HealthStatus, ToolCallResult};
 
 use super::{
@@ -92,22 +92,13 @@ impl<B: CadToolBackend> MakerService<B> {
             "owo_maker_dfm_gates" => self.handle_dfm_gates(arguments),
             "owo_maker_mcad_clash" => self.handle_mcad_clash(arguments),
             "owo_maker_config_get" => self.handle_config_get(arguments),
-            "owo_maker_config_propose" => self.handle_config_propose(
-                arguments,
-                policy.tier,
-                policy.allow_unapproved_writes,
-                approval_verified,
-            ),
+            "owo_maker_config_propose" => {
+                self.handle_config_propose(arguments, &policy, approval_verified)
+            }
             "owo_maker_approvals_list" => self.handle_approvals_list(arguments),
             "owo_maker_dfm_check" => self.handle_dfm_check(arguments),
             "owo_maker_runs_list" => self.handle_runs_list(arguments),
-            _ => self.handle_cad_tool(
-                wire_name,
-                arguments,
-                policy.tier,
-                policy.allow_unapproved_writes,
-                approval_verified,
-            ),
+            _ => self.handle_cad_tool(wire_name, arguments, &policy, approval_verified),
         }
     }
 
@@ -357,11 +348,10 @@ impl<B: CadToolBackend> MakerService<B> {
     fn handle_config_propose(
         &self,
         arguments: &Value,
-        tier: PolicyTier,
-        allow_unapproved_writes: bool,
+        policy: &LoadedPolicy,
         approval_verified: bool,
     ) -> ToolCallResult {
-        if tier == PolicyTier::ReadOnly {
+        if policy.tier == PolicyTier::ReadOnly {
             return domain_error_result(
                 ERROR_CODE_READ_ONLY_MODE,
                 "tool 'owo_maker_config_propose' requires write approval and is blocked in read-only mode",
@@ -401,7 +391,8 @@ impl<B: CadToolBackend> MakerService<B> {
             }
         };
 
-        if approval_verified || (tier == PolicyTier::Allow && allow_unapproved_writes) {
+        if approval_verified || (policy.tier == PolicyTier::Allow && policy.allow_unapproved_writes)
+        {
             return match save_to_path(&self.config.maker_config_path, &validated) {
                 Ok(saved) => ok_json_result(json!({
                     "status": if approval_verified { "approved_and_applied" } else { "applied" },
@@ -629,8 +620,7 @@ impl<B: CadToolBackend> MakerService<B> {
         &self,
         wire_name: &str,
         arguments: &Value,
-        tier: PolicyTier,
-        allow_unapproved_writes: bool,
+        policy: &LoadedPolicy,
         approval_verified: bool,
     ) -> ToolCallResult {
         let Some(internal_name) = wire_to_internal_tool(wire_name) else {
@@ -642,7 +632,7 @@ impl<B: CadToolBackend> MakerService<B> {
 
         let is_write = tool_invocation_requires_write(wire_name, arguments);
 
-        if is_write && tier == PolicyTier::ReadOnly {
+        if is_write && policy.tier == PolicyTier::ReadOnly {
             return domain_error_result(
                 ERROR_CODE_READ_ONLY_MODE,
                 format!(
@@ -667,7 +657,7 @@ impl<B: CadToolBackend> MakerService<B> {
             let approval_reason = if approval_verified {
                 None
             } else {
-                self.write_approval_reason(wire_name, arguments, tier, allow_unapproved_writes)
+                self.write_approval_reason(wire_name, arguments, policy)
             };
             if let Some((reason, targets)) = approval_reason {
                 let preview =
@@ -712,7 +702,7 @@ impl<B: CadToolBackend> MakerService<B> {
 
         let server_cfg = ServerConfig::new(
             self.config.workspace_root.clone(),
-            tier == PolicyTier::ReadOnly,
+            policy.tier == PolicyTier::ReadOnly,
         );
         match dispatch_tool_call(&self.backend, &server_cfg, internal_name, arguments) {
             DispatchOutcome::Success(payload) => {
@@ -745,10 +735,9 @@ impl<B: CadToolBackend> MakerService<B> {
         &self,
         wire_name: &str,
         arguments: &Value,
-        tier: PolicyTier,
-        allow_unapproved_writes: bool,
+        policy: &LoadedPolicy,
     ) -> Option<(String, Vec<String>)> {
-        if tier == PolicyTier::Allow && allow_unapproved_writes {
+        if policy.tier == PolicyTier::Allow && policy.allow_unapproved_writes {
             return None;
         }
         let targets = extract_target_paths(wire_name, arguments);
@@ -764,7 +753,7 @@ impl<B: CadToolBackend> MakerService<B> {
             ));
         }
 
-        if tier == PolicyTier::PromptUser {
+        if policy.tier == PolicyTier::PromptUser {
             return Some((
                 "services.maker.mode = prompt-user requires human Micro-Approval Card confirmation"
                     .to_owned(),

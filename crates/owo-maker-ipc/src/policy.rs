@@ -291,8 +291,6 @@ struct RawPolicyFile {
     _immutable_via_mcp: bool,
     #[serde(default)]
     services: BTreeMap<String, toml::Table>,
-    #[serde(default, rename = "actions")]
-    _actions: Option<toml::Table>,
     #[serde(default)]
     profiles: BTreeMap<String, RawProfilePolicy>,
     #[serde(default, rename = "audit")]
@@ -493,12 +491,12 @@ mod tests {
     #[test]
     fn missing_policy_resolves_default_open_and_tamper_or_missing_profile_fails_closed()
     -> Result<(), String> {
-        let base = std::env::var_os("OWO_CAD_TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/Volumes/Tabletop/.tmp"))
-            .join(format!("owo-policy-unit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).map_err(|e| format!("mkdir base: {e}"))?;
+        let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+        let staging_root = owo_cad_fs::resolve_staging_root(&cwd)
+            .map_err(|e| format!("resolve_staging_root: {e}"))?;
+        let staged = owo_cad_fs::StagedTempDir::create(&staging_root, "owo-policy-unit")
+            .map_err(|e| format!("StagedTempDir::create: {e}"))?;
+        let base = staged.path();
 
         // 1. Missing parent directory, no profile -> default_open()
         let missing_dir_policy = base.join("no-such-dir").join("mcp-policy.toml");
@@ -539,7 +537,9 @@ mod tests {
             .map_err(|e| format!("chmod 0755: {e}"))?;
         assert_eq!(load_maker_policy(&missing_file, None).tier, PolicyTier::Off);
 
-        let _ = fs::remove_dir_all(&base);
+        // Restore 0700 so StagedTempDir Drop removes cleanly.
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("restore 0700: {e}"))?;
         Ok(())
     }
 

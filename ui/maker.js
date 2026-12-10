@@ -771,11 +771,20 @@
           ui.call('/api/svc/maker/owo_maker_config_get', {}),
           ui.call('/api/svc/maker/owo_maker_approvals_list', {}),
         ]);
-        if (healthRes && !healthRes.isError) {
+        if (healthRes && healthRes.isError) {
+          const healthErr = parseToolPayload(healthRes);
+          if (healthErr && healthErr.error_code === 'POLICY_OFF') {
+            state.health = { details: { policy_tier: 'off', allow_unapproved_writes: false } };
+          } else {
+            state.health = null;
+          }
+        } else if (healthRes) {
           const healthPayload = parseToolPayload(healthRes);
-          if (healthPayload && typeof healthPayload.details === 'object') {
+          if (healthPayload && healthPayload.details && typeof healthPayload.details === 'object') {
             state.health = healthPayload;
           }
+        } else {
+          state.health = null;
         }
         state.status = unwrapToolResponse(statusRes, 'owo_maker_status');
         const runsPayload = unwrapToolResponse(runsRes, 'owo_maker_runs_list');

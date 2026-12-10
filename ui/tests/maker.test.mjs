@@ -628,6 +628,31 @@ test('maker.js renders policy and approval badges dynamically from state.health.
   controller.state.section = 'config';
   controller.render();
   assert.match(doc._main.collectText(), /Read-Only/);
+
+  // 5. POLICY_OFF error from owo_maker_health renders Disabled (Off) instead of stale Allow
+  const docOff = createFakeDocument('config');
+  const offController = OwOMakerUI.createController({
+    document: docOff,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      call: async (endpoint) => {
+        if (endpoint === '/api/svc/maker/owo_maker_health') {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error_code: 'POLICY_OFF', message: 'disabled' }) }],
+          };
+        }
+        return { content: [{ type: 'text', text: '{}' }] };
+      },
+    },
+  });
+  offController.state.health = { details: { policy_tier: 'allow', allow_unapproved_writes: true } };
+  await offController.refresh();
+  offController.state.section = 'config';
+  offController.render();
+  assert.match(docOff._main.collectText(), /Disabled \(Off\)/);
 });
 
 test('offline error card wraps alert pill in .owo-row so it hugs content width', () => {
