@@ -35,8 +35,8 @@ pub const CANONICAL_THEME_PRESETS: [&str; 9] = [
     "monochrome_light",
 ];
 
-/// Valid section subpaths for `owo ui maker/<subpath>`.
-pub const CANONICAL_SUBPATHS: [&str; 4] = ["health", "runs", "config", "approvals"];
+/// Valid section subpaths for `owo ui maker/<subpath>` (Figma Page 09: Runs / Health / Config).
+pub const CANONICAL_SUBPATHS: [&str; 3] = ["runs", "health", "config"];
 
 /// Compile-time embedded static UI asset with MIME content type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,18 +194,17 @@ pub fn render_index_html(
             let valid = validate_subpath(raw)?;
             let lowered = valid.to_ascii_lowercase();
             match lowered.as_str() {
-                "health" => "health",
                 "runs" => "runs",
+                "health" => "health",
                 "config" => "config",
-                "approvals" => "approvals",
                 _ => {
                     return Err(format!(
-                        "unknown maker ui subpath '{raw}' (expected one of: health, runs, config, approvals)"
+                        "unknown maker ui subpath '{raw}' (expected one of: runs, health, config)"
                     ));
                 }
             }
         }
-        None => "health",
+        None => "runs",
     };
 
     let token_value = match loopback_token {
@@ -228,7 +227,7 @@ pub fn render_index_html(
             &format!(r#"data-owo-theme="{theme}""#),
         )
         .replace(
-            r#"data-owo-subpath="health""#,
+            r#"data-owo-subpath="runs""#,
             &format!(r#"data-owo-subpath="{active_subpath}""#),
         )
         .replace(

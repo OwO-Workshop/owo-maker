@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-owo-theme="owo_brass" data-owo-surface="maker" data-owo-subpath="health">
+<html lang="en" data-owo-theme="owo_brass" data-owo-surface="maker" data-owo-subpath="runs">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -26,18 +26,6 @@
       </div>
       <div class="owo-topbar-actions">
         <span id="maker-transport-pill" class="owo-pill owo-pill--idle">Offline</span>
-        <label class="owo-sr-only" for="maker-theme-select">Theme</label>
-        <select id="maker-theme-select" class="owo-select owo-theme-select" aria-label="Theme preset">
-          <option value="owo_brass">OwO Brass</option>
-          <option value="midnight">Midnight</option>
-          <option value="nord">Nord</option>
-          <option value="gruvbox">Gruvbox</option>
-          <option value="catppuccin">Catppuccin</option>
-          <option value="tokyo_night">Tokyo Night</option>
-          <option value="monochrome_dark">Monochrome Dark</option>
-          <option value="slate_light">Slate Light</option>
-          <option value="monochrome_light">Monochrome Light</option>
-        </select>
         <button id="maker-refresh-btn" type="button" class="owo-btn">Refresh</button>
         <div id="maker-product-badge" class="owo-product-badge" data-owo-state="idle">
           <img class="owo-product-badge-icon" src="./icons/owo-maker.svg" alt="" width="24" height="24" decoding="async">
@@ -49,19 +37,15 @@
 
     <nav class="owo-sidebar" aria-label="OwO Maker sections">
       <div class="owo-nav-heading">Workspace</div>
-      <button type="button" class="owo-nav-item is-active" data-section="health" aria-current="page">
-        <span>Toolchain Health</span>
-      </button>
-      <button type="button" class="owo-nav-item" data-section="runs">
-        <span>Recent Runs</span>
+      <button type="button" class="owo-nav-item is-active" data-section="runs" aria-current="page">
+        <span>Runs</span>
         <span id="nav-runs-count" class="owo-pill owo-pill--idle">0</span>
       </button>
-      <button type="button" class="owo-nav-item" data-section="config">
-        <span>maker.toml</span>
+      <button type="button" class="owo-nav-item" data-section="health">
+        <span>Health</span>
       </button>
-      <button type="button" class="owo-nav-item" data-section="approvals">
-        <span>Approvals</span>
-        <span id="nav-approvals-count" class="owo-pill owo-pill--idle">0</span>
+      <button type="button" class="owo-nav-item" data-section="config">
+        <span>Config</span>
       </button>
     </nav>
 

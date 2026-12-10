@@ -183,6 +183,9 @@ pub struct RunRecord {
     pub status: String,
     /// Concise plain-English summary for UI display.
     pub summary: String,
+    /// Optional primary output artifact path (e.g. `.step`, `.stl`, `.3mf`, `.glb`) for UI preview and Print handoff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_path: Option<String>,
     /// UNIX timestamp in seconds when the run finished.
     pub timestamp_unix: u64,
 }

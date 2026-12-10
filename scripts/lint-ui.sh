@@ -34,6 +34,21 @@ if grep -rnE '\beval\s*\(|new\s+Function\s*\(|\binnerHTML\b|\bouterHTML\b|\binse
   exit 1
 fi
 
+echo "==> Checking 3-tab embedded chrome contract & zero hardcoded hexes in ui/"
+if grep -Fq 'data-section="approvals"' ui/index.html || grep -Fq 'maker-theme-select' ui/index.html; then
+  echo "ERROR: Removed local Approvals tab or redundant theme switcher found in ui/index.html!" >&2
+  exit 1
+fi
+if ! grep -Fq 'html[data-owo-embedded="true"] .owo-topbar' ui/maker.css || \
+   ! grep -Fq 'html[data-owo-embedded="true"] .owo-sidebar' ui/maker.css; then
+  echo "ERROR: ui/maker.css missing [data-owo-embedded=\"true\"] chrome collapse rules!" >&2
+  exit 1
+fi
+if grep -rnE '#[0-9a-fA-F]{3,8}\b' ui/maker.css; then
+  echo "ERROR: Hardcoded hex color detected in ui/maker.css (must inherit host theme tokens)!" >&2
+  exit 1
+fi
+
 echo "==> Checking self-hosted .owo-spec/ui-kit/ assets and < 30 KiB font budget"
 REQUIRED_ASSETS=(
   ".owo-spec/tokens/tokens.css"

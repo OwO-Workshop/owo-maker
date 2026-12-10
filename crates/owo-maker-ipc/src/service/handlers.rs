@@ -25,7 +25,7 @@ use super::{
     dfm_check_schema, dfm_gates_schema, domain_error_result, empty_object_schema,
     extract_target_paths, is_existing_baseline_path, is_known_wire_tool, is_long_running_tool,
     mcad_clash_schema, normalize_wire_tool_alias, ok_json_result, resolve_dfm_path,
-    run_category_for_tool, tool_invocation_requires_write, wire_to_command_name,
+    run_category_for_tool, tool_invocation_requires_write, truncate_str, wire_to_command_name,
     wire_to_internal_tool,
 };
 
@@ -178,10 +178,12 @@ impl<B: CadToolBackend> MakerService<B> {
                 match dispatch_tool_call(&self.backend, &server_cfg, internal_tool, arguments) {
                     DispatchOutcome::Success(payload) => {
                         self.maybe_record_print_handoff(wire_tool, arguments, &payload);
-                        self.record_run(
+                        let artifact_path = extract_run_artifact_path(arguments, &payload);
+                        self.record_run_with_artifact(
                             wire_tool,
                             "ok",
                             format!("{wire_tool} approved and applied"),
+                            artifact_path,
                         );
                         self.log_approval_resolved(
                             &card.approval_id,
@@ -649,6 +651,16 @@ impl<B: CadToolBackend> MakerService<B> {
     }
 
     fn record_run(&self, wire_name: &str, status: &str, summary: String) {
+        self.record_run_with_artifact(wire_name, status, summary, None);
+    }
+
+    fn record_run_with_artifact(
+        &self,
+        wire_name: &str,
+        status: &str,
+        summary: String,
+        artifact_path: Option<String>,
+    ) {
         let Some(category) = run_category_for_tool(wire_name) else {
             return;
         };
@@ -668,6 +680,7 @@ impl<B: CadToolBackend> MakerService<B> {
             category: category.to_owned(),
             status: status.to_owned(),
             summary: summary.clone(),
+            artifact_path,
             timestamp_unix,
         });
         drop(guard);
@@ -788,7 +801,13 @@ impl<B: CadToolBackend> MakerService<B> {
         match dispatch_tool_call(&self.backend, &server_cfg, internal_name, arguments) {
             DispatchOutcome::Success(payload) => {
                 self.maybe_record_print_handoff(wire_name, arguments, &payload);
-                self.record_run(wire_name, "ok", format!("{wire_name} succeeded"));
+                let artifact_path = extract_run_artifact_path(arguments, &payload);
+                self.record_run_with_artifact(
+                    wire_name,
+                    "ok",
+                    format!("{wire_name} succeeded"),
+                    artifact_path,
+                );
                 ok_json_result(payload)
             }
             DispatchOutcome::DomainError(err) => {
@@ -936,4 +955,34 @@ impl<B: CadToolBackend> MakerService<B> {
             details,
         }
     }
+}
+
+fn extract_run_artifact_path(arguments: &Value, payload: &Value) -> Option<String> {
+    const KEYS: [&str; 6] = [
+        "output_3mf",
+        "output_step",
+        "output_stl",
+        "output_glb",
+        "output_path",
+        "step_path",
+    ];
+    for key in KEYS {
+        if let Some(val) = payload
+            .get(key)
+            .and_then(Value::as_str)
+            .or_else(|| {
+                payload
+                    .get("plate")
+                    .and_then(|p| p.get(key))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| arguments.get(key).and_then(Value::as_str))
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(truncate_str(trimmed, 256));
+            }
+        }
+    }
+    None
 }

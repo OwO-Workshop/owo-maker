@@ -1,12 +1,16 @@
 /* OwO Maker — Zero-Network Local WebView Controller (owo ui maker / OwO Mux --surface maker)
  * Strict-CSP compliant: pure DOM textContent/createElement, zero external network calls.
- * Talks exclusively to owo-control's same-origin proxy (/api/svc/maker/*, /api/approve/confirm, /api/theme/set). */
+ * Talks exclusively to owo-control's same-origin proxy (/api/svc/maker/*, /api/svc/print/*).
+ * Figma Page 09: 3-tab embedded UI (Runs / Health / Config), approvals live in OwO Control. */
 
 (function initOwOMakerUI(root) {
   'use strict';
 
-  const VALID_SECTIONS = Object.freeze(['health', 'runs', 'config', 'approvals']);
+  const VALID_SECTIONS = Object.freeze(['runs', 'health', 'config']);
   const RUN_CATEGORIES = Object.freeze(['all', 'mcad', 'ecad', 'dfm', 'render']);
+  const PRINTABLE_EXT_RE = /\.(?:step|stp|stl|3mf)$/i;
+  const PRINTABLE_TOKEN_RE = /([^\s"'<>]+\.(?:step|stp|stl|3mf))/i;
+  const FAILED_STATUS_SET = Object.freeze(new Set(['error', 'failed', 'denied', 'expired', 'pending', 'pending_approval']));
   const STORAGE_TOKEN_KEY = 'owo_ui_session_token';
   const TOKEN_RE = /^[0-9a-f]{32,128}$/i;
 
@@ -81,7 +85,7 @@
     if (typeof attr === 'string' && VALID_SECTIONS.includes(attr.toLowerCase())) {
       return attr.toLowerCase();
     }
-    return 'health';
+    return 'runs';
   }
 
   function parseToolPayload(raw) {
@@ -144,6 +148,41 @@
     return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
   }
 
+  function extractPrintableArtifact(run) {
+    if (!run || typeof run !== 'object') {
+      return null;
+    }
+    if (FAILED_STATUS_SET.has(String(run.status || '').toLowerCase())) {
+      return null;
+    }
+    const candidates = [run.artifact_path, run.output_3mf, run.output_step, run.output_stl, run.output_path];
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string') {
+        const trimmed = candidate.trim();
+        if (trimmed && PRINTABLE_EXT_RE.test(trimmed)) {
+          return trimmed;
+        }
+      }
+    }
+    if (typeof run.summary === 'string') {
+      const match = PRINTABLE_TOKEN_RE.exec(run.summary);
+      if (match && match[1]) {
+        return match[1];
+      }
+    }
+    return null;
+  }
+
+  function derivePlateOutputName(artifactPath) {
+    const clean = String(artifactPath || '').replace(/\\/g, '/');
+    const base = clean.split('/').pop() || 'plate';
+    if (/\.gcode\.3mf$/i.test(base)) {
+      return base;
+    }
+    const stem = base.replace(PRINTABLE_EXT_RE, '') || 'plate';
+    return `${stem}.gcode.3mf`;
+  }
+
   function renderMakerToml(form) {
     const rawPath = String(form.control_socket_path || '~/Library/Application Support/owo/maker/control.sock');
     const socketPath = rawPath
@@ -180,14 +219,14 @@
     const ui = env.OwOUI;
 
     const state = {
-      section: 'health',
+      section: 'runs',
       runCategory: 'all',
       health: null,
       status: null,
       runs: [],
       configEnvelope: null,
-      approvals: [],
-      activeApprovalId: null,
+      sendingArtifacts: new Set(),
+      sentArtifacts: new Set(),
       isRefreshing: false,
       isProposing: false,
       lastError: null,
@@ -253,24 +292,16 @@
         runsBadge.textContent = String(state.runs.length);
       }
 
-      const pendingCount = state.approvals.filter((card) => card && card.status === 'pending').length;
-      const approvalsBadge = doc.getElementById('nav-approvals-count');
-      if (approvalsBadge) {
-        approvalsBadge.textContent = String(pendingCount);
-        approvalsBadge.className = pendingCount > 0 ? 'owo-pill owo-pill--working' : 'owo-pill owo-pill--idle';
-      }
-
       const productBadge = doc.getElementById('maker-product-badge');
       if (productBadge) {
         const badgeState = state.lastError
           ? 'alert'
-          : pendingCount > 0 || state.isRefreshing || mode === 'offline'
+          : state.isRefreshing || mode === 'offline'
             ? 'working'
             : 'happy';
         productBadge.setAttribute('data-owo-state', badgeState);
       }
 
-      const approvalLocked = Boolean(state.activeApprovalId);
       const navItems = doc.querySelectorAll('.owo-nav-item[data-section]');
       for (const item of navItems) {
         const active = item.getAttribute('data-section') === state.section;
@@ -282,22 +313,11 @@
         } else {
           item.removeAttribute('aria-current');
         }
-        item.disabled = approvalLocked;
-        if (approvalLocked) {
-          item.setAttribute('aria-disabled', 'true');
-        } else {
-          item.removeAttribute('aria-disabled');
-        }
       }
 
       const refreshBtn = doc.getElementById('maker-refresh-btn');
       if (refreshBtn) {
-        refreshBtn.disabled = approvalLocked || state.isRefreshing;
-        if (approvalLocked) {
-          refreshBtn.setAttribute('aria-disabled', 'true');
-        } else {
-          refreshBtn.removeAttribute('aria-disabled');
-        }
+        refreshBtn.disabled = state.isRefreshing;
         if (state.isRefreshing) {
           refreshBtn.setAttribute('aria-busy', 'true');
           refreshBtn.textContent = 'Refreshing…';
@@ -397,6 +417,68 @@
       main.appendChild(card);
     }
 
+    async function sendToPrint(artifactPath, triggerBtn) {
+      if (!artifactPath || state.sendingArtifacts.has(artifactPath)) {
+        return false;
+      }
+      if (!ui || typeof ui.call !== 'function') {
+        if (ui && typeof ui.toast === 'function') {
+          ui.toast('OwOUI runtime helper is unavailable.', 'error');
+        }
+        return false;
+      }
+
+      state.sendingArtifacts.add(artifactPath);
+      if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.setAttribute('aria-busy', 'true');
+        triggerBtn.textContent = 'Sending…';
+      }
+
+      try {
+        const printersRes = await ui.call('/api/svc/print/owo_print_list_printers', {});
+        const printersPayload = unwrapToolResponse(printersRes, 'owo_print_list_printers');
+        const printers = Array.isArray(printersPayload.printers) ? printersPayload.printers : [];
+        const chosen = printers.find((p) => p && p.default) || printers[0];
+        const printerId = chosen && (chosen.id || chosen.printer_id);
+        if (!printerId) {
+          throw new Error('No configured printer found in OwO Print. Add a printer in OwO Print first.');
+        }
+
+        const outputPath = derivePlateOutputName(artifactPath);
+        const plateRes = await ui.call('/api/svc/print/owo_print_cad_to_plate', {
+          printer_id: String(printerId),
+          models: [artifactPath],
+          output_path: outputPath,
+        });
+        unwrapToolResponse(plateRes, 'owo_print_cad_to_plate');
+
+        state.sentArtifacts.add(artifactPath);
+        const baseName = String(artifactPath).replace(/\\/g, '/').split('/').pop() || artifactPath;
+        if (ui && typeof ui.toast === 'function') {
+          ui.toast(`Sent ${baseName} to OwO Print (${printerId})`, 'ok');
+        }
+        if (triggerBtn) {
+          triggerBtn.textContent = 'Sent to Print';
+        }
+        return true;
+      } catch (err) {
+        if (ui && typeof ui.toast === 'function') {
+          ui.toast((err && err.message) || 'Failed to hand off artifact to OwO Print', 'error');
+        }
+        if (triggerBtn) {
+          triggerBtn.textContent = 'Send to OwO Print';
+        }
+        return false;
+      } finally {
+        state.sendingArtifacts.delete(artifactPath);
+        if (triggerBtn) {
+          triggerBtn.disabled = false;
+          triggerBtn.removeAttribute('aria-busy');
+        }
+      }
+    }
+
     function renderRuns(main) {
       const card = el('section', 'owo-card');
       const header = el('div', 'owo-card-header');
@@ -444,8 +526,34 @@
           const formattedWhen = formatRunTimestamp(run.timestamp_unix);
           const when = formattedWhen ? ` · ${formattedWhen}` : '';
           meta.appendChild(el('span', 'owo-muted', `${run.summary || `${run.category || 'run'} completed`}${when}`));
+
+          const printablePath = extractPrintableArtifact(run);
+          if (run.artifact_path) {
+            meta.appendChild(el('span', 'maker-artifact-path owo-mono', run.artifact_path));
+          }
           row.appendChild(meta);
-          row.appendChild(el('span', statusPillClass(run.status), run.status || 'ok'));
+
+          const actions = el('div', 'owo-row maker-run-actions');
+          if (printablePath) {
+            const isSending = state.sendingArtifacts.has(printablePath);
+            const isSent = state.sentArtifacts.has(printablePath);
+            const printBtn = el(
+              'button',
+              'owo-btn maker-print-btn',
+              isSending ? 'Sending…' : isSent ? 'Sent to Print' : 'Send to OwO Print'
+            );
+            printBtn.type = 'button';
+            printBtn.disabled = isSending;
+            if (isSending) {
+              printBtn.setAttribute('aria-busy', 'true');
+            }
+            printBtn.addEventListener('click', () => {
+              sendToPrint(printablePath, printBtn);
+            });
+            actions.appendChild(printBtn);
+          }
+          actions.appendChild(el('span', statusPillClass(run.status), run.status || 'ok'));
+          row.appendChild(actions);
           list.appendChild(row);
         }
         body.appendChild(list);
@@ -483,7 +591,7 @@
           'owo-muted',
           policy.directApply
             ? 'Changes are validated against maker.schema.json and applied atomically to ~/.config/owo/maker.toml under policy tier allow.'
-            : 'Changes are validated against maker.schema.json and staged as a Pillar 5 Micro-Approval Card before touching ~/.config/owo/maker.toml.'
+            : 'Changes are validated against maker.schema.json and staged as a Pillar 5 Micro-Approval Card in OwO Control → Approvals before touching ~/.config/owo/maker.toml.'
         )
       );
 
@@ -597,15 +705,16 @@
         const payload = unwrapToolResponse(res, 'owo_maker_config_propose');
         const directApplied = payload.status === 'applied' || payload.status === 'approved_and_applied';
         if (ui && typeof ui.toast === 'function') {
+          const stagedMessage =
+            payload.message && /OwO Control/i.test(payload.message)
+              ? payload.message
+              : 'Staged Micro-Approval Card — review and approve in OwO Control → Approvals.';
           ui.toast(
-            payload.message || (directApplied ? 'Applied ~/.config/owo/maker.toml' : 'Staged Micro-Approval Card for maker.toml'),
+            directApplied ? payload.message || 'Applied ~/.config/owo/maker.toml' : stagedMessage,
             'ok'
           );
         }
         await refresh();
-        if (!directApplied) {
-          state.section = 'approvals';
-        }
         render();
       } catch (err) {
         if (ui && typeof ui.toast === 'function') {
@@ -619,101 +728,6 @@
           submitBtn.textContent = effectivePolicy().directApply ? 'Apply maker.toml Update' : 'Propose maker.toml Update';
         }
       }
-    }
-
-    async function reviewApprovalCard(card, hostEl) {
-      if (!ui || typeof ui.confirmApproval !== 'function' || state.activeApprovalId) {
-        return false;
-      }
-      state.activeApprovalId = card.approval_id;
-      updateChrome();
-      if (hostEl && typeof hostEl.scrollIntoView === 'function') {
-        hostEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
-      const diffLines = String(card.diff_preview || '').split('\n');
-      let approved = false;
-      let shouldRefresh = false;
-      try {
-        approved = await ui.confirmApproval({
-          title: `Approve ${card.wire_tool || 'OwO Maker action'}`,
-          badge: card.status || 'pending',
-          summary: card.summary || 'Confirm trust-boundary write',
-          scope: Array.isArray(card.target_paths) ? card.target_paths.join(', ') : '',
-          diffLines,
-          danger: true,
-          container: hostEl,
-        });
-
-        try {
-          await ui.call('/api/approve/confirm', {
-            id: card.approval_id,
-            decision: approved ? 'approve' : 'deny',
-          });
-          if (ui && typeof ui.toast === 'function') {
-            ui.toast(
-              approved ? `Approved ${card.approval_id}` : `Denied ${card.approval_id}`,
-              approved ? 'ok' : 'warn'
-            );
-          }
-          shouldRefresh = true;
-        } catch (err) {
-          if (ui && typeof ui.toast === 'function') {
-            ui.toast(err.message || 'Failed to submit approval decision', 'error');
-          }
-        }
-      } finally {
-        state.activeApprovalId = null;
-        updateChrome();
-      }
-
-      if (shouldRefresh) {
-        await refresh();
-      }
-      return approved;
-    }
-
-    function renderApprovals(main) {
-      const badge = policyBadgeInfo();
-      const card = el('section', 'owo-card');
-      const header = el('div', 'owo-card-header');
-      header.appendChild(el('h2', '', 'Pillar 5 Micro-Approval Cards'));
-      header.appendChild(el('span', badge.cls, badge.label));
-      card.appendChild(header);
-
-      const body = el('div', 'owo-card-body');
-      const host = el('div', 'maker-approval-host');
-      host.id = 'maker-approval-host';
-      body.appendChild(host);
-
-      if (state.approvals.length === 0) {
-        body.appendChild(el('div', 'maker-empty', 'No staged Micro-Approval Cards.'));
-      } else {
-        const list = el('div', 'maker-list');
-        for (const item of state.approvals) {
-          const row = el('div', 'maker-row-item');
-          const meta = el('div', 'maker-row-meta');
-          meta.appendChild(el('strong', 'owo-mono', item.wire_tool || 'owo_maker_write'));
-          meta.appendChild(el('span', 'owo-muted', item.summary || item.approval_id));
-          row.appendChild(meta);
-
-          const right = el('div', 'owo-row');
-          right.appendChild(el('span', statusPillClass(item.status), item.status || 'pending'));
-          if (item.status === 'pending') {
-            const reviewBtn = el('button', 'owo-btn owo-btn-primary', 'Review');
-            reviewBtn.type = 'button';
-            reviewBtn.addEventListener('click', () => {
-              reviewApprovalCard(item, host);
-            });
-            right.appendChild(reviewBtn);
-          }
-          row.appendChild(right);
-          list.appendChild(row);
-        }
-        body.appendChild(list);
-      }
-
-      card.appendChild(body);
-      main.appendChild(card);
     }
 
     function render() {
@@ -736,17 +750,14 @@
       }
 
       switch (state.section) {
-        case 'runs':
-          renderRuns(main);
+        case 'health':
+          renderHealth(main);
           break;
         case 'config':
           renderConfig(main);
           break;
-        case 'approvals':
-          renderApprovals(main);
-          break;
         default:
-          renderHealth(main);
+          renderRuns(main);
           break;
       }
     }
@@ -764,12 +775,11 @@
       state.lastError = null;
       updateChrome();
       try {
-        const [healthRes, statusRes, runsRes, configRes, approvalsRes] = await Promise.all([
+        const [healthRes, statusRes, runsRes, configRes] = await Promise.all([
           ui.call('/api/svc/maker/owo_maker_health', {}).catch(() => null),
           ui.call('/api/svc/maker/owo_maker_status', {}),
           ui.call('/api/svc/maker/owo_maker_runs_list', {}),
           ui.call('/api/svc/maker/owo_maker_config_get', {}),
-          ui.call('/api/svc/maker/owo_maker_approvals_list', {}),
         ]);
         if (healthRes && healthRes.isError) {
           const healthErr = parseToolPayload(healthRes);
@@ -790,44 +800,19 @@
         const runsPayload = unwrapToolResponse(runsRes, 'owo_maker_runs_list');
         state.runs = Array.isArray(runsPayload.runs) ? runsPayload.runs : [];
         state.configEnvelope = unwrapToolResponse(configRes, 'owo_maker_config_get');
-        const approvalsPayload = unwrapToolResponse(approvalsRes, 'owo_maker_approvals_list');
-        state.approvals = Array.isArray(approvalsPayload.approvals) ? approvalsPayload.approvals : [];
       } catch (err) {
         state.lastError = err && err.message ? err.message : 'Unable to reach owo-maker Service RPC';
       } finally {
         state.isRefreshing = false;
         updateChrome();
       }
-      if (!state.activeApprovalId) {
-        render();
-      }
-    }
-
-    async function applyThemePreset(preset) {
-      if (!ui || typeof ui.applyTheme !== 'function') {
-        return;
-      }
-      const normalized = ui.applyTheme(preset);
-      const select = doc.getElementById('maker-theme-select');
-      if (select) {
-        select.value = normalized;
-      }
-      try {
-        if (typeof ui.call === 'function' && ui.transport && ui.transport() !== 'offline') {
-          await ui.call('/api/theme/set', { preset: normalized });
-        }
-      } catch (_err) {
-        // Keep local theme applied even if hub theme endpoint is unavailable.
-      }
+      render();
     }
 
     function bindEvents() {
       const navItems = doc.querySelectorAll('.owo-nav-item[data-section]');
       for (const item of navItems) {
         item.addEventListener('click', () => {
-          if (state.activeApprovalId) {
-            return;
-          }
           const target = item.getAttribute('data-section');
           if (target && VALID_SECTIONS.includes(target)) {
             state.section = target;
@@ -839,16 +824,7 @@
       const refreshBtn = doc.getElementById('maker-refresh-btn');
       if (refreshBtn) {
         refreshBtn.addEventListener('click', () => {
-          if (!state.activeApprovalId) {
-            refresh();
-          }
-        });
-      }
-
-      const themeSelect = doc.getElementById('maker-theme-select');
-      if (themeSelect) {
-        themeSelect.addEventListener('change', () => {
-          applyThemePreset(themeSelect.value);
+          refresh();
         });
       }
     }
@@ -857,11 +833,7 @@
       const hydrated = hydrateFragmentToken(win, ui);
       state.section = resolveInitialSection(doc, hydrated ? hydrated.subpath : null);
       if (ui && typeof ui.applyTheme === 'function' && doc.documentElement) {
-        const currentTheme = ui.applyTheme(doc.documentElement.dataset.owoTheme || 'owo_brass');
-        const select = doc.getElementById('maker-theme-select');
-        if (select) {
-          select.value = currentTheme;
-        }
+        ui.applyTheme(doc.documentElement.dataset.owoTheme || 'owo_brass');
       }
       bindEvents();
       render();
@@ -876,8 +848,7 @@
       refresh,
       render,
       proposeConfig,
-      reviewApprovalCard,
-      applyThemePreset,
+      sendToPrint,
     });
   }
 
@@ -885,6 +856,8 @@
     VALID_SECTIONS,
     hydrateFragmentToken,
     parseToolPayload,
+    extractPrintableArtifact,
+    derivePlateOutputName,
     renderMakerToml,
     createController,
   });
