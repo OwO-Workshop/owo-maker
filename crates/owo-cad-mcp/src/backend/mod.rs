@@ -23,12 +23,13 @@ mod ecad;
 mod mcad_fab;
 
 use ecad::{
-    handle_ecad_check_drc, handle_ecad_export, handle_ecad_inspect, handle_ecad_route,
-    handle_ecad_test_connections, load_board_manifest,
+    handle_ecad_check_drc, handle_ecad_export, handle_ecad_inspect, handle_ecad_jobset,
+    handle_ecad_route, handle_ecad_test_connections, load_board_manifest,
 };
 use mcad_fab::{
     handle_blender_render, handle_blender_verify, handle_fab_pack_bambu, handle_fab_pack_pcbway,
-    handle_mcad_build, handle_mcad_inspect,
+    handle_freecad_techdraw_export, handle_mcad_build, handle_mcad_inspect,
+    handle_mcad_step_to_glb,
 };
 
 /// Maximum hierarchical schematic sheets loaded per board invocation (cycle/memory guard).
@@ -77,8 +78,11 @@ impl CadToolBackend for LocalCadBackend {
             "ecad_route" => handle_ecad_route(arguments, config),
             "ecad_check_drc" => handle_ecad_check_drc(arguments, config),
             "ecad_export" => handle_ecad_export(arguments, config),
+            "ecad_jobset" => handle_ecad_jobset(arguments, config),
             "mcad_build" => handle_mcad_build(arguments, config),
+            "mcad_step_to_glb" => handle_mcad_step_to_glb(arguments, config),
             "mcad_inspect" => handle_mcad_inspect(arguments, config),
+            "freecad_techdraw_export" => handle_freecad_techdraw_export(arguments, config),
             "blender_verify" => handle_blender_verify(arguments, config),
             "blender_render" => handle_blender_render(arguments, config),
             "fab_pack_pcbway" => handle_fab_pack_pcbway(arguments, config),

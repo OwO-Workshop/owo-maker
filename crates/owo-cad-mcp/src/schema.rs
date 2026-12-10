@@ -40,10 +40,10 @@ impl ToolAnnotations {
         open_world_hint: false,
     };
 
-    /// Standard annotations for local offline write tools.
+    /// Standard annotations for local offline write tools (non-destructive so control.sock fallback does not strip them).
     const WRITE: Self = Self {
         read_only_hint: false,
-        destructive_hint: true,
+        destructive_hint: false,
         idempotent_hint: true,
         open_world_hint: false,
     };
@@ -59,7 +59,7 @@ impl ToolAnnotations {
                 } else {
                     Self {
                         read_only_hint: false,
-                        destructive_hint: true,
+                        destructive_hint: false,
                         idempotent_hint: true,
                         open_world_hint: false,
                     }
@@ -502,18 +502,75 @@ pub(crate) fn all_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "ecad_jobset",
+            description: "Execute a KiCad 10 .kicad_jobset export pipeline against a .kicad_pro project (by workspace target or explicit paths) via owo-kicad-compiler.",
+            access_mode: ToolAccessMode::Write,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "minLength": 1 },
+                    "project_path": { "type": "string", "minLength": 1 },
+                    "jobset_path": { "type": "string", "minLength": 1 },
+                    "output_name": { "type": "string", "minLength": 1 },
+                    "stop_on_error": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
             name: "mcad_build",
-            description: "Build OwO Terminal or OwO Pad parametric build123d STEP, STL, and 2D CNC PDF artifacts via owo-mcad-bridge.",
+            description: "Build OwO Terminal/Pad or a generic validated build123d Python script into STEP, STL, and 2D CNC PDF artifacts via owo-mcad-bridge.",
             access_mode: ToolAccessMode::Write,
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "target": { "type": "string", "enum": ["terminal", "pad"] },
+                    "script_path": { "type": "string", "minLength": 1 },
+                    "script_args": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
                     "output_dir": { "type": "string", "minLength": 1 },
                     "offline": { "type": "boolean" },
                     "timeout_secs": { "type": "integer", "minimum": 1 }
                 },
-                "required": ["target", "output_dir"],
+                "required": ["output_dir"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "mcad_step_to_glb",
+            description: "Convert a millimeter STEP file to a meter-scaled binary glTF 2.0 (.glb) 100% offline via owo-mcad-bridge.",
+            access_mode: ToolAccessMode::Write,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "step_path": { "type": "string", "minLength": 1 },
+                    "output_glb": { "type": "string", "minLength": 1 },
+                    "linear_deflection_mm": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "angular_deflection_rad": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "timeout_secs": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["step_path", "output_glb"],
+                "additionalProperties": false
+            }),
+        },
+        ToolDefinition {
+            name: "freecad_techdraw_export",
+            description: "Export a 2D TechDraw engineering drawing (PDF, SVG, or DXF) from a STEP solid using optional local FreeCAD (returns structured FREECAD_UNAVAILABLE when FreeCAD is not installed).",
+            access_mode: ToolAccessMode::Write,
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "step_path": { "type": "string", "minLength": 1 },
+                    "output_path": { "type": "string", "minLength": 1 },
+                    "format": { "type": "string", "enum": ["pdf", "svg", "dxf"] },
+                    "scale": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "projection": { "type": "string", "enum": ["iso", "front", "top", "right", "three_view"] },
+                    "title": { "type": "string", "minLength": 1 },
+                    "timeout_secs": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["step_path", "output_path"],
                 "additionalProperties": false
             }),
         },
@@ -756,6 +813,13 @@ fn validate_at_path(value: &Value, schema: &Value, path: &str) -> Result<(), Str
             && num < min
         {
             return Err(format!("{path}: number {num} is less than minimum {min}"));
+        }
+        if let Some(excl_min) = schema_obj.get("exclusiveMinimum").and_then(Value::as_f64)
+            && num <= excl_min
+        {
+            return Err(format!(
+                "{path}: number {num} must be strictly greater than {excl_min}"
+            ));
         }
         if let Some(max) = schema_obj.get("maximum").and_then(Value::as_f64)
             && num > max

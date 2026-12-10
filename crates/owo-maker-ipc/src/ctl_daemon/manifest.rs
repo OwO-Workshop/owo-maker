@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use crate::service::{MAKER_COMMAND_MAPPINGS, all_service_tool_defs};
 
 /// Builds the complete `owo-ctl/v1` [`AbilityManifest`] for `service_id = "maker"`:
-/// all 22 Maker/CAD commands, `maker.run.state` metadata-only event, and 5 `maker` UI surfaces.
+/// all 25 Maker/CAD commands, `maker.run.state` metadata-only event, and 5 `maker` UI surfaces.
 #[must_use]
 pub fn build_maker_ability_manifest() -> AbilityManifest {
     let tool_defs = all_service_tool_defs(false);
@@ -93,10 +93,15 @@ pub fn build_maker_ability_manifest() -> AbilityManifest {
 
 fn command_risk_and_approval(cmd_name: &str) -> (RiskTier, bool) {
     match cmd_name {
-        "maker.config_propose" => (RiskTier::Privileged, false),
-        "maker.mcad_build"
-        | "maker.ecad_check_drc"
+        // Read-only by default (save_board = false/omitted); MakerService dynamically enforces
+        // write policy and approval staging when save_board = true.
+        "maker.ecad_check_drc" => (RiskTier::ReadOnly, false),
+        "maker.config_propose"
+        | "maker.mcad_build"
+        | "maker.mcad_step_to_glb"
+        | "maker.freecad_techdraw_export"
         | "maker.ecad_export"
+        | "maker.ecad_jobset"
         | "maker.ecad_route"
         | "maker.blender_render"
         | "maker.fab_pack_pcbway"

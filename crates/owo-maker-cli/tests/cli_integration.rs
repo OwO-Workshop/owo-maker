@@ -269,9 +269,9 @@ fn launchd_plist_template_matches_libexec_and_ticket_23_contract() -> Result<(),
 }
 
 #[test]
-fn ability_manifest_covers_all_22_commands_and_5_ui_surfaces() {
+fn ability_manifest_covers_all_25_commands_and_5_ui_surfaces() {
     let manifest = build_maker_ability_manifest();
-    assert_eq!(manifest.commands.len(), 22);
+    assert_eq!(manifest.commands.len(), 25);
     assert_eq!(manifest.commands.len(), MAKER_COMMAND_MAPPINGS.len());
     assert_eq!(manifest.surfaces.len(), 5);
 
@@ -279,11 +279,14 @@ fn ability_manifest_covers_all_22_commands_and_5_ui_surfaces() {
     for expected in [
         "maker.doctor",
         "maker.mcad_build",
+        "maker.mcad_step_to_glb",
         "maker.mcad_inspect",
         "maker.mcad_clash",
+        "maker.freecad_techdraw_export",
         "maker.ecad_inspect",
         "maker.ecad_check_drc",
         "maker.ecad_export",
+        "maker.ecad_jobset",
         "maker.ecad_route",
         "maker.blender_verify",
         "maker.blender_render",

@@ -19,6 +19,7 @@ import math
 import os
 import pathlib
 import struct
+import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -309,6 +310,67 @@ def command_build(target: str, output_dir: pathlib.Path, offline: bool) -> dict[
     raise BridgeError("INVALID_TARGET", f"Unsupported MCAD build target: {target!r}")
 
 
+def command_build_script(
+    script_path: pathlib.Path,
+    output_dir: pathlib.Path,
+    script_args: list[str],
+) -> dict[str, Any]:
+    """Run a generic validated `build123d` Python script into `output_dir` via explicit argv."""
+    reject_symlink_path(script_path, "script_path")
+    reject_symlink_path(output_dir, "output_dir")
+    resolved_script = _require_existing_file(script_path, "build123d script")
+    if resolved_script.suffix.lower() != ".py":
+        raise BridgeError("INVALID_SCRIPT", f"build123d script must end with .py: {resolved_script}")
+    resolved_dir = output_dir.resolve()
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+
+    env = dict(os.environ)
+    env["OWO_MCAD_OUTPUT_DIR"] = str(resolved_dir)
+    cmd = [sys.executable, str(resolved_script), "--output-dir", str(resolved_dir), *script_args]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(resolved_script.parent),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if len(detail) > 2048:
+            detail = detail[:2048] + "...(truncated)"
+        raise BridgeError(
+            "SCRIPT_EXEC_FAILED",
+            f"build123d script exited with code {proc.returncode}: {detail}",
+        )
+
+    exported_records: list[dict[str, Any]] = []
+    for path in sorted(resolved_dir.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        relpath = path.relative_to(resolved_dir).as_posix()
+        exported_records.append(_collect_exported_file_record(resolved_dir, relpath))
+
+    cad_engine = "build123d"
+    try:
+        import build123d as b3d  # type: ignore[import-not-found]
+
+        version = getattr(b3d, "__version__", "")
+        if version:
+            cad_engine = f"build123d {version}"
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "command": "build-script",
+        "script_path": str(resolved_script),
+        "output_dir": str(resolved_dir),
+        "cad_engine": cad_engine,
+        "exported_files": exported_records,
+    }
+
+
 def command_inspect(step_path: pathlib.Path) -> dict[str, Any]:
     """Inspect a STEP file and report MANIFOLD_SOLID_BREP count, solid count, validity, bbox, and volume."""
     resolved = _require_existing_file(step_path, "STEP file")
@@ -524,6 +586,13 @@ def _build_argument_parser() -> JsonArgumentParser:
     build_parser.add_argument("--output-dir", type=pathlib.Path, required=True)
     build_parser.add_argument("--offline", action="store_true", help="Run offline validation & fab pack only.")
 
+    script_parser = subparsers.add_parser(
+        "build-script", help="Run a generic validated build123d Python script into --output-dir."
+    )
+    script_parser.add_argument("--script", type=pathlib.Path, required=True)
+    script_parser.add_argument("--output-dir", type=pathlib.Path, required=True)
+    script_parser.add_argument("script_args", nargs="*", help="Extra arguments forwarded to the script.")
+
     inspect_parser = subparsers.add_parser("inspect", help="Inspect a STEP file via OpenCASCADE.")
     inspect_parser.add_argument("--step", type=pathlib.Path, required=True)
 
@@ -546,6 +615,11 @@ def _dispatch(argv: list[str] | None) -> dict[str, Any]:
     args = parser.parse_args(argv)
     if args.subcommand == "build":
         return command_build(args.target, args.output_dir, bool(args.offline))
+    if args.subcommand == "build-script":
+        forwarded = list(args.script_args)
+        if forwarded and forwarded[0] == "--":
+            forwarded = forwarded[1:]
+        return command_build_script(args.script, args.output_dir, forwarded)
     if args.subcommand == "inspect":
         return command_inspect(args.step)
     if args.subcommand == "clash":

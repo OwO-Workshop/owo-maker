@@ -17,14 +17,17 @@ use owo_cad_mcp::{
 };
 use serde_json::{Value, json};
 
-const EXPECTED_12_TOOLS: [&str; 12] = [
+const EXPECTED_15_TOOLS: [&str; 15] = [
     "cad_status",
     "ecad_inspect",
     "ecad_test_connections",
     "ecad_route",
     "ecad_check_drc",
     "ecad_export",
+    "ecad_jobset",
     "mcad_build",
+    "mcad_step_to_glb",
+    "freecad_techdraw_export",
     "mcad_inspect",
     "blender_verify",
     "blender_render",
@@ -32,10 +35,13 @@ const EXPECTED_12_TOOLS: [&str; 12] = [
     "fab_pack_bambu",
 ];
 
-const EXPECTED_WRITE_TOOLS: [&str; 6] = [
+const EXPECTED_WRITE_TOOLS: [&str; 9] = [
     "ecad_route",
     "ecad_export",
+    "ecad_jobset",
     "mcad_build",
+    "mcad_step_to_glb",
+    "freecad_techdraw_export",
     "blender_render",
     "fab_pack_pcbway",
     "fab_pack_bambu",
@@ -118,17 +124,18 @@ fn assert_recursive_additional_properties_false(schema: &Value, path: &str) {
 }
 
 #[test]
-fn twelve_tool_registry_enforces_open_world_false_and_strict_schemas() -> Result<(), String> {
+fn fifteen_tool_registry_enforces_open_world_false_non_destructive_and_strict_schemas()
+-> Result<(), String> {
     let rw_tools = tool_definitions_json(false);
     let ro_tools = tool_definitions_json(true);
-    assert_eq!(rw_tools.len(), 12);
+    assert_eq!(rw_tools.len(), 15);
     assert_eq!(ro_tools.len(), 6);
 
     let names: Vec<&str> = rw_tools
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
-    assert_eq!(names, EXPECTED_12_TOOLS);
+    assert_eq!(names, EXPECTED_15_TOOLS);
 
     for tool in &rw_tools {
         let name = tool["name"].as_str().unwrap_or("<unnamed>");
@@ -136,6 +143,11 @@ fn twelve_tool_registry_enforces_open_world_false_and_strict_schemas() -> Result
             tool["annotations"]["openWorldHint"],
             json!(false),
             "openWorldHint must be false on tool {name}"
+        );
+        assert_eq!(
+            tool["annotations"]["destructiveHint"],
+            json!(false),
+            "destructiveHint must be false on non-destructive tool {name}"
         );
         assert_recursive_additional_properties_false(&tool["inputSchema"], name);
     }
@@ -145,12 +157,14 @@ fn twelve_tool_registry_enforces_open_world_false_and_strict_schemas() -> Result
         .find(|t| t["name"] == "ecad_check_drc")
         .ok_or("missing ecad_check_drc in rw")?;
     assert_eq!(drc_rw["annotations"]["readOnlyHint"], json!(false));
+    assert_eq!(drc_rw["annotations"]["destructiveHint"], json!(false));
 
     let drc_ro = ro_tools
         .iter()
         .find(|t| t["name"] == "ecad_check_drc")
         .ok_or("missing ecad_check_drc in ro")?;
     assert_eq!(drc_ro["annotations"]["readOnlyHint"], json!(true));
+    assert_eq!(drc_ro["annotations"]["destructiveHint"], json!(false));
 
     Ok(())
 }

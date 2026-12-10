@@ -19,12 +19,13 @@ pub use error::{KicadCompilerError, KicadCompilerResult};
 pub use ops::{
     AssemblySide, BoardStatsReport, BomExportOptions, DEFAULT_RENDER_HEIGHT_PX,
     DEFAULT_RENDER_WIDTH_PX, DrcReport, DrcRunOutput, DrcViolation, ErcReport, ErcSheetReport,
-    ErcViolation, ExportedPdfs, GerbersAndDrillOutput, PCBWAY_FOUR_LAYER_GERBER_LIST,
-    RefilledBoard, RenderBoardOptions, RenderQuality, RenderSide, build_export_bom_args,
-    build_export_drill_args, build_export_gerbers_args, build_export_glb_args,
-    build_export_ipcd356_args, build_export_pcb_assembly_pdf_args, build_export_pos_args,
-    build_export_sch_pdf_args, build_export_stats_args, build_export_step_args, build_pcb_drc_args,
-    build_render_board_args, build_sch_erc_args, build_sch_netlist_args,
+    ErcViolation, ExportedPdfs, GerbersAndDrillOutput, JobsetRunOptions, JobsetRunOutput,
+    PCBWAY_FOUR_LAYER_GERBER_LIST, RefilledBoard, RenderBoardOptions, RenderQuality, RenderSide,
+    build_export_bom_args, build_export_drill_args, build_export_gerbers_args,
+    build_export_glb_args, build_export_ipcd356_args, build_export_pcb_assembly_pdf_args,
+    build_export_pos_args, build_export_sch_pdf_args, build_export_stats_args,
+    build_export_step_args, build_jobset_run_args, build_pcb_drc_args, build_render_board_args,
+    build_sch_erc_args, build_sch_netlist_args,
 };
 pub use pcbway::{
     BomMountType, BomRow, CplRow, FabNotesSpec, NormalizedGerberFile, PcbWayCamOutput,
