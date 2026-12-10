@@ -96,6 +96,30 @@ pub struct BuildMcadReport {
     pub exported_files: Vec<ExportedFileRecord>,
 }
 
+/// Request to run a generic validated `build123d` Python script into an isolated output directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildMcadScriptRequest {
+    /// Path to the `.py` `build123d` script inside the workspace.
+    pub script_path: PathBuf,
+    /// Output directory receiving exported `.step`, `.stl`, `.pdf`, or other artifacts.
+    pub output_dir: PathBuf,
+    /// Optional extra CLI arguments forwarded verbatim after `--output-dir <dir>` (zero shell interpolation).
+    pub script_args: Vec<String>,
+}
+
+/// Structured report returned by [`crate::build_mcad_script`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildMcadScriptReport {
+    /// Resolved path of the executed `build123d` script.
+    pub script_path: PathBuf,
+    /// Resolved output directory containing generated files.
+    pub output_dir: PathBuf,
+    /// CAD engine version string reported by the bridge.
+    pub cad_engine: String,
+    /// Complete inventory of exported files found in `output_dir` with byte sizes and SHA-256 digests.
+    pub exported_files: Vec<ExportedFileRecord>,
+}
+
 /// Request to inspect a STEP file via OpenCASCADE.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InspectStepRequest {

@@ -8,8 +8,8 @@ use owo_cad_core::connectivity::{evaluate_connectivity_with_base_dir, parse_conn
 use owo_cad_core::ir::{DesignIr, parse_kicad_netlist, parse_kicad_pcb, parse_kicad_sch};
 use owo_cad_core::linter::{LintConfig, lint_design};
 use owo_kicad_compiler::{
-    BomExportOptions, BomRow, FabNotesSpec, KicadRunner, KicadRunnerConfig, PcbWayCamRequest,
-    RenderBoardOptions, RenderQuality, RenderSide,
+    BomExportOptions, BomRow, FabNotesSpec, JobsetRunOptions, KicadRunner, KicadRunnerConfig,
+    PcbWayCamRequest, RenderBoardOptions, RenderQuality, RenderSide,
 };
 use owo_route::{LayoutLockfile, route_layout_toml, write_routed_project};
 use serde_json::{Map, Value, json};
@@ -21,8 +21,8 @@ use crate::manifest::{BoardManifest, DEFAULT_BOARD_MANIFEST_RELPATH, parse_board
 use super::mcad_fab::parse_opt_typed;
 use super::{
     MAX_HIERARCHICAL_SHEETS, opt_bool, opt_clean_path, opt_str, opt_u32, read_bounded_utf8_file,
-    req_str, resolve_clean_path, resolve_manifest_workspace_path, resolve_path_array,
-    resolve_path_buf, to_json_value, validate_safe_leaf_segment,
+    reject_symlinks_in_path, req_str, resolve_clean_path, resolve_manifest_workspace_path,
+    resolve_path_array, resolve_path_buf, to_json_value, validate_safe_leaf_segment,
 };
 
 pub(super) fn load_board_manifest(workspace_root: &Path) -> Result<BoardManifest, ToolDomainError> {
@@ -753,4 +753,83 @@ pub(super) fn handle_ecad_export(
         "drc_clean": refilled.drc_report().is_clean(),
         "exports": Value::Object(exported),
     }))
+}
+
+/// Tool 13: `ecad_jobset` — executes a KiCad 10 `.kicad_jobset` pipeline against a `.kicad_pro` project.
+pub(super) fn handle_ecad_jobset(
+    args: &Value,
+    config: &ServerConfig,
+) -> Result<Value, ToolDomainError> {
+    let mut project_path =
+        opt_clean_path(args, "project_path", &config.workspace_root, "project_path")?;
+    let mut jobset_path =
+        opt_clean_path(args, "jobset_path", &config.workspace_root, "jobset_path")?;
+
+    if let Some(target_name) = opt_str(args, "target") {
+        let manifest = load_board_manifest(&config.workspace_root)?;
+        let ecad = manifest.ecad_target(target_name)?;
+        if project_path.is_none() {
+            project_path = Some(resolve_manifest_workspace_path(
+                &config.workspace_root,
+                &ecad.project,
+                "manifest.ecad.project",
+            )?);
+        }
+        if jobset_path.is_none() {
+            jobset_path = Some(resolve_manifest_workspace_path(
+                &config.workspace_root,
+                &ecad.jobset,
+                "manifest.ecad.jobset",
+            )?);
+        }
+    }
+
+    let project_path = project_path.ok_or_else(|| {
+        ToolDomainError::new(
+            "INVALID_INPUT",
+            "ecad_jobset requires 'target' or explicit 'project_path' and 'jobset_path'",
+        )
+    })?;
+    let jobset_path = jobset_path.ok_or_else(|| {
+        ToolDomainError::new(
+            "INVALID_INPUT",
+            "ecad_jobset requires 'target' or explicit 'project_path' and 'jobset_path'",
+        )
+    })?;
+
+    for (path, expected_ext, label) in [
+        (&project_path, "kicad_pro", "project_path"),
+        (&jobset_path, "kicad_jobset", "jobset_path"),
+    ] {
+        reject_symlinks_in_path(path, &config.workspace_root, label)?;
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
+        if !ext_ok {
+            return Err(ToolDomainError::new(
+                "INVALID_PATH",
+                format!(
+                    "{label} `{}` must end with `.{expected_ext}`",
+                    path.display()
+                ),
+            ));
+        }
+    }
+
+    let options = JobsetRunOptions {
+        stop_on_error: opt_bool(args, "stop_on_error", false),
+        output_name: opt_str(args, "output_name").map(str::to_owned),
+    };
+    options
+        .validate()
+        .map_err(|err| ToolDomainError::new("INVALID_ARGS", err.to_string()))?;
+
+    let runner = KicadRunner::discover(KicadRunnerConfig::for_workspace(&config.workspace_root))
+        .map_err(|err| ToolDomainError::new("KICAD_UNAVAILABLE", err.to_string()))?;
+    let report = runner
+        .run_jobset(&project_path, &jobset_path, &options)
+        .map_err(|err| ToolDomainError::new("KICAD_JOBSET_ERROR", err.to_string()))?;
+
+    to_json_value(&report, "jobset_run_output")
 }

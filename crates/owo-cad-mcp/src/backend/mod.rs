@@ -1,4 +1,4 @@
-//! Production [`CadToolBackend`] wiring all 12 MCP tools across the 7 offline OwO Maker hardware crates.
+//! Production [`CadToolBackend`] wiring all 15 MCP tools across the 7 offline OwO Maker hardware crates.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -23,12 +23,13 @@ mod ecad;
 mod mcad_fab;
 
 use ecad::{
-    handle_ecad_check_drc, handle_ecad_export, handle_ecad_inspect, handle_ecad_route,
-    handle_ecad_test_connections, load_board_manifest,
+    handle_ecad_check_drc, handle_ecad_export, handle_ecad_inspect, handle_ecad_jobset,
+    handle_ecad_route, handle_ecad_test_connections, load_board_manifest,
 };
 use mcad_fab::{
     handle_blender_render, handle_blender_verify, handle_fab_pack_bambu, handle_fab_pack_pcbway,
-    handle_mcad_build, handle_mcad_inspect,
+    handle_freecad_techdraw_export, handle_mcad_build, handle_mcad_inspect,
+    handle_mcad_step_to_glb,
 };
 
 /// Maximum hierarchical schematic sheets loaded per board invocation (cycle/memory guard).
@@ -52,7 +53,7 @@ const MACOS_O_NOFOLLOW: i32 = 0x0100;
 /// macOS `O_NONBLOCK` open flag (`<sys/fcntl.h>`) preventing FIFO open hangs on the stdio thread.
 const MACOS_O_NONBLOCK: i32 = 0x0004;
 
-/// Production backend executing all 12 OwO Maker MCP tools locally with zero network I/O.
+/// Production backend executing all 15 OwO Maker MCP tools locally with zero network I/O.
 #[derive(Debug, Default, Clone)]
 pub struct LocalCadBackend;
 
@@ -77,8 +78,11 @@ impl CadToolBackend for LocalCadBackend {
             "ecad_route" => handle_ecad_route(arguments, config),
             "ecad_check_drc" => handle_ecad_check_drc(arguments, config),
             "ecad_export" => handle_ecad_export(arguments, config),
+            "ecad_jobset" => handle_ecad_jobset(arguments, config),
             "mcad_build" => handle_mcad_build(arguments, config),
+            "mcad_step_to_glb" => handle_mcad_step_to_glb(arguments, config),
             "mcad_inspect" => handle_mcad_inspect(arguments, config),
+            "freecad_techdraw_export" => handle_freecad_techdraw_export(arguments, config),
             "blender_verify" => handle_blender_verify(arguments, config),
             "blender_render" => handle_blender_render(arguments, config),
             "fab_pack_pcbway" => handle_fab_pack_pcbway(arguments, config),
@@ -121,6 +125,53 @@ pub(super) fn reject_forbidden_temp_root(path: &Path, label: &str) -> Result<(),
                 format!("{label} targets forbidden shared system temp root '{forbidden}'"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Rejects any symlink on `path` itself or on any intermediate directory component inside
+/// `workspace_root` (catching `symlink_dir/child` escapes while allowing macOS system root symlinks
+/// such as `/var -> /private/var` above the canonical workspace root).
+pub(super) fn reject_symlinks_in_path(
+    path: &Path,
+    workspace_root: &Path,
+    label: &str,
+) -> Result<(), ToolDomainError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ToolDomainError::new(
+            "SYMLINK_REJECTED",
+            format!("{label} `{}` must not be a symlink", path.display()),
+        ));
+    }
+    let canonical_ws = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    if let Ok(rel) = path.strip_prefix(&canonical_ws) {
+        let mut cursor = canonical_ws.clone();
+        for comp in rel.components() {
+            cursor.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&cursor)
+                && meta.file_type().is_symlink()
+            {
+                return Err(ToolDomainError::new(
+                    "SYMLINK_REJECTED",
+                    format!("{label} traverses symlink component `{}`", cursor.display()),
+                ));
+            }
+        }
+    } else if let Some(parent) = path.parent()
+        && let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ToolDomainError::new(
+            "SYMLINK_REJECTED",
+            format!(
+                "{label} parent directory `{}` must not be a symlink",
+                parent.display()
+            ),
+        ));
     }
     Ok(())
 }

@@ -230,3 +230,65 @@ def test_clash_and_step_to_glb_reject_non_finite_floats_and_path_collision(
     assert rc_nan != 0
     assert nan_payload["ok"] is False
     assert nan_payload["error_code"] == "INVALID_ARGUMENTS"
+
+
+def test_build_script_runs_generic_python_script_and_rejects_symlinks_and_non_py(
+    tmp_path: pathlib.Path,
+) -> None:
+    script = tmp_path / "custom_part.py"
+    script.write_text(
+        "import argparse, pathlib\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--output-dir', required=True)\n"
+        "p.add_argument('--tag', default='v1')\n"
+        "a = p.parse_args()\n"
+        "out = pathlib.Path(a.output_dir) / f'part_{a.tag}.txt'\n"
+        "out.write_text('hello-mcad', encoding='utf-8')\n"
+        "print('noisy script stdout must not break JSON envelope')\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+    rc, payload, _ = _run_bridge(
+        "build-script",
+        "--script",
+        str(script),
+        "--output-dir",
+        str(out_dir),
+        "--",
+        "--tag",
+        "rev2",
+    )
+    assert rc == 0
+    assert payload["ok"] is True
+    assert payload["command"] == "build-script"
+    assert len(payload["exported_files"]) == 1
+    assert payload["exported_files"][0]["relpath"] == "part_rev2.txt"
+
+    # Non-.py script must fail closed.
+    bad_ext = tmp_path / "not_python.sh"
+    bad_ext.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    rc_ext, ext_payload, _ = _run_bridge(
+        "build-script", "--script", str(bad_ext), "--output-dir", str(out_dir)
+    )
+    assert rc_ext != 0
+    assert ext_payload["ok"] is False
+    assert ext_payload["error_code"] == "INVALID_SCRIPT"
+
+    # Symlink script must fail closed.
+    link_script = tmp_path / "link.py"
+    link_script.symlink_to(script)
+    rc_link, link_payload, _ = _run_bridge(
+        "build-script", "--script", str(link_script), "--output-dir", str(out_dir)
+    )
+    assert rc_link != 0
+    assert link_payload["ok"] is False
+    assert link_payload["error_code"] == "SYMLINK_REJECTED"
+
+    # Overriding --output-dir via script_args must fail closed.
+    for bad_args in (["--output-dir", str(tmp_path / "evil")], [f"--output-dir={tmp_path / 'evil'}"]):
+        rc_bad, bad_payload, _ = _run_bridge(
+            "build-script", "--script", str(script), "--output-dir", str(out_dir), "--", *bad_args
+        )
+        assert rc_bad != 0
+        assert bad_payload["ok"] is False
+        assert bad_payload["error_code"] == "INVALID_ARGUMENTS"

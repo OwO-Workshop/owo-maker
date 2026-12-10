@@ -1,4 +1,4 @@
-//! Integration tests for Ticket #23: `owo-ctl/v1` daemon client, 22-command `AbilityManifest`,
+//! Integration tests for Ticket #23: `owo-ctl/v1` daemon client, 25-command `AbilityManifest`,
 //! Pillar 5 `approval_token` binding, `RULE-036` secret rejection, `launchd` socket adoption,
 //! non-blocking `command.invoke` + `ping`/`update.prepare`/`update.drain`, echo suppression,
 //! `SecurityHalted` fail-closed behavior, and `hub.draining` fast reconnect.
@@ -217,13 +217,13 @@ fn read_until_res(
 }
 
 #[test]
-fn ability_manifest_exposes_all_22_commands_events_and_surfaces_and_validates() -> TestResult {
+fn ability_manifest_exposes_all_25_commands_events_and_surfaces_and_validates() -> TestResult {
     let manifest = build_maker_ability_manifest();
     manifest
         .validate()
         .map_err(|e| format!("manifest validation failed: {e}"))?;
 
-    assert_eq!(manifest.commands.len(), 22);
+    assert_eq!(manifest.commands.len(), 25);
     for &(cmd, wire) in &MAKER_COMMAND_MAPPINGS {
         assert_eq!(command_to_wire_tool(cmd), Some(wire));
         assert_eq!(wire_to_command_name(wire), Some(cmd));
@@ -380,7 +380,7 @@ fn full_duplex_ctl_daemon_non_blocking_invoke_ping_prepare_and_drain() -> TestRe
     assert_eq!(reg_params["service_id"], "maker");
     assert_eq!(
         reg_params["abilities"]["commands"].as_array().map(Vec::len),
-        Some(22)
+        Some(25)
     );
 
     let mut stream = session.into_inner();

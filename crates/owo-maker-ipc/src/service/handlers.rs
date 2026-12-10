@@ -753,6 +753,16 @@ impl<B: CadToolBackend> MakerService<B> {
             ));
         }
 
+        // A KiCad .kicad_jobset defines its own output paths inside the project directory, so
+        // escalate fail-closed when allow_unapproved_writes = false.
+        if wire_name == "owo_maker_ecad_jobset" {
+            return Some((
+                "executes KiCad .kicad_jobset pipeline against project baselines (allow_unapproved_writes = false)"
+                    .to_owned(),
+                targets,
+            ));
+        }
+
         if policy.tier == PolicyTier::PromptUser {
             return Some((
                 "services.maker.mode = prompt-user requires human Micro-Approval Card confirmation"

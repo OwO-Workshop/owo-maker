@@ -12,7 +12,8 @@ use serde::de::DeserializeOwned;
 use crate::error::{McadBridgeError, McadBridgeResult};
 use crate::types::{
     BambuPlateReport, BambuPlateRequest, BrepClashReport, BrepClashRequest, BuildMcadReport,
-    BuildMcadRequest, InspectStepRequest, StepInspectReport, StepToGlbReport, StepToGlbRequest,
+    BuildMcadRequest, BuildMcadScriptReport, BuildMcadScriptRequest, InspectStepRequest,
+    StepInspectReport, StepToGlbReport, StepToGlbRequest,
 };
 
 /// Default wall-clock timeout for headless OpenCASCADE / `build123d` bridge calls (5 minutes).
@@ -510,6 +511,50 @@ pub fn build_mcad(
     ];
     if request.offline {
         args.push(OsString::from("--offline"));
+    }
+
+    invoke_python_bridge(config, MCAD_BRIDGE_SCRIPT_RELPATH, args)
+}
+
+/// Runs a generic validated `build123d` Python script headlessly into `request.output_dir`.
+pub fn build_mcad_script(
+    config: &McadBridgeConfig,
+    request: &BuildMcadScriptRequest,
+) -> McadBridgeResult<BuildMcadScriptReport> {
+    let script_path = resolve_and_validate_path(&request.script_path, "script_path", false)?;
+    let ext_ok = script_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("py"));
+    if !ext_ok {
+        return Err(McadBridgeError::InvalidRequest {
+            reason: format!(
+                "script_path `{}` must have `.py` extension",
+                script_path.display()
+            ),
+        });
+    }
+    let output_dir = resolve_and_validate_path(&request.output_dir, "output_dir", true)?;
+
+    for (idx, arg) in request.script_args.iter().enumerate() {
+        validate_plain_text(arg, &format!("script_args[{idx}]"))?;
+        if arg == "--output-dir" || arg.starts_with("--output-dir=") {
+            return Err(McadBridgeError::InvalidRequest {
+                reason: format!("script_args[{idx}] must not override managed --output-dir flag"),
+            });
+        }
+    }
+
+    let mut args: Vec<OsString> = vec![
+        OsString::from("build-script"),
+        format_flag_arg("--script", script_path.as_os_str()),
+        format_flag_arg("--output-dir", output_dir.as_os_str()),
+    ];
+    if !request.script_args.is_empty() {
+        args.push(OsString::from("--"));
+        for arg in &request.script_args {
+            args.push(OsString::from(arg));
+        }
     }
 
     invoke_python_bridge(config, MCAD_BRIDGE_SCRIPT_RELPATH, args)

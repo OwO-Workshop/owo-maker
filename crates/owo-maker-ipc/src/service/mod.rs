@@ -69,14 +69,19 @@ const FROZEN_BASELINE_EXTENSIONS: [&str; 5] =
     ["step", "stp", "kicad_pcb", "kicad_sch", "kicad_pro"];
 
 /// Static mapping between canonical `maker.<action>` command names and `owo_maker_*` wire tool names.
-pub const MAKER_COMMAND_MAPPINGS: [(&str, &str); 22] = [
+pub const MAKER_COMMAND_MAPPINGS: [(&str, &str); 25] = [
     ("maker.version", "owo_maker_version"),
     ("maker.health", "owo_maker_health"),
     ("maker.doctor", "owo_maker_doctor"),
     ("maker.status", "owo_maker_status"),
     ("maker.mcad_build", "owo_maker_mcad_build"),
+    ("maker.mcad_step_to_glb", "owo_maker_mcad_step_to_glb"),
     ("maker.mcad_inspect", "owo_maker_mcad_inspect"),
     ("maker.mcad_clash", "owo_maker_mcad_clash"),
+    (
+        "maker.freecad_techdraw_export",
+        "owo_maker_freecad_techdraw_export",
+    ),
     ("maker.ecad_inspect", "owo_maker_ecad_inspect"),
     (
         "maker.ecad_test_connections",
@@ -84,6 +89,7 @@ pub const MAKER_COMMAND_MAPPINGS: [(&str, &str); 22] = [
     ),
     ("maker.ecad_check_drc", "owo_maker_ecad_check_drc"),
     ("maker.ecad_export", "owo_maker_ecad_export"),
+    ("maker.ecad_jobset", "owo_maker_ecad_jobset"),
     ("maker.ecad_route", "owo_maker_ecad_route"),
     ("maker.blender_verify", "owo_maker_blender_verify"),
     ("maker.blender_render", "owo_maker_blender_render"),
@@ -98,15 +104,21 @@ pub const MAKER_COMMAND_MAPPINGS: [(&str, &str); 22] = [
 ];
 
 /// Static mapping between canonical `owo_maker_*` wire names and underlying `owo-cad-mcp` tool names.
-const CAD_TOOL_MAPPINGS: [(&str, &str); 12] = [
+const CAD_TOOL_MAPPINGS: [(&str, &str); 15] = [
     ("owo_maker_status", "cad_status"),
     ("owo_maker_ecad_inspect", "ecad_inspect"),
     ("owo_maker_ecad_test_connections", "ecad_test_connections"),
     ("owo_maker_ecad_route", "ecad_route"),
     ("owo_maker_ecad_check_drc", "ecad_check_drc"),
     ("owo_maker_ecad_export", "ecad_export"),
+    ("owo_maker_ecad_jobset", "ecad_jobset"),
     ("owo_maker_mcad_build", "mcad_build"),
+    ("owo_maker_mcad_step_to_glb", "mcad_step_to_glb"),
     ("owo_maker_mcad_inspect", "mcad_inspect"),
+    (
+        "owo_maker_freecad_techdraw_export",
+        "freecad_techdraw_export",
+    ),
     ("owo_maker_blender_verify", "blender_verify"),
     ("owo_maker_blender_render", "blender_render"),
     ("owo_maker_fab_pack_pcbway", "fab_pack_pcbway"),

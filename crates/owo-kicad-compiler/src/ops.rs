@@ -479,6 +479,52 @@ pub struct BoardStatsReport {
     pub raw: serde_json::Value,
 }
 
+/// Options governing headless `kicad-cli jobset run` execution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobsetRunOptions {
+    /// Stop processing jobs sequentially on the first failure (`--stop-on-error`).
+    pub stop_on_error: bool,
+    /// Optional single jobset output name (`--output <name>`). Omit to run all outputs.
+    pub output_name: Option<String>,
+}
+
+impl JobsetRunOptions {
+    /// Validates user-supplied jobset options fail-closed against control/flag injection.
+    pub fn validate(&self) -> KicadCompilerResult<()> {
+        if let Some(ref name) = self.output_name
+            && (name.is_empty()
+                || name.starts_with('-')
+                || name.contains('/')
+                || name.contains('\\')
+                || name.chars().any(char::is_control))
+        {
+            return Err(KicadCompilerError::InvalidInput {
+                reason: format!(
+                    "jobset output_name `{name}` must be non-empty without leading '-', path separators, or control characters"
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Structured result returned by [`KicadRunner::run_jobset`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobsetRunOutput {
+    /// Canonical `.kicad_pro` project file passed to `kicad-cli jobset run`.
+    pub project_path: PathBuf,
+    /// Canonical `.kicad_jobset` file executed.
+    pub jobset_path: PathBuf,
+    /// Optional single output name requested.
+    pub output_name: Option<String>,
+    /// Whether `--stop-on-error` was passed.
+    pub stop_on_error: bool,
+    /// Captured `kicad-cli` stdout.
+    pub stdout: String,
+    /// Captured `kicad-cli` stderr.
+    pub stderr: String,
+}
+
 /// Builds exact CLI args for `kicad-cli sch erc --severity-all --format json --units mm -o <out.json> <sch>`.
 pub fn build_sch_erc_args(sch_path: &Path, output_json: &Path) -> Vec<OsString> {
     let mut args = os_args(&[
@@ -748,6 +794,26 @@ pub fn build_export_ipcd356_args(pcb_path: &Path, output_d356: &Path) -> Vec<OsS
     let mut args = os_args(&["pcb", "export", "ipcd356", "-o"]);
     args.push(output_d356.as_os_str().to_os_string());
     args.push(pcb_path.as_os_str().to_os_string());
+    args
+}
+
+/// Builds exact CLI args for `kicad-cli jobset run [--stop-on-error] --file <jobset> [--output <name>] <project>`.
+pub fn build_jobset_run_args(
+    project_path: &Path,
+    jobset_path: &Path,
+    options: &JobsetRunOptions,
+) -> Vec<OsString> {
+    let mut args = os_args(&["jobset", "run"]);
+    if options.stop_on_error {
+        args.push(OsString::from("--stop-on-error"));
+    }
+    args.push(OsString::from("--file"));
+    args.push(jobset_path.as_os_str().to_os_string());
+    if let Some(ref output_name) = options.output_name {
+        args.push(OsString::from("--output"));
+        args.push(OsString::from(output_name));
+    }
+    args.push(project_path.as_os_str().to_os_string());
     args
 }
 
@@ -1423,6 +1489,68 @@ impl KicadRunner {
             output_d356,
             |out| build_export_ipcd356_args(&canonical_pcb, out),
         )
+    }
+
+    /// Executes a KiCad 10 `.kicad_jobset` pipeline against a `.kicad_pro` project file.
+    pub fn run_jobset(
+        &self,
+        project_path: &Path,
+        jobset_path: &Path,
+        options: &JobsetRunOptions,
+    ) -> KicadCompilerResult<JobsetRunOutput> {
+        options.validate()?;
+        for (path, expected_ext, label) in [
+            (project_path, "kicad_pro", "KiCad project file"),
+            (jobset_path, "kicad_jobset", "KiCad jobset file"),
+        ] {
+            let meta = fs::symlink_metadata(path).map_err(|err| {
+                if err.kind() == ErrorKind::NotFound {
+                    KicadCompilerError::InvalidInput {
+                        reason: format!("{label} does not exist: `{}`", path.display()),
+                    }
+                } else {
+                    KicadCompilerError::Io {
+                        context: "inspect KiCad jobset input",
+                        source: err,
+                    }
+                }
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(KicadCompilerError::InvalidInput {
+                    reason: format!("{label} must not be a symlink: `{}`", path.display()),
+                });
+            }
+            let ext_ok = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
+            if !ext_ok {
+                return Err(KicadCompilerError::InvalidInput {
+                    reason: format!(
+                        "{label} `{}` must have `.{expected_ext}` extension",
+                        path.display()
+                    ),
+                });
+            }
+        }
+
+        let canonical_project = ensure_input_file(project_path, "KiCad project file")?;
+        let canonical_jobset = ensure_input_file(jobset_path, "KiCad jobset file")?;
+        let args = build_jobset_run_args(&canonical_project, &canonical_jobset, options);
+        let output = self.run_serialized(
+            "jobset run",
+            &args,
+            canonical_project.parent(),
+            &EXPORT_ALLOWED_EXIT_CODES,
+        )?;
+        Ok(JobsetRunOutput {
+            project_path: canonical_project,
+            jobset_path: canonical_jobset,
+            output_name: options.output_name.clone(),
+            stop_on_error: options.stop_on_error,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }
 

@@ -89,23 +89,7 @@ pub fn tool_invocation_requires_write(wire_name: &str, arguments: &Value) -> boo
 }
 
 pub(super) fn is_long_running_tool(wire_name: &str) -> bool {
-    matches!(
-        normalize_wire_tool_alias(wire_name),
-        "owo_maker_mcad_build"
-            | "owo_maker_mcad_inspect"
-            | "owo_maker_mcad_clash"
-            | "owo_maker_ecad_inspect"
-            | "owo_maker_ecad_test_connections"
-            | "owo_maker_ecad_route"
-            | "owo_maker_ecad_check_drc"
-            | "owo_maker_ecad_export"
-            | "owo_maker_blender_verify"
-            | "owo_maker_blender_render"
-            | "owo_maker_dfm_check"
-            | "owo_maker_dfm_gates"
-            | "owo_maker_fab_pack_pcbway"
-            | "owo_maker_fab_pack_bambu"
-    )
+    run_category_for_tool(wire_name).is_some()
 }
 
 pub(super) fn summary_state_str(state: SummaryState) -> &'static str {
@@ -183,6 +167,15 @@ pub(super) fn extract_print_handoff(
     })
 }
 
+fn ensure_draft_2020_12(mut schema: Value) -> Value {
+    if let Some(obj) = schema.as_object_mut() {
+        obj.entry("$schema".to_owned()).or_insert_with(|| {
+            Value::String("https://json-schema.org/draft/2020-12/schema".to_owned())
+        });
+    }
+    schema
+}
+
 /// Builds the full `owo_maker_*` Service RPC v1 tool catalog from `owo-cad-mcp` plus Pillar 5 tools.
 #[must_use]
 pub fn all_service_tool_defs(read_only: bool) -> Vec<ServiceToolDef> {
@@ -212,7 +205,7 @@ pub fn all_service_tool_defs(read_only: bool) -> Vec<ServiceToolDef> {
             .get("annotations")
             .and_then(|a| a.get("destructiveHint"))
             .and_then(Value::as_bool)
-            .unwrap_or(!read_only_hint);
+            .unwrap_or(false);
         defs.push(ServiceToolDef {
             name: wire_name.to_owned(),
             description,
@@ -276,7 +269,7 @@ pub fn all_service_tool_defs(read_only: bool) -> Vec<ServiceToolDef> {
             .to_owned(),
         input_schema: config_propose_schema(),
         read_only: false,
-        destructive: true,
+        destructive: false,
     });
     defs.push(ServiceToolDef {
         name: "owo_maker_approvals_list".to_owned(),
@@ -303,17 +296,27 @@ pub fn all_service_tool_defs(read_only: bool) -> Vec<ServiceToolDef> {
         destructive: false,
     });
 
+    for def in &mut defs {
+        def.input_schema =
+            ensure_draft_2020_12(std::mem::replace(&mut def.input_schema, Value::Null));
+    }
+
     defs
 }
 
 pub(super) fn run_category_for_tool(wire_name: &str) -> Option<&'static str> {
     match normalize_wire_tool_alias(wire_name) {
-        "owo_maker_mcad_build" | "owo_maker_mcad_inspect" | "owo_maker_mcad_clash" => Some("mcad"),
+        "owo_maker_mcad_build"
+        | "owo_maker_mcad_step_to_glb"
+        | "owo_maker_mcad_inspect"
+        | "owo_maker_mcad_clash"
+        | "owo_maker_freecad_techdraw_export" => Some("mcad"),
         "owo_maker_ecad_inspect"
         | "owo_maker_ecad_test_connections"
         | "owo_maker_ecad_route"
         | "owo_maker_ecad_check_drc"
-        | "owo_maker_ecad_export" => Some("ecad"),
+        | "owo_maker_ecad_export"
+        | "owo_maker_ecad_jobset" => Some("ecad"),
         "owo_maker_dfm_check"
         | "owo_maker_dfm_gates"
         | "owo_maker_fab_pack_pcbway"
@@ -518,9 +521,17 @@ pub(super) fn extract_target_paths(wire_name: &str, arguments: &Value) -> Vec<St
         return paths;
     };
 
-    for key in ["output_dir", "output_path"] {
+    for key in ["output_dir", "output_path", "output_glb"] {
         if let Some(val) = obj.get(key).and_then(Value::as_str) {
             paths.push(val.to_owned());
+        }
+    }
+
+    if wire_name == "owo_maker_ecad_jobset" {
+        for key in ["project_path", "jobset_path", "target"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                paths.push(val.to_owned());
+            }
         }
     }
 
