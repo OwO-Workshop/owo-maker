@@ -109,6 +109,9 @@ jobs:
           cargo test --workspace --locked
           cargo deny --locked check
 
+      - name: ADR-0001 native-first vetting & structural ratchet gate
+        run: python3 scripts/check-override-ratchet.py
+
       - name: Run UI asset & CSP lint check
         run: ./scripts/lint-ui.sh
 
