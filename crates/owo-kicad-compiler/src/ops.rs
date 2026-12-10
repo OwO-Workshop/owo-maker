@@ -5,13 +5,13 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use owo_cad_fs::{atomic_write_private, ensure_private_dir};
+use owo_cad_fs::{ProcessOutput, atomic_write_private, ensure_private_dir};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{KicadCompilerError, KicadCompilerResult};
 use crate::runner::{
-    KicadRunner, compute_sha256, read_bounded_regular_file, reject_forbidden_system_temp_dir,
-    split_target_output_path,
+    KicadRunner, compute_sha256, extract_diagnostic_excerpt, read_bounded_regular_file,
+    reject_forbidden_system_temp_dir, split_target_output_path,
 };
 
 /// Exit codes accepted from `kicad-cli sch erc` and `kicad-cli pcb drc`.
@@ -1090,10 +1090,11 @@ impl KicadRunner {
             None
         };
 
+        let exit_code = require_exit_code("pcb drc", &output)?;
         Ok(DrcRunOutput {
             report,
             refilled_board,
-            exit_code: output.exit_code.unwrap_or(0),
+            exit_code,
         })
     }
 
@@ -1482,4 +1483,54 @@ pub(crate) fn validate_prefix(prefix: &str) -> KicadCompilerResult<()> {
         });
     }
     Ok(())
+}
+
+/// Extracts a concrete process exit code, failing closed when the process was terminated by signal.
+fn require_exit_code(operation: &'static str, output: &ProcessOutput) -> KicadCompilerResult<i32> {
+    output
+        .exit_code
+        .ok_or_else(|| KicadCompilerError::CommandFailed {
+            operation,
+            exit_code: None,
+            signal: output.signal,
+            stderr_excerpt: extract_diagnostic_excerpt(&output.stderr, &output.stdout),
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_exit_code_fails_closed_on_signal_termination() {
+        let output = ProcessOutput {
+            exit_code: None,
+            signal: Some(9),
+            stdout: Vec::new(),
+            stderr: b"killed by signal".to_vec(),
+            duration: std::time::Duration::from_millis(10),
+        };
+        let err = require_exit_code("pcb drc", &output);
+        assert!(matches!(
+            err,
+            Err(KicadCompilerError::CommandFailed {
+                operation: "pcb drc",
+                exit_code: None,
+                signal: Some(9),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn require_exit_code_returns_numeric_exit_status() {
+        let output = ProcessOutput {
+            exit_code: Some(5),
+            signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            duration: std::time::Duration::from_millis(10),
+        };
+        assert!(matches!(require_exit_code("pcb drc", &output), Ok(5)));
+    }
 }
