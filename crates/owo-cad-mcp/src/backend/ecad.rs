@@ -21,8 +21,8 @@ use crate::manifest::{BoardManifest, DEFAULT_BOARD_MANIFEST_RELPATH, parse_board
 use super::mcad_fab::parse_opt_typed;
 use super::{
     MAX_HIERARCHICAL_SHEETS, opt_bool, opt_clean_path, opt_str, opt_u32, read_bounded_utf8_file,
-    req_str, resolve_clean_path, resolve_manifest_workspace_path, resolve_path_array,
-    resolve_path_buf, to_json_value, validate_safe_leaf_segment,
+    reject_symlinks_in_path, req_str, resolve_clean_path, resolve_manifest_workspace_path,
+    resolve_path_array, resolve_path_buf, to_json_value, validate_safe_leaf_segment,
 };
 
 pub(super) fn load_board_manifest(workspace_root: &Path) -> Result<BoardManifest, ToolDomainError> {
@@ -801,14 +801,7 @@ pub(super) fn handle_ecad_jobset(
         (&project_path, "kicad_pro", "project_path"),
         (&jobset_path, "kicad_jobset", "jobset_path"),
     ] {
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
-        {
-            return Err(ToolDomainError::new(
-                "SYMLINK_REJECTED",
-                format!("{label} `{}` must not be a symlink", path.display()),
-            ));
-        }
+        reject_symlinks_in_path(path, &config.workspace_root, label)?;
         let ext_ok = path
             .extension()
             .and_then(|e| e.to_str())

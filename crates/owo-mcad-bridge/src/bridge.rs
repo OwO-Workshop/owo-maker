@@ -538,6 +538,11 @@ pub fn build_mcad_script(
 
     for (idx, arg) in request.script_args.iter().enumerate() {
         validate_plain_text(arg, &format!("script_args[{idx}]"))?;
+        if arg == "--output-dir" || arg.starts_with("--output-dir=") {
+            return Err(McadBridgeError::InvalidRequest {
+                reason: format!("script_args[{idx}] must not override managed --output-dir flag"),
+            });
+        }
     }
 
     let mut args: Vec<OsString> = vec![

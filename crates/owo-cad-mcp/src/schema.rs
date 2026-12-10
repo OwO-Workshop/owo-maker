@@ -1,4 +1,4 @@
-//! Single-source-of-truth 12-tool MCP schema registry and recursive `additionalProperties: false` validator.
+//! Single-source-of-truth 15-tool MCP schema registry and recursive `additionalProperties: false` validator.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -57,12 +57,7 @@ impl ToolAnnotations {
                 if read_only {
                     Self::READ_ONLY
                 } else {
-                    Self {
-                        read_only_hint: false,
-                        destructive_hint: false,
-                        idempotent_hint: true,
-                        open_world_hint: false,
-                    }
+                    Self::WRITE
                 }
             }
         }
@@ -358,7 +353,7 @@ fn fab_notes_schema() -> Value {
     })
 }
 
-/// Returns the complete ordered 12-tool registry for `owo-cad-mcp`.
+/// Returns the complete ordered 15-tool registry for `owo-cad-mcp`.
 #[must_use]
 pub(crate) fn all_tool_definitions() -> Vec<ToolDefinition> {
     vec![
@@ -514,6 +509,10 @@ pub(crate) fn all_tool_definitions() -> Vec<ToolDefinition> {
                     "output_name": { "type": "string", "minLength": 1 },
                     "stop_on_error": { "type": "boolean" }
                 },
+                "anyOf": [
+                    { "required": ["target"] },
+                    { "required": ["project_path", "jobset_path"] }
+                ],
                 "additionalProperties": false
             }),
         },
@@ -535,6 +534,10 @@ pub(crate) fn all_tool_definitions() -> Vec<ToolDefinition> {
                     "timeout_secs": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["output_dir"],
+                "oneOf": [
+                    { "required": ["target"] },
+                    { "required": ["script_path"] }
+                ],
                 "additionalProperties": false
             }),
         },
@@ -877,6 +880,28 @@ fn validate_at_path(value: &Value, schema: &Value, path: &str) -> Result<(), Str
                 let item_path = format!("{path}[{idx}]");
                 validate_at_path(item, item_schema, &item_path)?;
             }
+        }
+    }
+
+    if let Some(any_of) = schema_obj.get("anyOf").and_then(Value::as_array)
+        && !any_of
+            .iter()
+            .any(|branch| validate_at_path(value, branch, path).is_ok())
+    {
+        return Err(format!(
+            "{path}: value does not satisfy any allowed schema branch (anyOf)"
+        ));
+    }
+
+    if let Some(one_of) = schema_obj.get("oneOf").and_then(Value::as_array) {
+        let matches = one_of
+            .iter()
+            .filter(|branch| validate_at_path(value, branch, path).is_ok())
+            .count();
+        if matches != 1 {
+            return Err(format!(
+                "{path}: value must satisfy exactly one schema branch (oneOf), matched {matches}"
+            ));
         }
     }
 

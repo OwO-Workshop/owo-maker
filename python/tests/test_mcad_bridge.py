@@ -283,3 +283,12 @@ def test_build_script_runs_generic_python_script_and_rejects_symlinks_and_non_py
     assert rc_link != 0
     assert link_payload["ok"] is False
     assert link_payload["error_code"] == "SYMLINK_REJECTED"
+
+    # Overriding --output-dir via script_args must fail closed.
+    for bad_args in (["--output-dir", str(tmp_path / "evil")], [f"--output-dir={tmp_path / 'evil'}"]):
+        rc_bad, bad_payload, _ = _run_bridge(
+            "build-script", "--script", str(script), "--output-dir", str(out_dir), "--", *bad_args
+        )
+        assert rc_bad != 0
+        assert bad_payload["ok"] is False
+        assert bad_payload["error_code"] == "INVALID_ARGUMENTS"

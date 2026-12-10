@@ -245,13 +245,19 @@ fn tier1_unit_all_25_tools_have_non_destructive_metadata_and_correct_risk_tiers(
         );
     }
 
-    // GAP-1 & GAP-2: zero tools in ServiceToolDef advertise destructive: true.
+    // GAP-1 & GAP-2: zero tools in ServiceToolDef advertise destructive: true, and all declare Draft 2020-12 $schema.
     let defs_rw = all_service_tool_defs(false);
     assert_eq!(defs_rw.len(), 25);
     for def in &defs_rw {
         assert!(
             !def.destructive,
             "ServiceToolDef '{}' must have destructive = false",
+            def.name
+        );
+        assert_eq!(
+            def.input_schema.get("$schema").and_then(Value::as_str),
+            Some("https://json-schema.org/draft/2020-12/schema"),
+            "ServiceToolDef '{}' missing Draft 2020-12 $schema",
             def.name
         );
     }
@@ -483,6 +489,48 @@ fn tier2_and_tier3_integration_and_sim_owod_vs_control_sock_parity() -> TestResu
         Some("mcad_step_to_glb")
     );
 
+    let owod_jobset = invoke_over_owod(
+        &mut owod_stream,
+        12,
+        "maker.ecad_jobset",
+        json!({ "project_path": "b.kicad_pro", "jobset_path": "b.kicad_jobset" }),
+    )?;
+    assert_eq!(
+        owod_jobset
+            .get("output")
+            .and_then(|o| o.get("tool"))
+            .and_then(Value::as_str),
+        Some("ecad_jobset")
+    );
+
+    let owod_freecad = invoke_over_owod(
+        &mut owod_stream,
+        13,
+        "maker.freecad_techdraw_export",
+        json!({ "step_path": "part.step", "output_path": "part.pdf" }),
+    )?;
+    assert_eq!(
+        owod_freecad
+            .get("output")
+            .and_then(|o| o.get("tool"))
+            .and_then(Value::as_str),
+        Some("freecad_techdraw_export")
+    );
+
+    let owod_generic_build = invoke_over_owod(
+        &mut owod_stream,
+        14,
+        "maker.mcad_build",
+        json!({ "script_path": "custom.py", "output_dir": "out", "script_args": ["--rev", "1"] }),
+    )?;
+    assert_eq!(
+        owod_generic_build
+            .get("output")
+            .and_then(|o| o.get("tool"))
+            .and_then(Value::as_str),
+        Some("mcad_build")
+    );
+
     handle.shutdown_and_join();
     stop_rpc.store(true, Ordering::Relaxed);
     let _ = rpc_client.ping();
@@ -646,20 +694,27 @@ fn tier4_fuzz_new_surfaces_reject_traversal_symlinks_tmp_and_bad_schemas_without
     fs::write(&real_pro, "{}").map_err(|e| e.to_string())?;
     let link_jobset = ws.join("link.kicad_jobset");
     symlink(&real_jobset, &link_jobset).map_err(|e| e.to_string())?;
+    let outside_dir = temp.path().join("outside_dir");
+    fs::create_dir_all(&outside_dir).map_err(|e| e.to_string())?;
+    let symlink_dir = ws.join("symlink_dir");
+    symlink(&outside_dir, &symlink_dir).map_err(|e| e.to_string())?;
 
     let backend = LocalCadBackend;
     let cfg = ServerConfig::new(ws.clone(), false);
 
-    // 1. Fuzz mcad_build generic script_path.
+    // 1. Fuzz mcad_build generic script_path (including ancestor symlink & --output-dir override).
     let mcad_cases = [
         json!({ "output_dir": "out" }),
         json!({ "target": "terminal", "script_path": "ok.py", "output_dir": "out" }),
         json!({ "script_path": "../outside.py", "output_dir": "out" }),
         json!({ "script_path": outside.display().to_string(), "output_dir": "out" }),
         json!({ "script_path": "link.py", "output_dir": "out" }),
+        json!({ "script_path": "ok.py", "output_dir": "symlink_dir/sub" }),
         json!({ "script_path": "real.step", "output_dir": "out" }),
         json!({ "script_path": "ok.py", "output_dir": "/tmp/evil" }),
         json!({ "script_path": "ok.py", "output_dir": "out", "script_args": ["bad\0arg"] }),
+        json!({ "script_path": "ok.py", "output_dir": "out", "script_args": ["--output-dir", "/tmp/evil"] }),
+        json!({ "script_path": "ok.py", "output_dir": "out", "script_args": ["--output-dir=/tmp/evil"] }),
         json!({ "script_path": "ok.py", "output_dir": "out", "extra": 1 }),
     ];
     for case in mcad_cases {
@@ -714,12 +769,14 @@ fn tier4_fuzz_new_surfaces_reject_traversal_symlinks_tmp_and_bad_schemas_without
         );
     }
 
-    // 4. Fuzz freecad_techdraw_export (including clean FREECAD_UNAVAILABLE when FreeCAD absent).
+    // 4. Fuzz freecad_techdraw_export (including ancestor symlink, mismatched ext, and FREECAD_UNAVAILABLE).
     let freecad_cases = [
         json!({ "step_path": "../escape.step", "output_path": "out.pdf" }),
         json!({ "step_path": "link.step", "output_path": "out.pdf" }),
+        json!({ "step_path": "real.step", "output_path": "symlink_dir/out.pdf" }),
         json!({ "step_path": "ok.py", "output_path": "out.pdf" }),
         json!({ "step_path": "real.step", "output_path": "real.step" }),
+        json!({ "step_path": "real.step", "output_path": "out.step", "format": "pdf" }),
         json!({ "step_path": "real.step", "output_path": "/private/tmp/out.pdf" }),
         json!({ "step_path": "real.step", "output_path": "out.pdf", "scale": 0.0 }),
         json!({ "step_path": "real.step", "output_path": "out.pdf", "format": "exe" }),
@@ -736,6 +793,40 @@ fn tier4_fuzz_new_surfaces_reject_traversal_symlinks_tmp_and_bad_schemas_without
             "expected structured error for freecad_techdraw_export case {case}, got {outcome:?}"
         );
     }
+
+    // 5. Pillar 5 pre-approval schema rejection + ecad_jobset target_paths under allow_unapproved_writes=false.
+    let svc_prompt = build_service(temp.path(), "prompt-user", false, EchoBackend)?;
+    let bad_build = svc_prompt.invoke_tool("owo_maker_mcad_build", &json!({ "output_dir": "out" }));
+    assert!(bad_build.is_error);
+    assert!(bad_build.content[0].text.contains("INVALID_PARAMS"));
+    let bad_jobset = svc_prompt.invoke_tool("owo_maker_ecad_jobset", &json!({}));
+    assert!(bad_jobset.is_error);
+    assert!(bad_jobset.content[0].text.contains("INVALID_PARAMS"));
+    assert!(
+        svc_prompt
+            .approvals()
+            .list()
+            .map_err(|e| e.to_string())?
+            .is_empty(),
+        "invalid payloads must not stage Micro-Approval Cards"
+    );
+
+    let svc_guarded = build_service(temp.path(), "allow", false, EchoBackend)?;
+    let staged_jobset = svc_guarded.invoke_tool(
+        "owo_maker_ecad_jobset",
+        &json!({ "project_path": "b.kicad_pro", "jobset_path": "b.kicad_jobset" }),
+    );
+    assert!(!staged_jobset.is_error);
+    let staged_val: Value =
+        serde_json::from_str(&staged_jobset.content[0].text).map_err(|e| e.to_string())?;
+    assert_eq!(staged_val["status"], "pending_approval");
+    let targets = staged_val["card"]["target_paths"]
+        .as_array()
+        .ok_or("missing card.target_paths")?;
+    assert!(
+        targets.contains(&json!("b.kicad_pro")) && targets.contains(&json!("b.kicad_jobset")),
+        "expected jobset target_paths to include project_path and jobset_path, got {targets:?}"
+    );
 
     Ok(())
 }

@@ -324,6 +324,13 @@ def command_build_script(
     resolved_dir = output_dir.resolve()
     resolved_dir.mkdir(parents=True, exist_ok=True)
 
+    for idx, arg in enumerate(script_args):
+        if arg == "--output-dir" or arg.startswith("--output-dir="):
+            raise BridgeError(
+                "INVALID_ARGUMENTS",
+                f"script_args[{idx}] must not override managed --output-dir flag",
+            )
+
     env = dict(os.environ)
     env["OWO_MCAD_OUTPUT_DIR"] = str(resolved_dir)
     cmd = [sys.executable, str(resolved_script), "--output-dir", str(resolved_dir), *script_args]
@@ -616,10 +623,7 @@ def _dispatch(argv: list[str] | None) -> dict[str, Any]:
     if args.subcommand == "build":
         return command_build(args.target, args.output_dir, bool(args.offline))
     if args.subcommand == "build-script":
-        forwarded = list(args.script_args)
-        if forwarded and forwarded[0] == "--":
-            forwarded = forwarded[1:]
-        return command_build_script(args.script, args.output_dir, forwarded)
+        return command_build_script(args.script, args.output_dir, list(args.script_args))
     if args.subcommand == "inspect":
         return command_inspect(args.step)
     if args.subcommand == "clash":

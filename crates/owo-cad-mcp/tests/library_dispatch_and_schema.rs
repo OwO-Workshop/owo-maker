@@ -1,5 +1,5 @@
 //! Integration tests covering the `owo-cad-mcp` internal library crate:
-//! 12-tool registry, recursive `additionalProperties: false` schema validation,
+//! 15-tool registry, recursive `additionalProperties: false` schema validation,
 //! `dispatch_tool_call` read-only enforcement,
 //! `LocalCadBackend` path-traversal & forbidden-temp rejection, `cad_status` degradation,
 //! and `Cargo.lock` zero-network/zero-async guard.

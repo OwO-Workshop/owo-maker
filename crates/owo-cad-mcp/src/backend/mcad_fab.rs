@@ -35,8 +35,9 @@ use crate::dispatch::ToolDomainError;
 
 use super::ecad::load_design_ir_from_sheets;
 use super::{
-    opt_bool, opt_clean_path, opt_str, read_bounded_utf8_file, req_str, resolve_clean_path,
-    resolve_path_array, resolve_path_buf, to_json_value, validate_safe_leaf_segment,
+    opt_bool, opt_clean_path, opt_str, read_bounded_utf8_file, reject_forbidden_temp_root,
+    reject_symlinks_in_path, req_str, resolve_clean_path, resolve_path_array, resolve_path_buf,
+    to_json_value, validate_safe_leaf_segment,
 };
 
 fn parse_mcad_target(raw: &str) -> Result<McadTarget, ToolDomainError> {
@@ -63,19 +64,6 @@ fn build_mcad_config(
     Ok(bridge_cfg)
 }
 
-/// Rejects leaf symlinks on `path` fail-closed.
-fn reject_leaf_symlink(path: &Path, label: &str) -> Result<(), ToolDomainError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(ToolDomainError::new(
-            "SYMLINK_REJECTED",
-            format!("{label} `{}` must not be a symlink", path.display()),
-        ));
-    }
-    Ok(())
-}
-
 /// Tool 7: `mcad_build` — invokes `owo_mcad_bridge::build_mcad` (for built-in targets)
 /// or `owo_mcad_bridge::build_mcad_script` (for generic validated workspace `build123d` scripts).
 pub(super) fn handle_mcad_build(
@@ -89,7 +77,7 @@ pub(super) fn handle_mcad_build(
         &config.workspace_root,
         "output_dir",
     )?;
-    reject_leaf_symlink(&output_dir, "output_dir")?;
+    reject_symlinks_in_path(&output_dir, &config.workspace_root, "output_dir")?;
     let bridge_cfg = build_mcad_config(args, config)?;
 
     match (target_opt, script_opt) {
@@ -110,7 +98,7 @@ pub(super) fn handle_mcad_build(
         (None, Some(script_raw)) => {
             let script_path =
                 resolve_clean_path(script_raw, &config.workspace_root, "script_path")?;
-            reject_leaf_symlink(&script_path, "script_path")?;
+            reject_symlinks_in_path(&script_path, &config.workspace_root, "script_path")?;
             let ext_ok = script_path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -179,6 +167,14 @@ pub(super) fn handle_mcad_build(
                                 format!("script_args[{idx}] must not contain control characters"),
                             ));
                         }
+                        if s == "--output-dir" || s.starts_with("--output-dir=") {
+                            return Err(ToolDomainError::new(
+                                "INVALID_ARGS",
+                                format!(
+                                    "script_args[{idx}] must not override managed --output-dir flag"
+                                ),
+                            ));
+                        }
                         out.push(s.to_owned());
                     }
                     out
@@ -223,13 +219,13 @@ pub(super) fn handle_mcad_step_to_glb(
         &config.workspace_root,
         "step_path",
     )?;
-    reject_leaf_symlink(&step_path, "step_path")?;
+    reject_symlinks_in_path(&step_path, &config.workspace_root, "step_path")?;
     let output_glb = resolve_clean_path(
         req_str(args, "output_glb")?,
         &config.workspace_root,
         "output_glb",
     )?;
-    reject_leaf_symlink(&output_glb, "output_glb")?;
+    reject_symlinks_in_path(&output_glb, &config.workspace_root, "output_glb")?;
 
     let linear_deflection_mm = args.get("linear_deflection_mm").and_then(Value::as_f64);
     let angular_deflection_rad = args.get("angular_deflection_rad").and_then(Value::as_f64);
@@ -260,7 +256,10 @@ const DEFAULT_MACOS_FREECAD_BIN: &str = "/Applications/FreeCAD.app/Contents/MacO
 const DEFAULT_FREECAD_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum captured stdout/stderr bytes from FreeCAD (`256 KiB`).
 const FREECAD_MAX_OUTPUT_BYTES: usize = 256 * 1024;
-/// Deterministic FreeCAD Python macro reading its parameters from `OWO_TECHDRAW_SPEC` (zero string interpolation).
+/// Maximum size (`64 MiB`) of a TechDraw export file read back into memory for SHA-256 verification.
+const FREECAD_MAX_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
+/// Deterministic headless-safe FreeCAD Python macro reading its parameters from `OWO_TECHDRAW_SPEC`
+/// (zero string interpolation).
 const FREECAD_TECHDRAW_MACRO: &str = r#"import json, os, sys
 import FreeCAD, Part, TechDraw
 
@@ -274,12 +273,6 @@ shape.read(spec["step_path"])
 part_obj = doc.addObject("Part::Feature", "OwOPart")
 part_obj.Shape = shape
 
-page = doc.addObject("TechDraw::DrawPage", "Page")
-template = doc.addObject("TechDraw::DrawSVGTemplate", "Template")
-page.Template = template
-if spec.get("title"):
-    page.Label = spec["title"]
-
 views = {
     "iso": [("Iso", (1.0, 1.0, 1.0))],
     "front": [("Front", (0.0, -1.0, 0.0))],
@@ -292,24 +285,59 @@ views = {
     ],
 }[spec["projection"]]
 
-for idx, (label, direction) in enumerate(views):
-    view = doc.addObject("TechDraw::DrawViewPart", f"View_{label}")
-    view.Source = [part_obj]
-    view.Direction = FreeCAD.Vector(*direction)
-    view.Scale = float(spec["scale"])
-    view.X = 80.0 + idx * 90.0
-    view.Y = 120.0
-    page.addView(view)
-
-doc.recompute()
 fmt = spec["format"]
 out_path = spec["output_path"]
-if fmt == "dxf":
+scale = float(spec["scale"])
+
+if fmt == "svg" and not getattr(FreeCAD, "GuiUp", False):
+    parts = []
+    for idx, (_label, direction) in enumerate(views):
+        fragment = TechDraw.projectToSVG(shape, FreeCAD.Vector(*direction), "ShowHiddenLines")
+        parts.append(f'<g transform="translate({80.0 + idx * 90.0},120.0) scale({scale})">{fragment}</g>')
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 297">'
+        + "".join(parts)
+        + "</svg>\n"
+    )
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(svg)
+elif fmt == "dxf":
+    page = doc.addObject("TechDraw::DrawPage", "Page")
+    for idx, (label, direction) in enumerate(views):
+        view = doc.addObject("TechDraw::DrawViewPart", f"View_{label}")
+        view.Source = [part_obj]
+        view.Direction = FreeCAD.Vector(*direction)
+        view.Scale = scale
+        view.X = 80.0 + idx * 90.0
+        view.Y = 120.0
+        page.addView(view)
+    doc.recompute()
     TechDraw.writeDXFPage(page, out_path)
-elif fmt == "svg":
-    page.ViewObject.saveSVG(out_path)
 else:
-    page.ViewObject.savePDF(out_path)
+    import FreeCADGui, TechDrawGui
+    if not getattr(FreeCAD, "GuiUp", False):
+        FreeCADGui.setupWithoutGUI()
+    page = doc.addObject("TechDraw::DrawPage", "Page")
+    template = doc.addObject("TechDraw::DrawSVGTemplate", "Template")
+    tpl_path = os.path.join(FreeCAD.getResourceDir(), "Mod", "TechDraw", "Templates", "A4_Landscape_blank.svg")
+    if os.path.isfile(tpl_path):
+        template.Template = tpl_path
+    page.Template = template
+    if spec.get("title"):
+        page.Label = spec["title"]
+    for idx, (label, direction) in enumerate(views):
+        view = doc.addObject("TechDraw::DrawViewPart", f"View_{label}")
+        view.Source = [part_obj]
+        view.Direction = FreeCAD.Vector(*direction)
+        view.Scale = scale
+        view.X = 80.0 + idx * 90.0
+        view.Y = 120.0
+        page.addView(view)
+    doc.recompute()
+    if fmt == "svg":
+        TechDrawGui.exportPageAsSvg(page, out_path)
+    else:
+        TechDrawGui.exportPageAsPdf(page, out_path)
 "#;
 
 fn is_executable_regular_file(path: &Path) -> bool {
@@ -318,41 +346,54 @@ fn is_executable_regular_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn validate_freecad_candidate(candidate: &Path, label: &str) -> Result<PathBuf, ToolDomainError> {
+    reject_forbidden_temp_root(candidate, label)?;
+    let canonical = fs::canonicalize(candidate).map_err(|err| {
+        ToolDomainError::new(
+            "FREECAD_UNAVAILABLE",
+            format!(
+                "{label} at `{}` cannot be resolved: {err}",
+                candidate.display()
+            ),
+        )
+    })?;
+    reject_forbidden_temp_root(&canonical, label)?;
+    if !is_executable_regular_file(&canonical) {
+        return Err(ToolDomainError::new(
+            "FREECAD_UNAVAILABLE",
+            format!(
+                "{label} at `{}` is not an executable regular file",
+                canonical.display()
+            ),
+        ));
+    }
+    Ok(canonical)
+}
+
 fn discover_freecad_binary() -> Result<PathBuf, ToolDomainError> {
     let mut searched = Vec::new();
     if let Some(override_val) = std::env::var_os(ENV_OWO_FREECAD_BIN) {
         let trimmed = override_val.to_string_lossy().trim().to_owned();
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(&trimmed);
-            if candidate.starts_with(Path::new("/tmp"))
-                || candidate.starts_with(Path::new("/private/tmp"))
-            {
-                return Err(ToolDomainError::new(
-                    "FORBIDDEN_TEMP_PATH",
-                    format!(
-                        "{ENV_OWO_FREECAD_BIN} `{}` targets forbidden temp root",
-                        candidate.display()
-                    ),
-                ));
-            }
-            if !candidate.is_absolute() || !is_executable_regular_file(&candidate) {
+            if !candidate.is_absolute() {
                 return Err(ToolDomainError::new(
                     "FREECAD_UNAVAILABLE",
                     format!(
-                        "configured {ENV_OWO_FREECAD_BIN} at `{}` is not an executable absolute path",
+                        "configured {ENV_OWO_FREECAD_BIN} at `{}` must be an absolute path",
                         candidate.display()
                     ),
                 ));
             }
-            return Ok(candidate);
+            return validate_freecad_candidate(&candidate, ENV_OWO_FREECAD_BIN);
         }
     }
 
     for default_bin in [DEFAULT_MACOS_FREECAD_CMD, DEFAULT_MACOS_FREECAD_BIN] {
         let candidate = PathBuf::from(default_bin);
         searched.push(default_bin.to_owned());
-        if is_executable_regular_file(&candidate) {
-            return Ok(candidate);
+        if let Ok(valid) = validate_freecad_candidate(&candidate, "FreeCAD binary") {
+            return Ok(valid);
         }
     }
 
@@ -366,8 +407,8 @@ fn discover_freecad_binary() -> Result<PathBuf, ToolDomainError> {
             }
             for name in ["freecadcmd", "freecad"] {
                 let candidate = dir.join(name);
-                if is_executable_regular_file(&candidate) {
-                    return Ok(candidate);
+                if let Ok(valid) = validate_freecad_candidate(&candidate, "FreeCAD binary") {
+                    return Ok(valid);
                 }
             }
         }
@@ -393,7 +434,7 @@ pub(super) fn handle_freecad_techdraw_export(
         &config.workspace_root,
         "step_path",
     )?;
-    reject_leaf_symlink(&step_path, "step_path")?;
+    reject_symlinks_in_path(&step_path, &config.workspace_root, "step_path")?;
     let step_ext_ok = step_path
         .extension()
         .and_then(|e| e.to_str())
@@ -428,26 +469,41 @@ pub(super) fn handle_freecad_techdraw_export(
         &config.workspace_root,
         "output_path",
     )?;
-    reject_leaf_symlink(&output_path, "output_path")?;
-    if output_path == canonical_step {
-        return Err(ToolDomainError::new(
-            "PATH_COLLISION",
-            "output_path must differ from step_path",
-        ));
-    }
+    reject_symlinks_in_path(&output_path, &config.workspace_root, "output_path")?;
 
+    let output_ext = output_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
     let format = match opt_str(args, "format") {
         Some(f) => f.to_ascii_lowercase(),
-        None => output_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_else(|| "pdf".to_owned()),
+        None => output_ext.clone().unwrap_or_else(|| "pdf".to_owned()),
     };
     if !matches!(format.as_str(), "pdf" | "svg" | "dxf") {
         return Err(ToolDomainError::new(
             "INVALID_ARGS",
             format!("unsupported TechDraw export format '{format}' (expected pdf, svg, or dxf)"),
+        ));
+    }
+    if output_ext.as_deref() != Some(format.as_str()) {
+        return Err(ToolDomainError::new(
+            "INVALID_PATH",
+            format!(
+                "output_path `{}` extension must match format `.{format}`",
+                output_path.display()
+            ),
+        ));
+    }
+
+    let canonical_output_cmp = output_path
+        .parent()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .and_then(|cp| output_path.file_name().map(|n| cp.join(n)))
+        .unwrap_or_else(|| output_path.clone());
+    if canonical_output_cmp == canonical_step {
+        return Err(ToolDomainError::new(
+            "PATH_COLLISION",
+            "output_path must differ from step_path",
         ));
     }
 
@@ -550,11 +606,39 @@ pub(super) fn handle_freecad_techdraw_export(
         ));
     }
 
-    let exported_bytes = fs::read(&output_path).map_err(|err| {
+    let out_meta = fs::symlink_metadata(&output_path).map_err(|err| {
         ToolDomainError::new(
             "FREECAD_EXPORT_MISSING",
             format!(
                 "FreeCAD exited 0 but output `{}` was not created: {err}",
+                output_path.display()
+            ),
+        )
+    })?;
+    if out_meta.file_type().is_symlink() || !out_meta.is_file() {
+        return Err(ToolDomainError::new(
+            "SYMLINK_REJECTED",
+            format!(
+                "FreeCAD output `{}` must be a regular non-symlink file",
+                output_path.display()
+            ),
+        ));
+    }
+    if out_meta.len() > FREECAD_MAX_EXPORT_BYTES {
+        return Err(ToolDomainError::new(
+            "FREECAD_EXPORT_TOO_LARGE",
+            format!(
+                "FreeCAD output `{}` ({} bytes) exceeds {FREECAD_MAX_EXPORT_BYTES}-byte cap",
+                output_path.display(),
+                out_meta.len()
+            ),
+        ));
+    }
+    let exported_bytes = fs::read(&output_path).map_err(|err| {
+        ToolDomainError::new(
+            "FREECAD_EXPORT_MISSING",
+            format!(
+                "failed reading FreeCAD output `{}`: {err}",
                 output_path.display()
             ),
         )

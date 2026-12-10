@@ -1,4 +1,4 @@
-//! Production [`CadToolBackend`] wiring all 12 MCP tools across the 7 offline OwO Maker hardware crates.
+//! Production [`CadToolBackend`] wiring all 15 MCP tools across the 7 offline OwO Maker hardware crates.
 
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -53,7 +53,7 @@ const MACOS_O_NOFOLLOW: i32 = 0x0100;
 /// macOS `O_NONBLOCK` open flag (`<sys/fcntl.h>`) preventing FIFO open hangs on the stdio thread.
 const MACOS_O_NONBLOCK: i32 = 0x0004;
 
-/// Production backend executing all 12 OwO Maker MCP tools locally with zero network I/O.
+/// Production backend executing all 15 OwO Maker MCP tools locally with zero network I/O.
 #[derive(Debug, Default, Clone)]
 pub struct LocalCadBackend;
 
@@ -125,6 +125,53 @@ pub(super) fn reject_forbidden_temp_root(path: &Path, label: &str) -> Result<(),
                 format!("{label} targets forbidden shared system temp root '{forbidden}'"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Rejects any symlink on `path` itself or on any intermediate directory component inside
+/// `workspace_root` (catching `symlink_dir/child` escapes while allowing macOS system root symlinks
+/// such as `/var -> /private/var` above the canonical workspace root).
+pub(super) fn reject_symlinks_in_path(
+    path: &Path,
+    workspace_root: &Path,
+    label: &str,
+) -> Result<(), ToolDomainError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ToolDomainError::new(
+            "SYMLINK_REJECTED",
+            format!("{label} `{}` must not be a symlink", path.display()),
+        ));
+    }
+    let canonical_ws = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    if let Ok(rel) = path.strip_prefix(&canonical_ws) {
+        let mut cursor = canonical_ws.clone();
+        for comp in rel.components() {
+            cursor.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&cursor)
+                && meta.file_type().is_symlink()
+            {
+                return Err(ToolDomainError::new(
+                    "SYMLINK_REJECTED",
+                    format!("{label} traverses symlink component `{}`", cursor.display()),
+                ));
+            }
+        }
+    } else if let Some(parent) = path.parent()
+        && let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ToolDomainError::new(
+            "SYMLINK_REJECTED",
+            format!(
+                "{label} parent directory `{}` must not be a symlink",
+                parent.display()
+            ),
+        ));
     }
     Ok(())
 }

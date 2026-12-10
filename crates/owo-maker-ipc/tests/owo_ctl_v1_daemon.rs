@@ -1,4 +1,4 @@
-//! Integration tests for Ticket #23: `owo-ctl/v1` daemon client, 22-command `AbilityManifest`,
+//! Integration tests for Ticket #23: `owo-ctl/v1` daemon client, 25-command `AbilityManifest`,
 //! Pillar 5 `approval_token` binding, `RULE-036` secret rejection, `launchd` socket adoption,
 //! non-blocking `command.invoke` + `ping`/`update.prepare`/`update.drain`, echo suppression,
 //! `SecurityHalted` fail-closed behavior, and `hub.draining` fast reconnect.
