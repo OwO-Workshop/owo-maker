@@ -406,8 +406,7 @@ pub struct CtlDaemonState {
     last_hashes: Mutex<HashMap<String, String>>,
     config_reload_count: AtomicUsize,
     theme_update_count: AtomicUsize,
-    negotiated_protocol_semver: Mutex<Option<String>>,
-    server_capabilities: Mutex<Vec<String>>,
+    negotiated_session: Mutex<Option<(String, Vec<String>)>>,
     version_mismatch_diagnostic: Mutex<Option<String>>,
 }
 
@@ -432,8 +431,7 @@ impl CtlDaemonState {
             last_hashes: Mutex::new(HashMap::new()),
             config_reload_count: AtomicUsize::new(0),
             theme_update_count: AtomicUsize::new(0),
-            negotiated_protocol_semver: Mutex::new(None),
-            server_capabilities: Mutex::new(Vec::new()),
+            negotiated_session: Mutex::new(None),
             version_mismatch_diagnostic: Mutex::new(None),
         }
     }
@@ -527,19 +525,22 @@ impl CtlDaemonState {
     /// Returns the `owo-ctl` SemVer 2.0.0 version negotiated for the active `owod` session.
     #[must_use]
     pub fn negotiated_protocol_semver(&self) -> Option<String> {
-        self.negotiated_protocol_semver
+        self.negotiated_session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .as_ref()
+            .map(|(semver, _)| semver.clone())
     }
 
     /// Returns the server capabilities advertised by `owod` in `hello` for the active session.
     #[must_use]
     pub fn server_capabilities(&self) -> Vec<String> {
-        self.server_capabilities
+        self.negotiated_session
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .as_ref()
+            .map(|(_, caps)| caps.clone())
+            .unwrap_or_default()
     }
 
     /// Returns the latest plain-English `UNSUPPORTED_VERSION` diagnostic, if any.
@@ -556,54 +557,33 @@ impl CtlDaemonState {
         negotiated_semver: String,
         server_capabilities: Vec<String>,
     ) {
-        {
-            let mut slot = self
-                .negotiated_protocol_semver
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *slot = Some(negotiated_semver);
-        }
-        {
-            let mut caps = self
-                .server_capabilities
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *caps = server_capabilities;
-        }
-        {
-            let mut diag = self
-                .version_mismatch_diagnostic
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *diag = None;
-        }
+        *self
+            .negotiated_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((negotiated_semver, server_capabilities));
+        *self
+            .version_mismatch_diagnostic
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     fn clear_session_negotiation(&self) {
-        {
-            let mut slot = self
-                .negotiated_protocol_semver
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *slot = None;
-        }
-        {
-            let mut caps = self
-                .server_capabilities
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            caps.clear();
-        }
+        *self
+            .negotiated_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
 
     fn record_version_mismatch_diagnostic(&self, diagnostic: String) {
+        let bounded = truncate_utf8(&diagnostic, 512);
         let mut slot = self
             .version_mismatch_diagnostic
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if slot.as_deref() != Some(diagnostic.as_str()) {
-            *slot = Some(diagnostic.clone());
-            let _ = writeln!(std::io::stderr(), "{diagnostic}");
+        if slot.as_deref() != Some(bounded.as_str()) {
+            *slot = Some(bounded.clone());
+            let _ = writeln!(std::io::stderr(), "{bounded}");
         }
     }
 
@@ -928,8 +908,8 @@ struct NegotiationResetGuard<'a, B: CadToolBackend> {
 
 impl<B: CadToolBackend> Drop for NegotiationResetGuard<'_, B> {
     fn drop(&mut self) {
-        self.state.clear_session_negotiation();
         self.service.set_negotiated_protocol_semver(None);
+        self.state.clear_session_negotiation();
     }
 }
 
@@ -1080,8 +1060,8 @@ where
     let hello_res = client.handshake(&hello)?;
     let max_frame_bytes = (hello_res.max_frame_bytes as usize).min(MAX_FRAME_BYTES);
     let negotiated_semver = hello_res.negotiated_protocol_version.to_string();
-    state.record_session_negotiation(negotiated_semver.clone(), hello_res.capabilities.clone());
-    service.set_negotiated_protocol_semver(Some(negotiated_semver));
+    service.set_negotiated_protocol_semver(Some(negotiated_semver.clone()));
+    state.record_session_negotiation(negotiated_semver, hello_res.capabilities.clone());
     let _negotiation_guard = NegotiationResetGuard { state, service };
 
     // Apply initial theme snapshot from owod.
@@ -2125,4 +2105,39 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_unsupported_version_diagnostic_handles_local_remote_fallback_and_truncation() {
+        let local =
+            CtlError::UnsupportedVersion(UnsupportedVersionData::new("3.0.0", "3.0.0", "2.0.0"));
+        let local_msg = extract_unsupported_version_diagnostic(&local);
+        assert!(local_msg.as_deref().is_some_and(|s| {
+            s.contains("2.0.0") && s.contains("3.0.0") && s.contains("owo update")
+        }));
+
+        let fallback = CtlError::Remote(ErrorObject::new(
+            ErrorCode::UnsupportedVersion,
+            "legacy major mismatch",
+        ));
+        let fallback_msg = extract_unsupported_version_diagnostic(&fallback);
+        assert!(
+            fallback_msg
+                .as_deref()
+                .is_some_and(|s| s.contains("legacy major mismatch"))
+        );
+
+        assert!(extract_unsupported_version_diagnostic(&CtlError::HandshakeRequired).is_none());
+
+        let state = CtlDaemonState::new();
+        state.record_version_mismatch_diagnostic("x".repeat(2_048));
+        assert_eq!(
+            state.version_mismatch_diagnostic().map(|s| s.len()),
+            Some(512)
+        );
+    }
 }

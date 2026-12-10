@@ -475,15 +475,6 @@ impl<B: CadToolBackend> MakerService<B> {
         *guard = semver;
     }
 
-    /// Returns the active negotiated `owo-ctl` SemVer string when connected to `owod`, if any.
-    #[must_use]
-    pub fn negotiated_protocol_semver(&self) -> Option<String> {
-        self.negotiated_protocol_semver
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
     /// Installs or clears the unified `owod` approval store backend.
     ///
     /// When `Some`, `MakerService` stages, lists, and resolves Micro-Approval Cards through the
@@ -1739,7 +1730,12 @@ impl<B: CadToolBackend> MakerService<B> {
             "allow_unapproved_writes": false,
             "owo_ctl_protocol_semver": owo_ctl::PROTOCOL_VERSION_STR,
         });
-        if let Some(negotiated) = self.negotiated_protocol_semver()
+        let negotiated = self
+            .negotiated_protocol_semver
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(negotiated) = negotiated
             && let Some(obj) = details.as_object_mut()
         {
             obj.insert(

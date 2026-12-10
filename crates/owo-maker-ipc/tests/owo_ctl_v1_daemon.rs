@@ -18,8 +18,8 @@ use owo_ctl::{
     BackoffConfig, CtlClient, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode,
     ErrorObject, HelloSnapshot, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
     PROTOCOL_VERSION_STR, PeerAuthPolicy, PeerRole, ProtocolCompat, ProtocolVersion,
-    ServerConfig as CtlServerConfig, ThemePreset, UnsupportedVersionData, VerifiedPeer,
-    is_valid_approval_id, read_frame, write_frame,
+    ServerConfig as CtlServerConfig, ThemePreset, VerifiedPeer, is_valid_approval_id, read_frame,
+    write_frame,
 };
 use owo_maker_ipc::{
     ApprovalTokenStore, ControlSocketListener, CtlDaemonConfig, CtlDaemonState, FreecadStatus,
@@ -1030,6 +1030,17 @@ fn maker_dfm_gates_rejects_absolute_path_outside_workspace() -> TestResult {
 // Ticket #39: owo-ctl SemVer 2.0.0 Negotiation, Diagnostics & Metadata Tests
 // ============================================================================
 
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pred() {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    pred()
+}
+
 #[test]
 fn t39_unit_hello_params_and_service_describe_and_health_semver() -> TestResult {
     // 1. HelloParams advertises strict SemVer 2.0.0 and MIN_PROTOCOL_VERSION.
@@ -1205,47 +1216,32 @@ fn t39_integration_hello_negotiates_compatible_minor_and_clears_on_disconnect() 
         .map_err(|e| format!("send register ok: {e}"))?;
 
     // Wait for CtlDaemonState & MakerService to reflect negotiated SemVer and server capabilities.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if state.negotiated_protocol_semver().as_deref() == Some("2.0.0")
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.negotiated_protocol_semver().as_deref() == Some("2.0.0")
             && !state.server_capabilities().is_empty()
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+            && service.build_health_result().details["negotiated_protocol_semver"] == "2.0.0"
+    }));
     assert_eq!(state.negotiated_protocol_semver().as_deref(), Some("2.0.0"));
     assert_eq!(
         state.server_capabilities(),
         vec!["registry".to_owned(), "state".to_owned()]
     );
     assert_eq!(state.version_mismatch_diagnostic(), None);
-    assert_eq!(
-        service.build_health_result().details["negotiated_protocol_semver"],
-        "2.0.0"
-    );
 
     // Drop the server session + listener and shut down; verify disconnect clears state.
     drop(session);
     drop(listener);
     let _ = fs::remove_file(&sock_path);
 
-    let clear_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < clear_deadline {
-        if state.negotiated_protocol_semver().is_none() && state.server_capabilities().is_empty() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(state.negotiated_protocol_semver(), None);
-    assert!(state.server_capabilities().is_empty());
-    assert!(
-        service
-            .build_health_result()
-            .details
-            .get("negotiated_protocol_semver")
-            .is_none()
-    );
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.negotiated_protocol_semver().is_none()
+            && state.server_capabilities().is_empty()
+            && service
+                .build_health_result()
+                .details
+                .get("negotiated_protocol_semver")
+                .is_none()
+    }));
 
     handle.shutdown_and_join();
     Ok(())
@@ -1299,13 +1295,9 @@ fn t39_integration_unsupported_version_surfaces_diagnostic_and_legacy_fails_clos
     assert!(err.is_err(), "server must reject 2.0.0 against 3.0.0");
     drop(session);
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if state.version_mismatch_diagnostic().is_some() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.version_mismatch_diagnostic().is_some()
+    }));
     let diag = state
         .version_mismatch_diagnostic()
         .ok_or("expected version_mismatch_diagnostic to be recorded on CtlDaemonState")?;
@@ -1391,7 +1383,7 @@ fn t39_sim_mismatch_backoff_no_tight_spin_then_upgrade_recovery() -> TestResult 
         ..CtlServerConfig::default()
     };
 
-    // Two consecutive version mismatches must observe exponential backoff (no tight retry spin).
+    // Two consecutive version mismatches must observe reconnect backoff (no tight retry spin).
     let mut mismatch_times = Vec::new();
     for _ in 0..2 {
         let (stream, peer) = listener
@@ -1417,35 +1409,18 @@ fn t39_sim_mismatch_backoff_no_tight_spin_then_upgrade_recovery() -> TestResult 
 
     // Now simulate owod upgrading to compatible 2.0.0 on the next reconnect.
     let (session, _reg_params) = accept_hello_and_register(&listener)?;
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if state.negotiated_protocol_semver().as_deref() == Some("2.0.0")
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.negotiated_protocol_semver().as_deref() == Some("2.0.0")
             && state.version_mismatch_diagnostic().is_none()
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(state.negotiated_protocol_semver().as_deref(), Some("2.0.0"));
-    assert_eq!(
-        state.version_mismatch_diagnostic(),
-        None,
-        "diagnostic must clear once owod upgrades and handshake succeeds"
-    );
+    }));
 
     // Simulate owod restart (drop session) and verify clean state reset.
     drop(session);
     drop(listener);
     let _ = fs::remove_file(&sock_path);
-    let reset_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < reset_deadline {
-        if state.negotiated_protocol_semver().is_none() && state.server_capabilities().is_empty() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(state.negotiated_protocol_semver(), None);
-    assert!(state.server_capabilities().is_empty());
+    assert!(wait_until(Duration::from_secs(3), || {
+        state.negotiated_protocol_semver().is_none() && state.server_capabilities().is_empty()
+    }));
 
     handle.shutdown_and_join();
     Ok(())
@@ -1470,7 +1445,10 @@ fn t39_fuzz_malformed_hello_result_payloads_fail_closed_zero_panics() -> TestRes
     ];
 
     let hello = build_hello_params("0.2.0".to_owned(), 1234, maker_capabilities());
-    for (label, bad_ver) in cases {
+    let run_handshake_with = |make_reply: Box<
+        dyn FnOnce(u64) -> Result<Envelope, String> + Send,
+    >|
+     -> Result<Result<owo_ctl::HelloResult, CtlError>, String> {
         let (client_stream, mut server_stream) =
             std::os::unix::net::UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
         let peer = VerifiedPeer {
@@ -1483,7 +1461,6 @@ fn t39_fuzz_malformed_hello_result_payloads_fail_closed_zero_panics() -> TestRes
             origin: owo_ctl::CallerOrigin::LocalCli,
         };
         let mut client = CtlClient::from_stream(client_stream, peer);
-
         let server_thread = thread::spawn(move || -> Result<(), String> {
             let env = read_frame(&mut server_stream, owo_ctl::MAX_FRAME_BYTES)
                 .map_err(|e| format!("server read: {e}"))?;
@@ -1491,6 +1468,17 @@ fn t39_fuzz_malformed_hello_result_payloads_fail_closed_zero_panics() -> TestRes
                 Envelope::Req { id, .. } => id,
                 other => return Err(format!("expected req, got {other:?}")),
             };
+            let reply = make_reply(id)?;
+            write_frame(&mut server_stream, &reply, owo_ctl::MAX_FRAME_BYTES)
+                .map_err(|e| format!("server write: {e}"))
+        });
+        let res = client.handshake(&hello);
+        let _ = server_thread.join();
+        Ok(res)
+    };
+
+    for (label, bad_ver) in cases {
+        let res = run_handshake_with(Box::new(move |id| {
             let result_val = json!({
                 "protocol": "owo-ctl",
                 "negotiated_protocol_version": bad_ver,
@@ -1506,23 +1494,13 @@ fn t39_fuzz_malformed_hello_result_payloads_fail_closed_zero_panics() -> TestRes
                 "snapshot": { "theme_preset": "owo_brass", "config_rev": 1 }
             });
             let map = result_val.as_object().cloned().ok_or("not object")?;
-            write_frame(
-                &mut server_stream,
-                &Envelope::ResOk { id, result: map },
-                owo_ctl::MAX_FRAME_BYTES,
-            )
-            .map_err(|e| format!("server write: {e}"))?;
-            Ok(())
-        });
-
-        let res = client.handshake(&hello);
-        let _ = server_thread.join();
+            Ok(Envelope::ResOk { id, result: map })
+        }))?;
         assert!(
             res.is_err(),
             "fuzz case '{label}' must fail closed, got Ok({res:?})"
         );
         if label == "major_mismatch_3" {
-            // Valid server range (3.0.0..=3.0.0) with major mismatch surfaces UnsupportedVersion.
             assert!(
                 matches!(res, Err(CtlError::UnsupportedVersion(_))),
                 "major_mismatch_3 should return CtlError::UnsupportedVersion, got {res:?}"
@@ -1530,44 +1508,15 @@ fn t39_fuzz_malformed_hello_result_payloads_fail_closed_zero_panics() -> TestRes
         }
     }
 
-    // Also verify Remote(UnsupportedVersion) error envelope fails closed cleanly.
-    let (client_stream, mut server_stream) =
-        std::os::unix::net::UnixStream::pair().map_err(|e| format!("socketpair: {e}"))?;
-    let peer = VerifiedPeer {
-        euid: 0,
-        egid: 0,
-        pid: 1,
-        pidversion: 1,
-        audit_token: owo_ctl::INVALID_AUDIT_TOKEN,
-        code_signing: None,
-        origin: owo_ctl::CallerOrigin::LocalCli,
-    };
-    let mut client = CtlClient::from_stream(client_stream, peer);
-    let server_thread = thread::spawn(move || -> Result<(), String> {
-        let env = read_frame(&mut server_stream, owo_ctl::MAX_FRAME_BYTES)
-            .map_err(|e| format!("server read: {e}"))?;
-        let id = match env {
-            Envelope::Req { id, .. } => id,
-            other => return Err(format!("expected req, got {other:?}")),
-        };
-        let err_obj = ErrorObject::new(ErrorCode::UnsupportedVersion, "major version mismatch");
-        write_frame(
-            &mut server_stream,
-            &Envelope::ResErr { id, error: err_obj },
-            owo_ctl::MAX_FRAME_BYTES,
-        )
-        .map_err(|e| format!("server write: {e}"))?;
-        Ok(())
-    });
-    let res = client.handshake(&hello);
-    let _ = server_thread.join();
+    let remote_res = run_handshake_with(Box::new(|id| {
+        Ok(Envelope::ResErr {
+            id,
+            error: ErrorObject::new(ErrorCode::UnsupportedVersion, "major version mismatch"),
+        })
+    }))?;
     assert!(matches!(
-        res,
+        remote_res,
         Err(CtlError::Remote(ref obj)) if obj.code == ErrorCode::UnsupportedVersion
     ));
-
-    // Verify UnsupportedVersionData serializes cleanly with upgrade_cmd.
-    let uvd = UnsupportedVersionData::new("3.0.0", "3.0.0", "2.0.0");
-    assert_eq!(uvd.upgrade_cmd, "owo update");
     Ok(())
 }
