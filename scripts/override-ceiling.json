@@ -1,13 +1,13 @@
 {
   "god_file_loc_threshold": 2000,
-  "max_god_files_gt_2000_loc": 5,
+  "max_god_files_gt_2000_loc": 3,
   "max_duplicate_sha256_impls": 1,
   "max_unsafe_blocks": 19,
   "unsafe_file_allowlist": [
     "crates/owo-cad-fs/src/process.rs",
     "crates/owo-cad-fs/src/staging.rs",
-    "crates/owo-maker-ipc/src/ctl_daemon.rs",
+    "crates/owo-maker-ipc/src/ctl_daemon/mod.rs",
     "crates/owo-maker-ipc/src/launchd.rs"
   ],
-  "max_silent_try_send_drops": 10
+  "max_silent_try_send_drops": 0
 }
