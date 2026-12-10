@@ -12,14 +12,16 @@ use owo_cad_mcp::CadToolBackend;
 use owo_ctl::{
     AuditToken, CommandInvokeParams, CommandInvokeResult, ConfigChangedParams, ConfigGetParams,
     ConfigGetResult, CtlClient, CtlError, Envelope, ErrorCode, ErrorObject, EventSubscribeParams,
-    FrameDecoder, HubDrainingParams, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS, MAX_SUN_PATH_BYTES,
-    PollInterest, ReconnectMachine, RegisterParams, SplitStream, ThemeSetParams, ThemeSetResult,
+    FrameDecoder, HubDrainingParams, LogLevel, MAX_FRAME_BYTES, MAX_INFLIGHT_REQUESTS,
+    MAX_SUN_PATH_BYTES, PollInterest, ReconnectMachine, RegisterParams, SplitStream,
+    StateDeltaParams, StateWatchParams, StateWatchResult, ThemeSetParams, ThemeSetResult,
     UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, encode_frame,
     is_valid_approval_id, wait_ready,
 };
 use serde_json::{Map, Value, json};
 
 use crate::approvals::OwodApprovalBackend;
+use crate::logging::{parse_logging_settings_from_json, resolve_owo_config_path};
 use crate::policy::PolicyTier;
 use crate::security::{ApprovalTokenStore, scan_json_for_secrets};
 use crate::service::{
@@ -86,6 +88,7 @@ fn write_frame_nonblocking(
 struct SessionBrokerState {
     next_req_id: u64,
     pending_config_gets: HashMap<u64, (bool, Option<String>)>,
+    pending_logging_watch_id: Option<u64>,
 }
 
 impl SessionBrokerState {
@@ -93,6 +96,7 @@ impl SessionBrokerState {
         Self {
             next_req_id: 1_000,
             pending_config_gets: HashMap::new(),
+            pending_logging_watch_id: None,
         }
     }
 
@@ -110,7 +114,10 @@ impl SessionBrokerState {
 
     fn send_subscribe(&mut self, tx: &mpsc::SyncSender<Envelope>) {
         let params = EventSubscribeParams {
-            topics: vec!["config.maker.changed".to_owned()],
+            topics: vec![
+                "config.maker.changed".to_owned(),
+                "logging.changed".to_owned(),
+            ],
         };
         if let Ok(map) = struct_to_map(&params) {
             let id = self.alloc_req_id();
@@ -123,6 +130,27 @@ impl SessionBrokerState {
                 },
                 "event.subscribe",
             );
+        }
+    }
+
+    fn send_logging_state_watch(&mut self, tx: &mpsc::SyncSender<Envelope>) {
+        let params = StateWatchParams {
+            service_id: Some("control".to_owned()),
+            key: Some("logging".to_owned()),
+        };
+        if let Ok(map) = struct_to_map(&params) {
+            let id = self.alloc_req_id();
+            if try_send_logged(
+                tx,
+                Envelope::Req {
+                    id,
+                    method: "state.watch".to_owned(),
+                    params: map,
+                },
+                "state.watch(control.logging)",
+            ) {
+                self.pending_logging_watch_id = Some(id);
+            }
         }
     }
 
@@ -247,6 +275,19 @@ where
         let mut broker = SessionBrokerState::new();
         broker.send_subscribe(&tx);
         broker.send_config_get(&tx, true, None);
+        broker.send_logging_state_watch(&tx);
+
+        let mut conn_fields = Map::new();
+        conn_fields.insert(
+            "protocol_version".into(),
+            Value::String(hello_res.negotiated_protocol_version.to_string()),
+        );
+        state.emit_log(
+            LogLevel::Info,
+            "maker::ctl_daemon",
+            "ctl.connected",
+            conn_fields,
+        );
 
         // Emit initial health.report, update.readiness, and state.publish immediately after registration.
         let mut last_health_sent = Instant::now();
@@ -473,6 +514,22 @@ fn handle_inbound_res_ok<B: CadToolBackend>(
     state: &Arc<CtlDaemonState>,
     broker: &mut SessionBrokerState,
 ) {
+    if broker.pending_logging_watch_id == Some(id) {
+        broker.pending_logging_watch_id = None;
+        if let Ok(parsed) = serde_json::from_value::<StateWatchResult>(Value::Object(result))
+            && parsed.validate().is_ok()
+        {
+            for entry in &parsed.snapshot {
+                if entry.service_id == "control"
+                    && entry.key == "logging"
+                    && let Some(settings) = parse_logging_settings_from_json(&entry.payload)
+                {
+                    let _ = state.apply_logging_settings(&settings, "owod_state_snapshot");
+                }
+            }
+        }
+        return;
+    }
     if let Some((is_initial, _)) = broker.pending_config_gets.remove(&id) {
         match serde_json::from_value::<ConfigGetResult>(Value::Object(result)) {
             Ok(parsed) => {
@@ -509,6 +566,10 @@ fn handle_inbound_res_err<B: CadToolBackend>(
     service: &MakerService<B>,
     broker: &mut SessionBrokerState,
 ) {
+    if broker.pending_logging_watch_id == Some(id) {
+        broker.pending_logging_watch_id = None;
+        return;
+    }
     if broker.pending_config_gets.remove(&id).is_some() && error.code != ErrorCode::MethodNotFound {
         service.record_brokered_config_error(format!(
             "owod config.get failed ({:?}): {}",
@@ -783,6 +844,19 @@ where
             }
             None
         }
+        "state.delta" => {
+            if let Ok(parsed) = serde_json::from_value::<StateDeltaParams>(Value::Object(params))
+                && parsed.validate().is_ok()
+                && parsed.service_id == "control"
+                && parsed.key == "logging"
+                && !parsed.removed
+                && let Some(ref payload) = parsed.payload
+                && let Some(settings) = parse_logging_settings_from_json(payload)
+            {
+                let _ = state.apply_logging_settings(&settings, "owod_state_delta");
+            }
+            None
+        }
         "hub.draining" => {
             let reconnect_ms = serde_json::from_value::<HubDrainingParams>(Value::Object(params))
                 .ok()
@@ -809,6 +883,17 @@ where
             {
                 handle_config_changed_notification(&parsed, service, state, tx, broker);
             }
+            if topic == Some("logging.changed")
+                && let Some(payload) = params.get("payload").and_then(Value::as_object)
+            {
+                let is_fresh = payload
+                    .get("blake3")
+                    .and_then(Value::as_str)
+                    .is_none_or(|digest| state.check_and_record_hash("owo.toml", digest));
+                if is_fresh && let Some(settings) = parse_logging_settings_from_json(payload) {
+                    let _ = state.apply_logging_settings(&settings, "owod_logging_changed");
+                }
+            }
             None
         }
         _ => None,
@@ -823,6 +908,13 @@ fn handle_config_changed_notification<B: CadToolBackend>(
     broker: &mut SessionBrokerState,
 ) {
     if parsed.file != "maker.toml" {
+        if parsed.file == "owo.toml"
+            && parsed.changed_keys.iter().any(|k| k == "logging")
+            && let Some(owo_path) = resolve_owo_config_path(&service.config().maker_config_path)
+        {
+            let _ = state.reload_owo_logging_if_changed(&owo_path, Some(&parsed.blake3));
+            return;
+        }
         let _ = state.check_and_record_hash(&parsed.file, &parsed.blake3);
         return;
     }
