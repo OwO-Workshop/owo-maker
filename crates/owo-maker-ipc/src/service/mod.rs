@@ -1,5 +1,6 @@
 //! Pillar 5 `owo_maker_*` Service RPC v1 implementation: canonical tool catalog,
-//! live fail-closed `mcp-policy.toml` enforcement, and Micro-Approval Card staging.
+//! live `mcp-policy.toml` enforcement (default-open when absent, fail-closed on tamper/error),
+//! and opt-in Micro-Approval Card staging.
 
 use std::collections::VecDeque;
 use std::io::Write as _;
@@ -117,7 +118,7 @@ const CAD_TOOL_MAPPINGS: [(&str, &str); 12] = [
 pub struct MakerServiceConfig {
     /// Workspace root for CAD/ECAD/MCAD/Blender/DFM operations.
     pub workspace_root: PathBuf,
-    /// Path to `~/.config/owo/mcp-policy.toml` (re-evaluated fail-closed on every call).
+    /// Path to `~/.config/owo/mcp-policy.toml` (re-evaluated on every call; default-open when absent, fail-closed on tamper/error).
     pub policy_path: PathBuf,
     /// Optional profile name (`--profile <name>`) resolved inside `mcp-policy.toml`.
     pub profile: Option<String>,

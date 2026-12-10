@@ -29,7 +29,7 @@ use super::{
 };
 
 impl<B: CadToolBackend> MakerService<B> {
-    /// Executes a `tools/call` invocation under fail-closed policy enforcement and approval staging.
+    /// Executes a `tools/call` invocation under live policy enforcement and opt-in approval staging.
     pub fn invoke_tool(&self, wire_name: &str, arguments: &Value) -> ToolCallResult {
         self.invoke_tool_inner(wire_name, arguments, false)
     }

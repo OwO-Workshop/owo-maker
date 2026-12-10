@@ -1,5 +1,5 @@
-//! Fail-closed loader and validator for `~/.config/owo/mcp-policy.toml`
-//! matching `.owo-spec/schemas/v1/mcp-policy.schema.json`.
+//! Loader and validator for `~/.config/owo/mcp-policy.toml` (default-open when absent,
+//! fail-closed on invalid/tampered) matching `.owo-spec/schemas/v1/mcp-policy.schema.json`.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
