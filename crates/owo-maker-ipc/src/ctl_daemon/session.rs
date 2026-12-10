@@ -16,8 +16,9 @@ use owo_ctl::{
     MAX_SUN_PATH_BYTES, PollInterest, ReconnectMachine, RegisterParams, SplitStream,
     StateDeltaParams, StateWatchParams, StateWatchResult, ThemeSetParams, ThemeSetResult,
     UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, encode_frame,
-    is_valid_approval_id, wait_ready,
+    is_valid_approval_id, is_valid_surface_id, wait_ready,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::approvals::OwodApprovalBackend;
@@ -41,8 +42,82 @@ use super::{
 
 pub(super) enum SessionExit {
     Shutdown,
+    /// Graceful `lifecycle.quit`: flush ACK via `writer_handle.join()` before flipping `state.shutdown`.
+    LifecycleQuit,
     FastReconnect(Duration),
     Disconnected,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LifecycleCloseWindowsParams {
+    #[serde(default)]
+    surface: Option<String>,
+    #[serde(default)]
+    all: Option<bool>,
+}
+
+impl LifecycleCloseWindowsParams {
+    fn validate(&self) -> Result<(), CtlError> {
+        match (self.surface.as_deref(), self.all) {
+            (Some(surface), None | Some(false)) => {
+                if !is_valid_surface_id(surface) {
+                    return Err(CtlError::InvalidParams(format!(
+                        "lifecycle.close_windows: invalid surface id '{surface}'"
+                    )));
+                }
+                Ok(())
+            }
+            (None, Some(true)) => Ok(()),
+            (Some(_), Some(true)) => Err(CtlError::InvalidParams(
+                "lifecycle.close_windows: cannot specify both 'surface' and 'all: true'".into(),
+            )),
+            (None, None | Some(false)) => Err(CtlError::InvalidParams(
+                "lifecycle.close_windows: must specify either 'surface' or 'all: true'".into(),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct LifecycleCloseWindowsResult {
+    closed_count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LifecycleQuitParams {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    deadline_ms: Option<u64>,
+}
+
+impl LifecycleQuitParams {
+    fn validate(&self) -> Result<(), CtlError> {
+        if let Some(ref reason) = self.reason {
+            let len = reason.chars().count();
+            if len == 0 || len > 128 {
+                return Err(CtlError::InvalidParams(format!(
+                    "lifecycle.quit reason length {len} outside 1..=128"
+                )));
+            }
+        }
+        if let Some(deadline) = self.deadline_ms
+            && !(500..=60_000).contains(&deadline)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "lifecycle.quit deadline_ms {deadline} outside 500..=60000"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct LifecycleQuitResult {
+    accepted: bool,
+    exiting: bool,
 }
 
 fn write_frame_nonblocking(
@@ -445,6 +520,7 @@ where
             try_send_logged(&tx, env, "sleeping state.publish");
         }
 
+        let lifecycle_quit_requested = matches!(exit_reason, SessionExit::LifecycleQuit);
         if state.is_shutdown_requested() {
             exit_reason = SessionExit::Shutdown;
         }
@@ -454,6 +530,18 @@ where
         service.clear_brokered_config();
         drop(tx);
         let _ = writer_handle.join();
+        if lifecycle_quit_requested {
+            // Normative ACK-before-exit ([LIFE-01]): only flip shutdown after the writer thread
+            // has flushed `{ accepted: true, exiting: true }` onto the socket.
+            state.emit_log(
+                LogLevel::Info,
+                "maker::ctl_daemon",
+                "lifecycle.quit",
+                Map::new(),
+            );
+            state.request_shutdown();
+            exit_reason = SessionExit::Shutdown;
+        }
         exit_reason
     });
 
@@ -799,6 +887,69 @@ where
                         error: ErrorObject::new(
                             ErrorCode::InvalidParams,
                             format!("invalid update.drain params: {err}"),
+                        ),
+                    },
+                ),
+            }
+        }
+        "lifecycle.close_windows" => {
+            match serde_json::from_value::<LifecycleCloseWindowsParams>(Value::Object(params)) {
+                Ok(parsed) => {
+                    if let Err(err) = parsed.validate() {
+                        return try_send_or_disconnect(
+                            tx,
+                            Envelope::ResErr {
+                                id,
+                                error: err.to_error_object(),
+                            },
+                        );
+                    }
+                    state.touch_activity();
+                    let res = LifecycleCloseWindowsResult { closed_count: 0 };
+                    send_struct_ok(tx, id, &res)
+                }
+                Err(err) => try_send_or_disconnect(
+                    tx,
+                    Envelope::ResErr {
+                        id,
+                        error: ErrorObject::new(
+                            ErrorCode::InvalidParams,
+                            format!("invalid lifecycle.close_windows params: {err}"),
+                        ),
+                    },
+                ),
+            }
+        }
+        "lifecycle.quit" => {
+            match serde_json::from_value::<LifecycleQuitParams>(Value::Object(params)) {
+                Ok(parsed) => {
+                    if let Err(err) = parsed.validate() {
+                        return try_send_or_disconnect(
+                            tx,
+                            Envelope::ResErr {
+                                id,
+                                error: err.to_error_object(),
+                            },
+                        );
+                    }
+                    let res = LifecycleQuitResult {
+                        accepted: true,
+                        exiting: true,
+                    };
+                    if let Ok(result) = struct_to_map(&res) {
+                        // Reliable blocking send (bounded by writer_handle's write_timeout) so the
+                        // ACK is never dropped under outbound burst load.
+                        let _ = tx.send(Envelope::ResOk { id, result });
+                    }
+                    Some(SessionExit::LifecycleQuit)
+                }
+                Err(err) => try_send_or_disconnect(
+                    tx,
+                    Envelope::ResErr {
+                        id,
+                        error: ErrorObject::new(
+                            ErrorCode::InvalidParams,
+                            format!("invalid lifecycle.quit params: {err}"),
                         ),
                     },
                 ),

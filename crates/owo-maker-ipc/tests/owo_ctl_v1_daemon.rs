@@ -1520,3 +1520,439 @@ fn t39_fuzz_malformed_hello_result_payloads_fail_closed_zero_panics() -> TestRes
     ));
     Ok(())
 }
+
+#[test]
+fn t56_lifecycle_capability_and_close_windows_keeps_daemon_active() -> TestResult {
+    assert!(
+        maker_capabilities().iter().any(|c| c == "lifecycle"),
+        "maker_capabilities must advertise standard 'lifecycle' capability"
+    );
+
+    let temp = new_staged_dir("t56-close")?;
+    let owod_sock = temp.path().join("owod.sock");
+    let listener = CtlUnixListener::bind_with_policy(
+        &owod_sock,
+        PeerAuthPolicy {
+            verify_code_signing: true,
+            ..PeerAuthPolicy::default()
+        },
+    )
+    .map_err(|e| format!("bind owod.sock: {e}"))?;
+
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+    let mut cfg = CtlDaemonConfig::new(owod_sock.clone(), None, None);
+    cfg.backoff = BackoffConfig {
+        initial_ms: 50,
+        max_ms: 200,
+        jitter_pct: 0,
+    };
+
+    let handle = spawn_ctl_daemon(Arc::clone(&service), cfg);
+    let (session, reg_params) = accept_hello_and_register(&listener)?;
+    let reg_caps = reg_params
+        .get("capabilities")
+        .and_then(Value::as_array)
+        .ok_or("register missing capabilities array")?;
+    assert!(
+        reg_caps.iter().any(|cap| cap.as_str() == Some("lifecycle")),
+        "register must advertise 'lifecycle' capability: {reg_caps:?}"
+    );
+    let mut stream = session.into_inner();
+
+    // Valid surface target -> { closed_count: 0 }.
+    for (req_id, params_val) in [
+        (101u64, json!({ "surface": "maker" })),
+        (102u64, json!({ "surface": "maker", "all": false })),
+        (103u64, json!({ "all": true })),
+    ] {
+        let params = params_val
+            .as_object()
+            .cloned()
+            .ok_or("params must be object")?;
+        write_frame(
+            &mut stream,
+            &Envelope::Req {
+                id: req_id,
+                method: "lifecycle.close_windows".to_owned(),
+                params,
+            },
+            owo_ctl::MAX_FRAME_BYTES,
+        )
+        .map_err(|e| format!("write lifecycle.close_windows #{req_id}: {e}"))?;
+        match read_until_res(&mut stream, req_id)? {
+            Envelope::ResOk { result, .. } => {
+                assert_eq!(result.get("closed_count"), Some(&json!(0)));
+            }
+            other => {
+                return Err(format!(
+                    "expected ResOk for lifecycle.close_windows #{req_id}, got {other:?}"
+                ));
+            }
+        }
+    }
+
+    // Invalid shapes fail closed with INVALID_PARAMS and keep daemon active.
+    for (idx, bad_val) in [
+        json!({}),
+        json!({ "all": false }),
+        json!({ "surface": "maker", "all": true }),
+        json!({ "surface": "BAD SPACE" }),
+        json!({ "all": true, "extra": 1 }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req_id = 110 + idx as u64;
+        let params = bad_val
+            .as_object()
+            .cloned()
+            .ok_or("bad params must be object")?;
+        write_frame(
+            &mut stream,
+            &Envelope::Req {
+                id: req_id,
+                method: "lifecycle.close_windows".to_owned(),
+                params,
+            },
+            owo_ctl::MAX_FRAME_BYTES,
+        )
+        .map_err(|e| format!("write bad lifecycle.close_windows #{req_id}: {e}"))?;
+        match read_until_res(&mut stream, req_id)? {
+            Envelope::ResErr { error, .. } => {
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+            }
+            other => {
+                return Err(format!(
+                    "expected InvalidParams for bad lifecycle.close_windows #{req_id}, got {other:?}"
+                ));
+            }
+        }
+    }
+
+    assert!(!handle.state().is_shutdown_requested());
+    // Confirm daemon session is still live via Ping/Pong.
+    write_frame(
+        &mut stream,
+        &Envelope::Ping { ts_ms: 56_001 },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| format!("write ping: {e}"))?;
+    let mut got_pong = false;
+    for _ in 0..32 {
+        let env = read_frame(&mut stream, owo_ctl::MAX_FRAME_BYTES)
+            .map_err(|e| format!("read pong: {e}"))?;
+        if matches!(env, Envelope::Pong { ts_ms: 56_001 }) {
+            got_pong = true;
+            break;
+        }
+    }
+    assert!(
+        got_pong,
+        "daemon must stay alive after lifecycle.close_windows"
+    );
+    handle.shutdown_and_join();
+    Ok(())
+}
+
+#[test]
+fn t56_lifecycle_quit_ack_before_exit_and_invalid_params_fail_closed() -> TestResult {
+    let temp = new_staged_dir("t56-quit")?;
+    let owod_sock = temp.path().join("owod.sock");
+    let listener = CtlUnixListener::bind_with_policy(
+        &owod_sock,
+        PeerAuthPolicy {
+            verify_code_signing: true,
+            ..PeerAuthPolicy::default()
+        },
+    )
+    .map_err(|e| format!("bind owod.sock: {e}"))?;
+
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+    let mut cfg = CtlDaemonConfig::new(owod_sock.clone(), None, None);
+    cfg.backoff = BackoffConfig {
+        initial_ms: 50,
+        max_ms: 200,
+        jitter_pct: 0,
+    };
+
+    let handle = spawn_ctl_daemon(Arc::clone(&service), cfg);
+    let (session, _) = accept_hello_and_register(&listener)?;
+    let mut stream = session.into_inner();
+
+    // Invalid lifecycle.quit payloads fail closed without triggering shutdown.
+    let too_long_reason = "r".repeat(129);
+    for (idx, bad_val) in [
+        json!({ "deadline_ms": 499 }),
+        json!({ "deadline_ms": 60_001 }),
+        json!({ "reason": "" }),
+        json!({ "reason": too_long_reason }),
+        json!({ "unknown": true }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req_id = 200 + idx as u64;
+        let params = bad_val
+            .as_object()
+            .cloned()
+            .ok_or("bad quit params must be object")?;
+        write_frame(
+            &mut stream,
+            &Envelope::Req {
+                id: req_id,
+                method: "lifecycle.quit".to_owned(),
+                params,
+            },
+            owo_ctl::MAX_FRAME_BYTES,
+        )
+        .map_err(|e| format!("write bad lifecycle.quit #{req_id}: {e}"))?;
+        match read_until_res(&mut stream, req_id)? {
+            Envelope::ResErr { error, .. } => {
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+            }
+            other => {
+                return Err(format!(
+                    "expected InvalidParams for bad lifecycle.quit #{req_id}, got {other:?}"
+                ));
+            }
+        }
+        assert!(
+            !handle.state().is_shutdown_requested(),
+            "invalid lifecycle.quit #{req_id} must not flip shutdown"
+        );
+    }
+
+    // Valid lifecycle.quit flushes { accepted: true, exiting: true } before shutdown flips.
+    let quit_params = json!({ "reason": "component.stop", "deadline_ms": 2_000 })
+        .as_object()
+        .cloned()
+        .ok_or("quit params must be object")?;
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 250,
+            method: "lifecycle.quit".to_owned(),
+            params: quit_params,
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| format!("write lifecycle.quit: {e}"))?;
+
+    match read_until_res(&mut stream, 250)? {
+        Envelope::ResOk { result, .. } => {
+            assert_eq!(result.get("accepted"), Some(&Value::Bool(true)));
+            assert_eq!(result.get("exiting"), Some(&Value::Bool(true)));
+        }
+        other => return Err(format!("expected ResOk for lifecycle.quit, got {other:?}")),
+    }
+
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            handle.state().is_shutdown_requested()
+        }),
+        "shutdown flag must flip after lifecycle.quit ACK is flushed"
+    );
+    handle.shutdown_and_join();
+    Ok(())
+}
+
+#[test]
+fn t56_lifecycle_quit_preserves_adopted_launchd_socket_and_exits_cleanly() -> TestResult {
+    let temp = new_staged_dir("t56-launchd")?;
+    let owod_sock = temp.path().join("owod.sock");
+    let control_sock = temp.path().join("control.sock");
+    let owod_listener = CtlUnixListener::bind_with_policy(
+        &owod_sock,
+        PeerAuthPolicy {
+            verify_code_signing: true,
+            ..PeerAuthPolicy::default()
+        },
+    )
+    .map_err(|e| format!("bind owod.sock: {e}"))?;
+
+    // Simulate a launchd-owned socket (KeepAlive=false) adopted via launch_activate_socket.
+    let raw_control = std::os::unix::net::UnixListener::bind(&control_sock)
+        .map_err(|e| format!("bind launchd control.sock: {e}"))?;
+    let adopted = owo_maker_ipc::ControlSocketListener::from_adopted_listener(raw_control)
+        .map_err(|e| format!("adopt listener: {e}"))?;
+    assert!(!adopted.owns_socket_file());
+
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+    let ctl_state = Arc::new(owo_maker_ipc::CtlDaemonState::new());
+    let mut cfg = CtlDaemonConfig::new(owod_sock.clone(), None, None);
+    cfg.backoff = BackoffConfig {
+        initial_ms: 50,
+        max_ms: 200,
+        jitter_pct: 0,
+    };
+
+    let server_thread = thread::spawn(move || -> Result<(), String> {
+        let (session, _) = accept_hello_and_register(&owod_listener)?;
+        let mut stream = session.into_inner();
+        write_frame(
+            &mut stream,
+            &Envelope::Req {
+                id: 300,
+                method: "lifecycle.quit".to_owned(),
+                params: Map::new(),
+            },
+            owo_ctl::MAX_FRAME_BYTES,
+        )
+        .map_err(|e| format!("write lifecycle.quit: {e}"))?;
+        match read_until_res(&mut stream, 300)? {
+            Envelope::ResOk { result, .. }
+                if result.get("accepted") == Some(&Value::Bool(true))
+                    && result.get("exiting") == Some(&Value::Bool(true)) =>
+            {
+                Ok(())
+            }
+            other => Err(format!("expected lifecycle.quit ACK, got {other:?}")),
+        }
+    });
+
+    let exit_code: i32 = thread::scope(|scope| {
+        let svc_ref = service.as_ref();
+        let state_ref = Arc::clone(&ctl_state);
+        scope.spawn(move || {
+            owo_maker_ipc::run_ctl_reconnect_loop_ref(svc_ref, cfg, state_ref);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ctl_state.is_shutdown_requested() && Instant::now() < deadline {
+            let _ = owo_maker_ipc::wait_ready(
+                adopted.as_raw_fd(),
+                owo_maker_ipc::PollInterest::Readable,
+                Duration::from_millis(50),
+            );
+        }
+        if ctl_state.is_shutdown_requested() {
+            0
+        } else {
+            ctl_state.request_shutdown();
+            1
+        }
+    });
+    drop(adopted);
+
+    let server_res = server_thread
+        .join()
+        .map_err(|_| "server thread panicked".to_owned())?;
+    server_res?;
+    assert_eq!(exit_code, 0);
+    assert!(
+        control_sock.exists(),
+        "launchd-owned socket must remain on disk after graceful lifecycle.quit"
+    );
+    Ok(())
+}
+
+#[test]
+fn t56_sim_and_fuzz_lifecycle_payloads_under_burst_zero_panics() -> TestResult {
+    let temp = new_staged_dir("t56-fuzz")?;
+    let owod_sock = temp.path().join("owod.sock");
+    let listener = CtlUnixListener::bind_with_policy(
+        &owod_sock,
+        PeerAuthPolicy {
+            verify_code_signing: true,
+            ..PeerAuthPolicy::default()
+        },
+    )
+    .map_err(|e| format!("bind owod.sock: {e}"))?;
+
+    let service = build_test_service(temp.path(), "read-only", MockBackend::new())?;
+    let mut cfg = CtlDaemonConfig::new(owod_sock.clone(), None, None);
+    cfg.backoff = BackoffConfig {
+        initial_ms: 50,
+        max_ms: 200,
+        jitter_pct: 0,
+    };
+
+    let handle = spawn_ctl_daemon(Arc::clone(&service), cfg);
+    let (session, _) = accept_hello_and_register(&listener)?;
+    let mut stream = session.into_inner();
+
+    // Fuzz malformed inputs on both lifecycle methods: zero panics, zero unintended shutdowns.
+    let fuzz_cases: [(&str, Value); 8] = [
+        ("lifecycle.close_windows", json!({ "surface": "" })),
+        ("lifecycle.close_windows", json!({ "surface": "a\0b" })),
+        ("lifecycle.close_windows", json!({ "all": "yes" })),
+        ("lifecycle.close_windows", json!({ "surface": 42 })),
+        ("lifecycle.quit", json!({ "deadline_ms": 0 })),
+        ("lifecycle.quit", json!({ "deadline_ms": -5 })),
+        ("lifecycle.quit", json!({ "reason": 123 })),
+        ("lifecycle.quit", json!({ "reason": "x".repeat(512) })),
+    ];
+    for (idx, (method, payload)) in fuzz_cases.into_iter().enumerate() {
+        let id = 400 + idx as u64;
+        let params = payload
+            .as_object()
+            .cloned()
+            .ok_or("fuzz payload must be object")?;
+        write_frame(
+            &mut stream,
+            &Envelope::Req {
+                id,
+                method: method.to_owned(),
+                params,
+            },
+            owo_ctl::MAX_FRAME_BYTES,
+        )
+        .map_err(|e| format!("write fuzz #{id}: {e}"))?;
+        match read_until_res(&mut stream, id)? {
+            Envelope::ResErr { error, .. } => assert_eq!(error.code, ErrorCode::InvalidParams),
+            other => {
+                return Err(format!(
+                    "expected InvalidParams for fuzz #{id}, got {other:?}"
+                ));
+            }
+        }
+    }
+    assert!(!handle.state().is_shutdown_requested());
+
+    // Sim burst: 16 back-to-back close_windows + final lifecycle.quit ACK.
+    for burst_id in 500u64..516 {
+        let params = json!({ "all": true })
+            .as_object()
+            .cloned()
+            .ok_or("burst params")?;
+        write_frame(
+            &mut stream,
+            &Envelope::Req {
+                id: burst_id,
+                method: "lifecycle.close_windows".to_owned(),
+                params,
+            },
+            owo_ctl::MAX_FRAME_BYTES,
+        )
+        .map_err(|e| format!("write burst #{burst_id}: {e}"))?;
+    }
+    for burst_id in 500u64..516 {
+        match read_until_res(&mut stream, burst_id)? {
+            Envelope::ResOk { result, .. } => {
+                assert_eq!(result.get("closed_count"), Some(&json!(0)));
+            }
+            other => return Err(format!("burst #{burst_id} expected ResOk, got {other:?}")),
+        }
+    }
+    write_frame(
+        &mut stream,
+        &Envelope::Req {
+            id: 599,
+            method: "lifecycle.quit".to_owned(),
+            params: Map::new(),
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| format!("write final quit: {e}"))?;
+    match read_until_res(&mut stream, 599)? {
+        Envelope::ResOk { result, .. } => {
+            assert_eq!(result.get("accepted"), Some(&Value::Bool(true)));
+            assert_eq!(result.get("exiting"), Some(&Value::Bool(true)));
+        }
+        other => return Err(format!("final quit expected ResOk, got {other:?}")),
+    }
+    assert!(wait_until(Duration::from_secs(3), || {
+        handle.state().is_shutdown_requested()
+    }));
+    handle.shutdown_and_join();
+    Ok(())
+}
