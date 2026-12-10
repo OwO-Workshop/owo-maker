@@ -766,3 +766,79 @@ test('offline error card wraps alert pill in .owo-row so it hugs content width',
   );
   assert.equal(alertRows.length, 1, 'Service RPC Offline pill must be wrapped in .owo-row');
 });
+
+test('proposeConfig leaves live submit button re-enabled after refresh and sendToPrint recovers across mid-flight re-renders', async () => {
+  const OwOMakerUI = loadMakerModule();
+  const doc = createFakeDocument('config');
+  const controller = OwOMakerUI.createController({
+    document: doc,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      toast: () => {},
+      call: async (endpoint) => {
+        if (endpoint === '/api/svc/maker/owo_maker_config_propose') {
+          return { content: [{ type: 'text', text: JSON.stringify({ status: 'applied', message: 'applied' }) }] };
+        }
+        return { content: [{ type: 'text', text: '{}' }] };
+      },
+    },
+  });
+
+  controller.state.section = 'config';
+  controller.render();
+  const initialBtn = doc._main.findAll((n) => n.id === 'maker-config-submit')[0];
+  await controller.proposeConfig('schema_version = 1\n', 'test', initialBtn);
+  const liveBtn = doc._main.findAll((n) => n.id === 'maker-config-submit')[0];
+  assert.equal(liveBtn.disabled, false, 'live submit button must be re-enabled after proposeConfig refresh');
+  assert.equal(liveBtn.getAttribute('aria-busy'), null);
+
+  // Mid-flight re-render during sendToPrint must update the newly rendered live button on settle.
+  let releasePrint;
+  const printGate = new Promise((resolve) => {
+    releasePrint = resolve;
+  });
+  const docRuns = createFakeDocument('runs');
+  const runsCtrl = OwOMakerUI.createController({
+    document: docRuns,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      toast: () => {},
+      call: async (endpoint) => {
+        if (endpoint === '/api/svc/print/owo_print_list_printers') {
+          await printGate;
+          return { content: [{ type: 'text', text: JSON.stringify({ printers: [{ id: 'h2c', default: true }] }) }] };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ plan: { output_path: 'box.gcode.3mf' } }) }] };
+      },
+    },
+  });
+  runsCtrl.state.section = 'runs';
+  runsCtrl.state.runs = [
+    { wire_tool: 'owo_maker_mcad_build', category: 'mcad', status: 'ok', summary: 'built', artifact_path: 'build/box.step' },
+  ];
+  runsCtrl.render();
+  const firstPrintBtn = docRuns._main.findAll((n) => n.className.includes('maker-print-btn'))[0];
+  const inflight = runsCtrl.sendToPrint('build/box.step', firstPrintBtn);
+  // Force a mid-flight re-render (e.g., category toggle or refresh) that detaches firstPrintBtn.
+  runsCtrl.render();
+  const midFlightBtn = docRuns._main.findAll((n) => n.className.includes('maker-print-btn'))[0];
+  assert.equal(midFlightBtn.disabled, true);
+  assert.equal(midFlightBtn.textContent, 'Sending…');
+
+  releasePrint();
+  await inflight;
+  const finalBtn = docRuns._main.findAll((n) => n.className.includes('maker-print-btn'))[0];
+  assert.equal(finalBtn.disabled, false, 'live print button must recover after mid-flight re-render');
+  assert.equal(finalBtn.textContent, 'Sent to Print');
+
+  // Edge cases: non-terminal status, wrapper punctuation, dot-prefixed stems.
+  assert.equal(OwOMakerUI.extractPrintableArtifact({ status: 'running', artifact_path: 'a.step' }), null);
+  assert.equal(OwOMakerUI.extractPrintableArtifact({ status: 'ok', artifact_path: '.step' }), null);
+  assert.equal(OwOMakerUI.extractPrintableArtifact({ status: 'ok', summary: 'built (enclosure.step) ok' }), 'enclosure.step');
+  assert.equal(OwOMakerUI.derivePlateOutputName('..step'), 'plate.gcode.3mf');
+  assert.equal(OwOMakerUI.derivePlateOutputName('.gcode.3mf'), 'plate.gcode.3mf');
+});

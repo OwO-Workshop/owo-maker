@@ -8,9 +8,10 @@
 
   const VALID_SECTIONS = Object.freeze(['runs', 'health', 'config']);
   const RUN_CATEGORIES = Object.freeze(['all', 'mcad', 'ecad', 'dfm', 'render']);
-  const PRINTABLE_EXT_RE = /\.(?:step|stp|stl|3mf)$/i;
-  const PRINTABLE_TOKEN_RE = /([^\s"'<>]+\.(?:step|stp|stl|3mf))/i;
-  const FAILED_STATUS_SET = Object.freeze(new Set(['error', 'failed', 'denied', 'expired', 'pending', 'pending_approval']));
+  const PRINTABLE_EXT_RE = /[^./\\]\.(?:step|stp|stl|3mf)$/i;
+  const PRINTABLE_EXT_STRIP_RE = /(?:\.gcode)?\.(?:step|stp|stl|3mf)$/i;
+  const PRINTABLE_TOKEN_RE = /([^\s"'<>()[\]{}`,;]+[^.\s"'<>()[\]{}`,;/\\]\.(?:step|stp|stl|3mf))/i;
+  const PRINTABLE_STATUS_SET = Object.freeze(new Set(['', 'ok', 'passed', 'completed', 'ready', 'approved']));
   const STORAGE_TOKEN_KEY = 'owo_ui_session_token';
   const TOKEN_RE = /^[0-9a-f]{32,128}$/i;
 
@@ -152,16 +153,13 @@
     if (!run || typeof run !== 'object') {
       return null;
     }
-    if (FAILED_STATUS_SET.has(String(run.status || '').toLowerCase())) {
+    if (!PRINTABLE_STATUS_SET.has(String(run.status || '').toLowerCase())) {
       return null;
     }
-    const candidates = [run.artifact_path, run.output_3mf, run.output_step, run.output_stl, run.output_path];
-    for (const candidate of candidates) {
-      if (typeof candidate === 'string') {
-        const trimmed = candidate.trim();
-        if (trimmed && PRINTABLE_EXT_RE.test(trimmed)) {
-          return trimmed;
-        }
+    if (typeof run.artifact_path === 'string') {
+      const trimmed = run.artifact_path.trim();
+      if (trimmed && PRINTABLE_EXT_RE.test(trimmed)) {
+        return trimmed;
       }
     }
     if (typeof run.summary === 'string') {
@@ -176,10 +174,10 @@
   function derivePlateOutputName(artifactPath) {
     const clean = String(artifactPath || '').replace(/\\/g, '/');
     const base = clean.split('/').pop() || 'plate';
-    if (/\.gcode\.3mf$/i.test(base)) {
+    if (/^[^.].*\.gcode\.3mf$/i.test(base)) {
       return base;
     }
-    const stem = base.replace(PRINTABLE_EXT_RE, '') || 'plate';
+    const stem = base.replace(PRINTABLE_EXT_STRIP_RE, '').replace(/^\.+/, '') || 'plate';
     return `${stem}.gcode.3mf`;
   }
 
@@ -467,7 +465,7 @@
           ui.toast((err && err.message) || 'Failed to hand off artifact to OwO Print', 'error');
         }
         if (triggerBtn) {
-          triggerBtn.textContent = 'Send to OwO Print';
+          triggerBtn.textContent = state.sentArtifacts.has(artifactPath) ? 'Sent to Print' : 'Send to OwO Print';
         }
         return false;
       } finally {
@@ -475,6 +473,9 @@
         if (triggerBtn) {
           triggerBtn.disabled = false;
           triggerBtn.removeAttribute('aria-busy');
+        }
+        if (state.section === 'runs') {
+          render();
         }
       }
     }
@@ -533,7 +534,7 @@
           }
           row.appendChild(meta);
 
-          const actions = el('div', 'owo-row maker-run-actions');
+          const actions = el('div', 'owo-row');
           if (printablePath) {
             const isSending = state.sendingArtifacts.has(printablePath);
             const isSent = state.sentArtifacts.has(printablePath);
@@ -697,6 +698,7 @@
         submitBtn.setAttribute('aria-busy', 'true');
         submitBtn.textContent = policy.directApply ? 'Applying…' : 'Staging…';
       }
+      let shouldRefresh = false;
       try {
         const res = await ui.call('/api/svc/maker/owo_maker_config_propose', {
           toml: tomlText,
@@ -705,17 +707,15 @@
         const payload = unwrapToolResponse(res, 'owo_maker_config_propose');
         const directApplied = payload.status === 'applied' || payload.status === 'approved_and_applied';
         if (ui && typeof ui.toast === 'function') {
-          const stagedMessage =
-            payload.message && /OwO Control/i.test(payload.message)
-              ? payload.message
-              : 'Staged Micro-Approval Card — review and approve in OwO Control → Approvals.';
           ui.toast(
-            directApplied ? payload.message || 'Applied ~/.config/owo/maker.toml' : stagedMessage,
+            payload.message ||
+              (directApplied
+                ? 'Applied ~/.config/owo/maker.toml'
+                : 'Staged Micro-Approval Card — review and approve in OwO Control → Approvals.'),
             'ok'
           );
         }
-        await refresh();
-        render();
+        shouldRefresh = true;
       } catch (err) {
         if (ui && typeof ui.toast === 'function') {
           ui.toast(err.message || 'Failed to propose maker.toml update', 'error');
@@ -727,6 +727,9 @@
           submitBtn.removeAttribute('aria-busy');
           submitBtn.textContent = effectivePolicy().directApply ? 'Apply maker.toml Update' : 'Propose maker.toml Update';
         }
+      }
+      if (shouldRefresh) {
+        await refresh();
       }
     }
 

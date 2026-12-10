@@ -47,6 +47,7 @@ html[data-owo-embedded="true"] .owo-sidebar {
   grid-column: 1 / -1;
   display: flex;
   flex-direction: row;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   height: var(--owo-subnav-height);
@@ -128,18 +129,6 @@ html[data-owo-embedded="true"] .owo-main {
 
 .owo-pill--sleeping::before {
   background: var(--owo-state-sleeping);
-}
-
-.owo-sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
 }
 
 .maker-kv {
@@ -230,13 +219,6 @@ html[data-owo-embedded="true"] .owo-main {
 .maker-artifact-path {
   font-size: var(--owo-font-mono-min);
   color: var(--owo-accent-text);
-}
-
-.maker-run-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--owo-space-2);
-  flex-shrink: 0;
 }
 
 .maker-print-btn {
