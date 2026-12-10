@@ -265,6 +265,15 @@ fn launchd_plist_template_matches_libexec_and_ticket_23_contract() -> Result<(),
         !raw.contains("/opt/homebrew/bin/owo-maker"),
         "launchd plist must reference libexec/owo-maker, not /opt/homebrew/bin/owo-maker"
     );
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains("<key>KeepAlive</key><false/>"),
+        "launchd plist must set KeepAlive=false for socket-activation safety"
+    );
+    assert!(
+        compact.contains("<key>RunAtLoad</key><false/>"),
+        "launchd plist must set RunAtLoad=false for on-demand socket activation"
+    );
     Ok(())
 }
 

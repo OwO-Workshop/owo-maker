@@ -9,8 +9,8 @@
 //! - Performs `hello` + `register` with the complete 22-command `AbilityManifest`, `maker.run.state`
 //!   event spec, and 5 `maker` UI surfaces.
 //! - Dispatches `command.invoke` onto bounded worker threads so `15 s` `health.report`,
-//!   `ping`/`pong`, `theme.set`, `config.changed`, `update.prepare`, and `update.drain` never
-//!   suffer head-of-line blocking.
+//!   `ping`/`pong`, `theme.set`, `config.changed`, `update.prepare`, `update.drain`,
+//!   `lifecycle.close_windows`, and `lifecycle.quit` never suffer head-of-line blocking.
 //! - Enforces `RULE-036` secret scanning, `<= 262_144` B frame caps, `<= 4_096` B event caps,
 //!   `mcp-policy.toml`, Pillar 5 single-use `approval_token` binding, and `(file, blake3)` echo
 //!   suppression shared with the standalone local `kqueue` `maker.toml` watcher.
@@ -79,6 +79,7 @@ pub fn maker_capabilities() -> Vec<String> {
         "command.invoke".to_owned(),
         "health.report".to_owned(),
         "update.lifecycle".to_owned(),
+        "lifecycle".to_owned(),
         "theme.sync".to_owned(),
         "config.sync".to_owned(),
         "event.emit".to_owned(),
@@ -670,7 +671,7 @@ pub fn run_ctl_reconnect_loop_ref<B>(
             Ok(client) => {
                 machine.on_transport_connected();
                 match run_connected_session(client, service, &config, &state, &mut machine) {
-                    Ok(SessionExit::Shutdown) => return,
+                    Ok(SessionExit::Shutdown | SessionExit::LifecycleQuit) => return,
                     Ok(SessionExit::FastReconnect(delay)) => {
                         sleep_interruptible(delay, &state);
                         continue;
@@ -833,27 +834,35 @@ pub fn run_local_config_watcher(config_path: PathBuf, state: Arc<CtlDaemonState>
         return;
     };
     let mut watcher = DirWatcher::new(parent).ok();
+    let mut last_stat_check = Instant::now();
     while !state.is_shutdown_requested() {
         if watcher.is_none() {
             watcher = DirWatcher::new(parent).ok();
         }
         let changed = match watcher.as_mut() {
-            Some(w) => w.wait_change(Duration::from_millis(1_000)).unwrap_or(false),
+            Some(w) => w.wait_change(Duration::from_millis(200)).unwrap_or(false),
             None => {
-                thread::sleep(Duration::from_millis(1_000));
+                thread::sleep(Duration::from_millis(200));
                 false
             }
         };
+        if state.is_shutdown_requested() {
+            break;
+        }
         if changed {
             let _ = state.reload_maker_config_if_changed(&config_path, None);
             if let Some(ref owo_path) = owo_config_path {
                 last_owo_stat = file_stat_stamp(owo_path);
+                last_stat_check = Instant::now();
                 let _ = state.reload_owo_logging_if_changed(owo_path, None, "local_kqueue");
             }
-        } else if let Some(ref owo_path) = owo_config_path {
+        } else if last_stat_check.elapsed() >= Duration::from_secs(1)
+            && let Some(ref owo_path) = owo_config_path
+        {
             // In-place overwrites (O_TRUNC) do not emit parent-directory EVFILT_VNODE events on
-            // macOS; stat-gating on the 1 s idle wake catches non-atomic edits with zero file reads
+            // macOS; stat-gating once per second catches non-atomic edits with zero file reads
             // when unchanged, while atomic renames from `owo config set` still fire immediately.
+            last_stat_check = Instant::now();
             let current_stat = file_stat_stamp(owo_path);
             if current_stat != last_owo_stat {
                 last_owo_stat = current_stat;
@@ -879,7 +888,7 @@ fn read_bounded_file_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
 }
 
 fn send_struct_ok<T: serde::Serialize>(
-    tx: &mpsc::SyncSender<Envelope>,
+    tx: &mpsc::SyncSender<Option<Envelope>>,
     id: u64,
     value: &T,
 ) -> Option<SessionExit> {
