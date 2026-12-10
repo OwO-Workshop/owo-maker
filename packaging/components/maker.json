@@ -1,5 +1,7 @@
 {
   "schema_version": 1,
+  "protocol_version": "2.0.0",
+  "min_protocol_version": "2.0.0",
   "service_id": "maker",
   "display_name": "OwO Maker",
   "binary_path": "/opt/homebrew/opt/owo-maker/libexec/owo-maker",

@@ -29,8 +29,9 @@ use crate::gates::run_dfm_gates_report;
 use crate::peer::PeerCredentials;
 use crate::policy::{LoadedPolicy, PolicyTier, load_maker_policy};
 use crate::rpc::{
-    HealthResult, HealthStatus, PingResult, SERVICE_RPC_VERSION, ServiceDescribeResult,
-    ServiceHandler, ServiceToolDef, ToolCallParams, ToolCallResult, ToolContent,
+    HealthResult, HealthStatus, PingResult, SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION,
+    ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams, ToolCallResult,
+    ToolContent,
 };
 use crate::security::scan_json_for_secrets;
 
@@ -406,6 +407,7 @@ pub struct MakerService<B: CadToolBackend> {
     state_revision: Arc<AtomicU64>,
     active_jobs: Arc<ActiveJobs>,
     run_event_sink: Mutex<Option<RunEventSink>>,
+    negotiated_protocol_semver: Mutex<Option<String>>,
     freecad_probe: Arc<dyn Fn() -> FreecadStatus + Send + Sync>,
     started_at: Instant,
 }
@@ -439,6 +441,7 @@ impl<B: CadToolBackend> MakerService<B> {
             state_revision,
             active_jobs,
             run_event_sink: Mutex::new(None),
+            negotiated_protocol_semver: Mutex::new(None),
             freecad_probe: Arc::new(probe_freecad),
             started_at: Instant::now(),
         }
@@ -461,6 +464,24 @@ impl<B: CadToolBackend> MakerService<B> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = sink;
+    }
+
+    /// Records or clears the active `owo-ctl` SemVer 2.0.0 version negotiated with `owod`.
+    pub fn set_negotiated_protocol_semver(&self, semver: Option<String>) {
+        let mut guard = self
+            .negotiated_protocol_semver
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = semver;
+    }
+
+    /// Returns the active negotiated `owo-ctl` SemVer string when connected to `owod`, if any.
+    #[must_use]
+    pub fn negotiated_protocol_semver(&self) -> Option<String> {
+        self.negotiated_protocol_semver
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// Installs or clears the unified `owod` approval store backend.
@@ -1706,22 +1727,32 @@ impl<B: CadToolBackend> MakerService<B> {
         } else {
             HealthStatus::Ok
         };
+        let mut details = json!({
+            "policy_tier": policy.tier.as_str(),
+            "fail_closed_reason": policy.fail_closed_reason,
+            "pending_approvals": pending_approvals,
+            "recent_runs_count": recent_runs_count,
+            "active_jobs": active_jobs,
+            "busy_reason": busy_reason,
+            "local_only": true,
+            "allow_cloud_upload": false,
+            "allow_unapproved_writes": false,
+            "owo_ctl_protocol_semver": owo_ctl::PROTOCOL_VERSION_STR,
+        });
+        if let Some(negotiated) = self.negotiated_protocol_semver()
+            && let Some(obj) = details.as_object_mut()
+        {
+            obj.insert(
+                "negotiated_protocol_semver".to_owned(),
+                Value::String(negotiated),
+            );
+        }
         HealthResult {
             status,
             service: SERVICE_NAME.to_owned(),
             version: self.config.service_version.clone(),
             uptime_secs: self.started_at.elapsed().as_secs(),
-            details: json!({
-                "policy_tier": policy.tier.as_str(),
-                "fail_closed_reason": policy.fail_closed_reason,
-                "pending_approvals": pending_approvals,
-                "recent_runs_count": recent_runs_count,
-                "active_jobs": active_jobs,
-                "busy_reason": busy_reason,
-                "local_only": true,
-                "allow_cloud_upload": false,
-                "allow_unapproved_writes": false,
-            }),
+            details,
         }
     }
 }
@@ -1745,6 +1776,7 @@ impl<B: CadToolBackend> ServiceHandler for MakerService<B> {
             service: SERVICE_NAME.to_owned(),
             version: self.config.service_version.clone(),
             protocol_version: SERVICE_RPC_VERSION,
+            protocol_semver: Some(SERVICE_RPC_SEMVER.to_owned()),
             tools: self.list_tools(),
         })
     }

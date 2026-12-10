@@ -24,7 +24,7 @@ pub use approvals::{
 };
 pub use ctl_daemon::{
     CtlDaemonConfig, CtlDaemonHandle, CtlDaemonState, DEFAULT_HEALTH_REPORT_INTERVAL,
-    DEFAULT_STATE_DEBOUNCE, build_maker_ability_manifest, maker_capabilities,
+    DEFAULT_STATE_DEBOUNCE, build_hello_params, build_maker_ability_manifest, maker_capabilities,
     run_ctl_reconnect_loop_ref, run_local_config_watcher, set_current_thread_utility_qos,
     spawn_ctl_daemon,
 };
@@ -48,8 +48,9 @@ pub use policy::{
 };
 pub use rpc::{
     HealthResult, HealthStatus, PingResult, RpcClient, RpcErrorObj, RpcRequest, RpcResponse,
-    SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler, ServiceToolDef, ToolCallParams,
-    ToolCallResult, ToolContent, serve_rpc_connection, serve_rpc_connection_with_shutdown,
+    SERVICE_RPC_SEMVER, SERVICE_RPC_VERSION, ServiceDescribeResult, ServiceHandler, ServiceToolDef,
+    ToolCallParams, ToolCallResult, ToolContent, serve_rpc_connection,
+    serve_rpc_connection_with_shutdown,
 };
 pub use security::{
     ApprovalTokenStore, DEFAULT_APPROVAL_TOKEN_TTL_SECS, audit_token_sha256, blake3_hash_bytes,
