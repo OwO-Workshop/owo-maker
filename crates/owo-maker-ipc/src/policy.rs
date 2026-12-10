@@ -2,14 +2,13 @@
 //! matching `.owo-spec/schemas/v1/mcp-policy.schema.json`.
 
 use std::collections::BTreeMap;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
+use owo_cad_fs::open_file_nofollow;
 use owo_maker_config::ENV_CONFIG_DIR;
 use serde::{Deserialize, Serialize};
 
@@ -187,20 +186,13 @@ fn verify_dir_fd(dir_file: &File) -> Result<(), String> {
 }
 
 fn open_file_nofollow_at(dir_file: &File, file_name: &OsStr) -> Result<File, String> {
-    let c_name = CString::new(file_name.as_bytes())
-        .map_err(|_| "policy filename contains interior NUL byte".to_owned())?;
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    // SAFETY: `dir_file` is a valid open directory fd and `c_name` is a NUL-terminated C string.
-    let raw_fd = unsafe { libc::openat(dir_file.as_raw_fd(), c_name.as_ptr(), flags) };
-    if raw_fd < 0 {
-        return Err(format!(
-            "cannot safely open mcp-policy.toml (missing or symlinked): {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    // SAFETY: `raw_fd` is a newly opened, unowned file descriptor returned by `openat`.
-    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    Ok(File::from(owned))
+    open_file_nofollow(dir_file, file_name).map_err(|err| {
+        if err.kind() == ErrorKind::InvalidInput {
+            "policy filename contains interior NUL byte".to_owned()
+        } else {
+            format!("cannot safely open mcp-policy.toml (missing or symlinked): {err}")
+        }
+    })
 }
 
 fn read_verified_file(file: File) -> Result<Vec<u8>, String> {

@@ -1,14 +1,13 @@
 //! Pillar 5 Micro-Approval Card store (`0700` dir, `0600` atomic JSON records) for trust-boundary
 //! mutations such as overwriting frozen baseline CAD/ECAD sources or `~/.config/owo/maker.toml`.
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder};
 use std::io::ErrorKind;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use owo_cad_fs::{atomic_write_private, read_bounded_private};
+use owo_cad_fs::{FileLockGuard, atomic_write_private, read_bounded_private};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,18 +21,6 @@ pub const DEFAULT_APPROVAL_TTL_SECS: u64 = 600;
 const MAX_APPROVAL_CARD_BYTES: usize = 256 * 1024;
 /// Advisory lockfile inside the approvals directory serializing single-use card resolution.
 const APPROVAL_LOCK_FILENAME: &str = ".resolve.lock";
-
-/// RAII exclusive `flock(LOCK_EX)` guard on the approvals lockfile.
-struct ApprovalLockGuard(File);
-
-impl Drop for ApprovalLockGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is an open file descriptor owned by this guard.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
 
 /// Lifecycle status of a staged Pillar 5 Micro-Approval Card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,28 +379,12 @@ impl ApprovalStore {
         Ok(card)
     }
 
-    fn acquire_resolve_lock(&self) -> Result<ApprovalLockGuard, IpcError> {
+    fn acquire_resolve_lock(&self) -> Result<FileLockGuard, IpcError> {
         let lock_path = self.dir.join(APPROVAL_LOCK_FILENAME);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&lock_path)
-            .map_err(|source| IpcError::Io {
-                path: lock_path.clone(),
-                source,
-            })?;
-        // SAFETY: `file` is a valid open file descriptor; `LOCK_EX` blocks until exclusive lock is held.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(IpcError::Io {
-                path: lock_path,
-                source: std::io::Error::last_os_error(),
-            });
-        }
-        Ok(ApprovalLockGuard(file))
+        FileLockGuard::lock_exclusive(&lock_path).map_err(|source| IpcError::Io {
+            path: lock_path,
+            source,
+        })
     }
 
     fn ensure_verified_dir(&self) -> Result<(), IpcError> {

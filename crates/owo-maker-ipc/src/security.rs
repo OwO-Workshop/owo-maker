@@ -5,14 +5,13 @@
 //! - `RULE-036` recursive JSON secret scanner (`scan_json_for_secrets`)
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use owo_cad_fs::{atomic_write_private, ensure_private_dir, read_bounded_private};
+use owo_cad_fs::{FileLockGuard, atomic_write_private, ensure_private_dir, read_bounded_private};
 use owo_ctl::{AuditToken, is_valid_approval_id};
 use owo_fab_pack::sha256_hex_bytes;
 use serde::{Deserialize, Serialize};
@@ -379,18 +378,6 @@ struct ApprovalTokenRecord {
     consumed: bool,
 }
 
-/// RAII exclusive `flock(LOCK_EX)` guard on the approvals token lockfile.
-struct TokenLockGuard(File);
-
-impl Drop for TokenLockGuard {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a valid open file descriptor owned by this guard.
-        unsafe {
-            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
 /// Verifies and consumes single-use Pillar 5 `approval_token`s (`apr_<16..64 hex>`) bound to
 /// `(command, sha256(canonical_args), sha256(caller_audit_token))` with bounded TTL and optional
 /// standalone on-disk `approvals/apr_*.json` fallback.
@@ -625,28 +612,12 @@ fn validate_and_mark_consumed(
     Ok(())
 }
 
-fn acquire_token_lock(dir: &Path) -> Result<TokenLockGuard, IpcError> {
+fn acquire_token_lock(dir: &Path) -> Result<FileLockGuard, IpcError> {
     let lock_path = dir.join(".tokens.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&lock_path)
-        .map_err(|source| IpcError::Io {
-            path: lock_path.clone(),
-            source,
-        })?;
-    // SAFETY: `file` is a valid open file descriptor owned by this process.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(IpcError::Io {
-            path: lock_path,
-            source: std::io::Error::last_os_error(),
-        });
-    }
-    Ok(TokenLockGuard(file))
+    FileLockGuard::lock_exclusive(&lock_path).map_err(|source| IpcError::Io {
+        path: lock_path,
+        source,
+    })
 }
 
 fn now_unix_secs() -> u64 {

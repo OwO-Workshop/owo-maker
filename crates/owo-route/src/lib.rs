@@ -18,7 +18,6 @@ pub(crate) mod geom;
 pub mod lockfile;
 pub(crate) mod obstacles;
 pub mod router;
-pub(crate) mod sha256;
 pub mod spec;
 
 pub use emit::{RoutedArtifacts, WrittenProjectPaths, emit_routed_artifacts, write_routed_project};

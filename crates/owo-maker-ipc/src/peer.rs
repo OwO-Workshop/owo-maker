@@ -37,11 +37,7 @@ impl From<owo_ctl::VerifiedPeer> for PeerCredentials {
     }
 }
 
-/// Returns the current process effective UID.
-pub(crate) fn current_euid() -> u32 {
-    // SAFETY: `geteuid()` is thread-safe and infallible on POSIX/macOS.
-    unsafe { libc::geteuid() }
-}
+pub(crate) use owo_cad_fs::current_euid;
 
 /// Returns the default fail-closed `owo-ctl` peer authentication policy for `owo-maker`
 /// (mandatory `getpeereid`, `LOCAL_PEERPID`, `LOCAL_PEERTOKEN`, `libbsm`, and offline
