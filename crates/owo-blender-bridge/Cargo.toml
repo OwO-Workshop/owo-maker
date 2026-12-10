@@ -11,7 +11,7 @@ description = "Read-only headless Blender 5.2 LTS BVH, manifold, render, and Dig
 workspace = true
 
 [dependencies]
-owo-cad-fs = { path = "../owo-cad-fs", version = "=0.2.0" }
+owo-cad-fs = { path = "../owo-cad-fs", version = "=0.3.0" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -11,7 +11,7 @@ description = "Headless offline build123d / OpenCASCADE MCAD bridge and zero-GUI
 workspace = true
 
 [dependencies]
-owo-cad-fs = { version = "=0.2.0", path = "../owo-cad-fs" }
+owo-cad-fs = { version = "=0.3.0", path = "../owo-cad-fs" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
