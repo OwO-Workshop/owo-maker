@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use owo_cad_mcp::CadToolBackend;
-use owo_ctl::{MAX_EVENT_PAYLOAD_BYTES, MAX_STATE_PAYLOAD_BYTES, StatePublishParams, SummaryState};
+use owo_ctl::{
+    LogContext, LogLevel, MAX_EVENT_PAYLOAD_BYTES, MAX_STATE_PAYLOAD_BYTES, OwoLogger,
+    StatePublishParams, SummaryState,
+};
 use owo_maker_config::{MakerConfig, MakerConfigError, load_from_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -21,6 +24,7 @@ use crate::approvals::{
 };
 use crate::doctor::{FreecadStatus, probe_freecad};
 use crate::error::IpcError;
+use crate::logging::emit_maker_log;
 use crate::peer::PeerCredentials;
 use crate::policy::{LoadedPolicy, PolicyTier, load_maker_policy};
 use crate::rpc::{
@@ -429,6 +433,7 @@ pub struct MakerService<B: CadToolBackend> {
     run_event_sink: Mutex<Option<RunEventSink>>,
     negotiated_protocol_semver: Mutex<Option<String>>,
     freecad_probe: Arc<dyn Fn() -> FreecadStatus + Send + Sync>,
+    logger: Option<Arc<OwoLogger>>,
     started_at: Instant,
 }
 
@@ -463,8 +468,29 @@ impl<B: CadToolBackend> MakerService<B> {
             run_event_sink: Mutex::new(None),
             negotiated_protocol_semver: Mutex::new(None),
             freecad_probe: Arc::new(probe_freecad),
+            logger: None,
             started_at: Instant::now(),
         }
+    }
+
+    /// Attaches an explicit [`OwoLogger`] (useful for isolated tests without touching the
+    /// process-wide global logger singleton).
+    #[must_use]
+    pub fn with_logger(mut self, logger: Arc<OwoLogger>) -> Self {
+        self.logger = Some(logger);
+        self
+    }
+
+    /// Emits a structured JSONL log record via the attached [`OwoLogger`] or global singleton.
+    pub fn emit_log(&self, level: LogLevel, target: &str, event: &str, fields: Map<String, Value>) {
+        emit_maker_log(
+            self.logger.as_deref(),
+            level,
+            target,
+            event,
+            LogContext::default(),
+            fields,
+        );
     }
 
     /// Replaces the FreeCAD probe function (useful for deterministic doctor tests).

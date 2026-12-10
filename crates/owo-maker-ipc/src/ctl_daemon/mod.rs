@@ -16,9 +16,8 @@
 //!   suppression shared with the standalone local `kqueue` `maker.toml` watcher.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -28,13 +27,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use owo_cad_mcp::CadToolBackend;
 use owo_ctl::{
     BackoffConfig, ClientIdentity, CtlClient, CtlError, DirWatcher, Envelope, ErrorCode,
-    HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerAuthPolicy, PeerRole, ReconnectMachine, ThemePreset, ThemeSetParams,
-    UnsupportedVersionData,
+    HelloParams, LogContext, LogLevel, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, OwoLogger,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, ReconnectMachine, ThemePreset,
+    ThemeSetParams, UnsupportedVersionData,
 };
 use owo_maker_config::load_from_path;
 use serde_json::{Map, Value};
 
+use crate::logging::{
+    MakerLoggingSettings, emit_maker_log, parse_logging_settings_from_toml,
+    read_bounded_private_file_bytes, resolve_owo_config_path,
+};
 use crate::peer::default_peer_auth_policy;
 use crate::security::{ApprovalTokenStore, blake3_hex};
 use crate::service::{MakerService, SERVICE_NAME};
@@ -158,7 +161,6 @@ impl CtlDaemonConfig {
 }
 
 /// Shared runtime state observed by the CLI serve loop, local config watcher, and tests.
-#[derive(Debug)]
 pub struct CtlDaemonState {
     shutdown: AtomicBool,
     security_halted: AtomicBool,
@@ -170,8 +172,22 @@ pub struct CtlDaemonState {
     last_hashes: Mutex<HashMap<String, String>>,
     config_reload_count: AtomicUsize,
     theme_update_count: AtomicUsize,
+    logger: Option<Arc<OwoLogger>>,
     negotiated_session: Mutex<Option<(String, Vec<String>)>>,
     version_mismatch_diagnostic: Mutex<Option<String>>,
+}
+
+impl std::fmt::Debug for CtlDaemonState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CtlDaemonState")
+            .field("shutdown", &self.shutdown)
+            .field("security_halted", &self.security_halted)
+            .field("draining", &self.draining)
+            .field("sleeping", &self.sleeping)
+            .field("config_reload_count", &self.config_reload_count)
+            .field("theme_update_count", &self.theme_update_count)
+            .finish()
+    }
 }
 
 impl Default for CtlDaemonState {
@@ -195,9 +211,123 @@ impl CtlDaemonState {
             last_hashes: Mutex::new(HashMap::new()),
             config_reload_count: AtomicUsize::new(0),
             theme_update_count: AtomicUsize::new(0),
+            logger: None,
             negotiated_session: Mutex::new(None),
             version_mismatch_diagnostic: Mutex::new(None),
         }
+    }
+
+    /// Attaches an explicit [`OwoLogger`] (useful for isolated tests without touching the
+    /// process-wide global logger singleton).
+    #[must_use]
+    pub fn with_logger(mut self, logger: Arc<OwoLogger>) -> Self {
+        self.logger = Some(logger);
+        self
+    }
+
+    /// Emits a structured JSONL log record via the attached [`OwoLogger`] or global singleton.
+    pub(crate) fn emit_log(
+        &self,
+        level: LogLevel,
+        target: &str,
+        event: &str,
+        fields: Map<String, Value>,
+    ) {
+        emit_maker_log(
+            self.logger.as_deref(),
+            level,
+            target,
+            event,
+            LogContext::default(),
+            fields,
+        );
+    }
+
+    /// Applies `[logging]` settings live to the active [`OwoLogger`] (attached if present, else
+    /// global singleton) with zero restart, honoring `OWO_LOG` > `logging.services.maker` >
+    /// `logging.level` > `info`.
+    pub(crate) fn apply_logging_settings(&self, settings: &MakerLoggingSettings, source: &str) {
+        let next_level = settings.effective_configured_level();
+        let (prev_level, effective) = if let Some(ref logger) = self.logger {
+            let prev = logger.level();
+            logger.set_level(next_level);
+            (prev, logger.effective_level())
+        } else if let Some(global) = OwoLogger::global() {
+            let prev = global.level();
+            global.set_level(next_level);
+            (prev, global.effective_level())
+        } else {
+            return;
+        };
+        if prev_level != next_level {
+            let mut fields = Map::new();
+            fields.insert("source".into(), Value::String(source.to_owned()));
+            fields.insert(
+                "configured_level".into(),
+                Value::String(next_level.as_str().to_owned()),
+            );
+            fields.insert(
+                "effective_level".into(),
+                Value::String(effective.as_str().to_owned()),
+            );
+            self.emit_log(
+                LogLevel::Debug,
+                "maker::ctl_daemon",
+                "logging.reloaded",
+                fields,
+            );
+        }
+    }
+
+    /// Atomically checks/records `owo.toml` `blake3` (when provided) and applies `settings` under
+    /// the echo-suppression lock so concurrent `owod` and `kqueue` reloads cannot race.
+    pub(crate) fn apply_owo_logging_with_hash(
+        &self,
+        settings: &MakerLoggingSettings,
+        digest: Option<&str>,
+        source: &str,
+    ) -> bool {
+        let mut map = self
+            .last_hashes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(hash) = digest {
+            if map.get("owo.toml").is_some_and(|prev| prev == hash) {
+                return false;
+            }
+            map.insert("owo.toml".to_owned(), hash.to_owned());
+        }
+        self.apply_logging_settings(settings, source);
+        true
+    }
+
+    /// Attempts to reload `[logging]` from `owo.toml` if its on-disk BLAKE3 digest differs from
+    /// the last applied digest. Fails closed on invalid TOML/levels (preserving the LKG level).
+    pub(crate) fn reload_owo_logging_if_changed(
+        &self,
+        owo_config_path: &Path,
+        explicit_blake3: Option<&str>,
+        source: &str,
+    ) -> bool {
+        if let Some(hash) = explicit_blake3
+            && self.has_recorded_hash("owo.toml", hash)
+        {
+            return false;
+        }
+        let Some(bytes) = read_bounded_file_bytes(owo_config_path, MAX_LOCAL_CONFIG_BYTES) else {
+            return false;
+        };
+        let actual_digest = blake3_hex(&bytes);
+        if self.has_recorded_hash("owo.toml", &actual_digest) {
+            return false;
+        }
+        let Ok(raw) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        let Ok(settings) = parse_logging_settings_from_toml(raw) else {
+            return false;
+        };
+        self.apply_owo_logging_with_hash(&settings, Some(&actual_digest), source)
     }
 
     /// Marks the daemon as entering idle sleep / shutdown so `state.publish` emits `sleeping`.
@@ -421,6 +551,15 @@ impl CtlDaemonState {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *slot = Some(diagnostic.clone());
+            drop(slot);
+            let mut fields = Map::new();
+            fields.insert("reason".into(), Value::String(diagnostic.clone()));
+            self.emit_log(
+                LogLevel::Error,
+                "maker::ctl_daemon",
+                "ctl.security_halted",
+                fields,
+            );
             let _ = writeln!(std::io::stderr(), "{diagnostic}");
         }
     }
@@ -678,11 +817,17 @@ impl<B: CadToolBackend> Drop for NegotiationResetGuard<'_, B> {
 }
 
 /// Runs the standalone local `kqueue` (`EVFILT_VNODE`) watcher on `maker.toml`'s parent
-/// directory (Pillar 1), sharing `(file, blake3)` echo suppression with `config.changed`.
+/// directory (Pillar 1), sharing `(file, blake3)` echo suppression with `config.changed` and
+/// reloading `[logging]` from sibling `owo.toml` when `owod` is not running.
 pub fn run_local_config_watcher(config_path: PathBuf, state: Arc<CtlDaemonState>) {
     set_current_thread_utility_qos();
     if let Some(bytes) = read_bounded_file_bytes(&config_path, MAX_LOCAL_CONFIG_BYTES) {
         let _ = state.check_and_record_hash("maker.toml", &blake3_hex(&bytes));
+    }
+    let owo_config_path = resolve_owo_config_path(&config_path);
+    let mut last_owo_stat = owo_config_path.as_deref().and_then(file_stat_stamp);
+    if let Some(ref owo_path) = owo_config_path {
+        let _ = state.reload_owo_logging_if_changed(owo_path, None, "local_startup");
     }
     let Some(parent) = config_path.parent() else {
         return;
@@ -701,28 +846,36 @@ pub fn run_local_config_watcher(config_path: PathBuf, state: Arc<CtlDaemonState>
         };
         if changed {
             let _ = state.reload_maker_config_if_changed(&config_path, None);
+            if let Some(ref owo_path) = owo_config_path {
+                last_owo_stat = file_stat_stamp(owo_path);
+                let _ = state.reload_owo_logging_if_changed(owo_path, None, "local_kqueue");
+            }
+        } else if let Some(ref owo_path) = owo_config_path {
+            // In-place overwrites (O_TRUNC) do not emit parent-directory EVFILT_VNODE events on
+            // macOS; stat-gating on the 1 s idle wake catches non-atomic edits with zero file reads
+            // when unchanged, while atomic renames from `owo config set` still fire immediately.
+            let current_stat = file_stat_stamp(owo_path);
+            if current_stat != last_owo_stat {
+                last_owo_stat = current_stat;
+                let _ = state.reload_owo_logging_if_changed(owo_path, None, "local_kqueue");
+            }
         }
     }
 }
 
-fn read_bounded_file_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+fn file_stat_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .ok()?;
-    let mut buf = Vec::new();
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > max_bytes {
-        return None;
-    }
-    Some(buf)
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
+fn read_bounded_file_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    read_bounded_private_file_bytes(path, max_bytes)
+        .ok()
+        .flatten()
 }
 
 fn send_struct_ok<T: serde::Serialize>(

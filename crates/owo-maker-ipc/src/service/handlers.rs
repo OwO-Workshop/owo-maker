@@ -6,9 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use owo_cad_mcp::{
     CadToolBackend, DispatchOutcome, ServerConfig, dispatch_tool_call, validate_against_schema,
 };
+use owo_ctl::LogLevel;
 use owo_fab_pack::{DfmCheckRequest, DfmMetrics, DfmProfile, ReleaseMode, run_dfm_check};
 use owo_maker_config::{MakerConfig, save_to_path};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::approvals::{ApprovalAction, ApprovalDecision, ApprovalStatus};
 use crate::doctor::{BINARY_NAME, build_doctor_payload};
@@ -58,6 +59,7 @@ impl<B: CadToolBackend> MakerService<B> {
                 .fail_closed_reason
                 .as_deref()
                 .unwrap_or("services.maker is disabled (mode = off)");
+            self.log_policy_denied(wire_name, ERROR_CODE_POLICY_OFF);
             return domain_error_result(
                 ERROR_CODE_POLICY_OFF,
                 format!("owo_maker MCP is disabled fail-closed: {reason}"),
@@ -72,6 +74,7 @@ impl<B: CadToolBackend> MakerService<B> {
         }
 
         if !policy.is_tool_permitted(wire_name) {
+            self.log_policy_denied(wire_name, ERROR_CODE_POLICY_DENIED);
             return domain_error_result(
                 ERROR_CODE_POLICY_DENIED,
                 format!("tool '{wire_name}' is blocked by active mcp-policy.toml profile rules"),
@@ -123,6 +126,7 @@ impl<B: CadToolBackend> MakerService<B> {
         }
         let card = self.resolve_approval_card(approval_id, decision)?;
         if decision == ApprovalDecision::Deny {
+            self.log_approval_resolved(&card.approval_id, "deny", "denied");
             return Ok(json!({
                 "status": "denied",
                 "approval_id": card.approval_id,
@@ -147,6 +151,7 @@ impl<B: CadToolBackend> MakerService<B> {
                     save_to_path(&self.config.maker_config_path, &parsed).map_err(|err| {
                         IpcError::Approval(format!("failed committing approved maker.toml: {err}"))
                     })?;
+                self.log_approval_resolved(&card.approval_id, "approve", "approved_and_applied");
                 Ok(json!({
                     "status": "approved_and_applied",
                     "approval_id": card.approval_id,
@@ -177,6 +182,11 @@ impl<B: CadToolBackend> MakerService<B> {
                             wire_tool,
                             "ok",
                             format!("{wire_tool} approved and applied"),
+                        );
+                        self.log_approval_resolved(
+                            &card.approval_id,
+                            "approve",
+                            "approved_and_applied",
                         );
                         Ok(json!({
                             "status": "approved_and_applied",
@@ -417,12 +427,15 @@ impl<B: CadToolBackend> MakerService<B> {
                 proposed_toml: canonical_toml.clone(),
             },
         ) {
-            Ok(card) => ok_json_result(json!({
-                "status": "pending_approval",
-                "approval_id": card.approval_id,
-                "message": "Pillar 5 Micro-Approval Card staged; confirm in owo ui maker to apply ~/.config/owo/maker.toml",
-                "card": card,
-            })),
+            Ok(card) => {
+                self.log_approval_staged(&card.approval_id, "owo_maker_config_propose", 1);
+                ok_json_result(json!({
+                    "status": "pending_approval",
+                    "approval_id": card.approval_id,
+                    "message": "Pillar 5 Micro-Approval Card staged; confirm in owo ui maker to apply ~/.config/owo/maker.toml",
+                    "card": card,
+                }))
+            }
             Err(err) => domain_error_result("APPROVAL_STAGE_FAILED", err.to_string()),
         }
     }
@@ -560,10 +573,59 @@ impl<B: CadToolBackend> MakerService<B> {
         }))
     }
 
+    fn log_policy_denied(&self, wire_tool: &str, error_code: &str) {
+        let mut fields = Map::new();
+        fields.insert("wire_tool".into(), Value::String(wire_tool.to_owned()));
+        fields.insert("error_code".into(), Value::String(error_code.to_owned()));
+        self.emit_log(LogLevel::Warn, "maker::policy", "policy.denied", fields);
+    }
+
+    fn log_approval_staged(&self, approval_id: &str, wire_tool: &str, target_count: usize) {
+        let mut fields = Map::new();
+        fields.insert("approval_id".into(), Value::String(approval_id.to_owned()));
+        fields.insert("wire_tool".into(), Value::String(wire_tool.to_owned()));
+        fields.insert("target_count".into(), Value::from(target_count));
+        self.emit_log(
+            LogLevel::Info,
+            "maker::approvals",
+            "approval.staged",
+            fields,
+        );
+    }
+
+    fn log_approval_resolved(&self, approval_id: &str, decision: &str, status: &str) {
+        let mut fields = Map::new();
+        fields.insert("approval_id".into(), Value::String(approval_id.to_owned()));
+        fields.insert("decision".into(), Value::String(decision.to_owned()));
+        fields.insert("status".into(), Value::String(status.to_owned()));
+        self.emit_log(
+            LogLevel::Info,
+            "maker::approvals",
+            "approval.resolved",
+            fields,
+        );
+    }
+
     fn emit_run_event(&self, wire_name: &str, state: &str, summary: impl Into<String>) {
         let Some(category) = run_category_for_tool(wire_name) else {
             return;
         };
+        let summary_str = summary.into();
+        let command = wire_to_command_name(wire_name)
+            .unwrap_or("maker.status")
+            .to_owned();
+        if state == "running" {
+            let mut fields = Map::new();
+            fields.insert("category".into(), Value::String(category.to_owned()));
+            fields.insert("wire_tool".into(), Value::String(wire_name.to_owned()));
+            fields.insert("command".into(), Value::String(command.clone()));
+            self.emit_log(
+                LogLevel::Debug,
+                "maker::pipeline",
+                "pipeline.run_started",
+                fields,
+            );
+        }
         let sink = self
             .run_event_sink
             .lock()
@@ -576,15 +638,12 @@ impl<B: CadToolBackend> MakerService<B> {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let command = wire_to_command_name(wire_name)
-            .unwrap_or("maker.status")
-            .to_owned();
         sink(MakerRunStateEvent {
             wire_tool: wire_name.to_owned(),
             command,
             category: category.to_owned(),
             state: state.to_owned(),
-            summary: summary.into(),
+            summary: summary_str,
             timestamp_unix,
         });
     }
@@ -612,6 +671,25 @@ impl<B: CadToolBackend> MakerService<B> {
             timestamp_unix,
         });
         drop(guard);
+        let (log_level, log_event) = match status {
+            "ok" => (LogLevel::Info, "pipeline.run_completed"),
+            "error" => (LogLevel::Warn, "pipeline.run_failed"),
+            _ => (LogLevel::Debug, "pipeline.run_recorded"),
+        };
+        let mut fields = Map::new();
+        fields.insert("category".into(), Value::String(category.to_owned()));
+        fields.insert("wire_tool".into(), Value::String(wire_name.to_owned()));
+        fields.insert(
+            "command".into(),
+            Value::String(
+                wire_to_command_name(wire_name)
+                    .unwrap_or("maker.status")
+                    .to_owned(),
+            ),
+        );
+        fields.insert("status".into(), Value::String(status.to_owned()));
+        fields.insert("summary".into(), Value::String(summary.clone()));
+        self.emit_log(log_level, "maker::pipeline", log_event, fields);
         self.bump_state_revision();
         self.emit_run_event(wire_name, status, summary);
     }
@@ -633,6 +711,7 @@ impl<B: CadToolBackend> MakerService<B> {
         let is_write = tool_invocation_requires_write(wire_name, arguments);
 
         if is_write && policy.tier == PolicyTier::ReadOnly {
+            self.log_policy_denied(wire_name, ERROR_CODE_READ_ONLY_MODE);
             return domain_error_result(
                 ERROR_CODE_READ_ONLY_MODE,
                 format!(
@@ -662,6 +741,7 @@ impl<B: CadToolBackend> MakerService<B> {
             if let Some((reason, targets)) = approval_reason {
                 let preview =
                     serde_json::to_string_pretty(arguments).unwrap_or_else(|_| "{}".to_owned());
+                let target_count = targets.len();
                 return match self.stage_approval(
                     wire_name,
                     &format!("{wire_name}: {reason}"),
@@ -675,6 +755,7 @@ impl<B: CadToolBackend> MakerService<B> {
                     },
                 ) {
                     Ok(card) => {
+                        self.log_approval_staged(&card.approval_id, wire_name, target_count);
                         self.record_run(
                             wire_name,
                             "pending_approval",

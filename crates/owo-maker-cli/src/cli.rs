@@ -9,10 +9,11 @@ use owo_cad_mcp::CadToolBackend;
 use owo_maker_config::default_config_path;
 use owo_maker_ipc::{
     BINARY_NAME, ConnectionGate, ControlSocketListener, CtlDaemonConfig, CtlDaemonState,
-    DEFAULT_CONNECTION_IO_TIMEOUT, LAUNCHD_CONTROL_SOCKET_NAME, MAX_CONNECTIONS, MakerService,
-    MakerServiceConfig, PollInterest, default_approvals_dir, default_control_socket_path,
-    default_policy_path, resolve_socket_path, run_ctl_reconnect_loop_ref, run_local_config_watcher,
-    serve_rpc_connection_with_shutdown, wait_ready,
+    DEFAULT_CONNECTION_IO_TIMEOUT, LAUNCHD_CONTROL_SOCKET_NAME, LogLevel, MAX_CONNECTIONS,
+    MakerService, MakerServiceConfig, PollInterest, default_approvals_dir,
+    default_control_socket_path, default_policy_path, emit_daemon_lifecycle_log, init_maker_logger,
+    resolve_owo_config_path, resolve_socket_path, run_ctl_reconnect_loop_ref,
+    run_local_config_watcher, serve_rpc_connection_with_shutdown, wait_ready,
 };
 
 /// Forbidden shared system temp roots rejected fail-closed (`ADR-0014` / `ADR-0015`).
@@ -324,6 +325,13 @@ pub fn run_cli<W: Write, E: Write, B: CadToolBackend + Sync>(
                 read_only,
             );
             let maker_config_path = service_cfg.maker_config_path.clone();
+            let owo_config_path = resolve_owo_config_path(&maker_config_path);
+            if let Err(err) = init_maker_logger(owo_config_path.as_deref(), None) {
+                let _ = writeln!(
+                    err_writer,
+                    "owo-maker serve: structured log sink unavailable (continuing): {err}"
+                );
+            }
             let approvals_dir_opt = (!service_cfg.approvals_dir.as_os_str().is_empty())
                 .then(|| service_cfg.approvals_dir.clone());
             let service = MakerService::new(backend, service_cfg);
@@ -332,6 +340,13 @@ pub fn run_cli<W: Write, E: Write, B: CadToolBackend + Sync>(
 
             let resolved_owod = owod_socket_path.or_else(|| resolve_socket_path().ok());
             let direct_socket = listener.path().map(Path::to_path_buf);
+            let mode_label = if launchd { "launchd" } else { "socket" };
+            let read_only_label = if read_only { "true" } else { "false" };
+            emit_daemon_lifecycle_log(
+                LogLevel::Info,
+                "daemon.started",
+                &[("mode", mode_label), ("read_only", read_only_label)],
+            );
 
             if let Some(path) = listener.path() {
                 let _ = writeln!(
@@ -377,6 +392,7 @@ pub fn run_cli<W: Write, E: Write, B: CadToolBackend + Sync>(
                             "owo-maker serve: idle timeout ({}s) elapsed; exiting cleanly",
                             limit.as_secs()
                         );
+                        emit_daemon_lifecycle_log(LogLevel::Info, "daemon.idle_shutdown", &[]);
                         ctl_state.mark_sleeping();
                         ctl_state.request_shutdown();
                         break;
@@ -402,6 +418,11 @@ pub fn run_cli<W: Write, E: Write, B: CadToolBackend + Sync>(
                             Ok(Some((stream, peer))) => {
                                 ctl_state.touch_activity();
                                 let Some(permit) = gate.try_enter() else {
+                                    emit_daemon_lifecycle_log(
+                                        LogLevel::Warn,
+                                        "ipc.connection_limit_reached",
+                                        &[],
+                                    );
                                     let _ = writeln!(
                                         err_writer,
                                         "owo-maker serve: refused peer pid={:?} (connection limit reached)",
@@ -429,6 +450,11 @@ pub fn run_cli<W: Write, E: Write, B: CadToolBackend + Sync>(
                             }
                             Ok(None) => break,
                             Err(err) => {
+                                emit_daemon_lifecycle_log(
+                                    LogLevel::Warn,
+                                    "ipc.peer_rejected",
+                                    &[("reason", "peer_verification_failed")],
+                                );
                                 let _ =
                                     writeln!(err_writer, "owo-maker serve: peer rejected: {err}");
                                 break;
@@ -439,6 +465,7 @@ pub fn run_cli<W: Write, E: Write, B: CadToolBackend + Sync>(
 
                 ctl_state.request_shutdown();
             });
+            emit_daemon_lifecycle_log(LogLevel::Info, "daemon.stopped", &[]);
             0
         }
     }
