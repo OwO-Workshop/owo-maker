@@ -3,15 +3,16 @@
 //!
 //! Wraps [`owo_ctl::logging::OwoLogger`] with:
 //! - Precedence resolution: `OWO_LOG` > `logging.services.maker` > `logging.level` > `info`.
-//! - Bounded, symlink-rejecting (`O_NOFOLLOW | O_CLOEXEC`) `~/.config/owo/owo.toml` `[logging]`
-//!   parsing for startup hydration and standalone `kqueue` hot reload.
+//! - Bounded, symlink-rejecting (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` + post-open `fstat`)
+//!   `~/.config/owo/owo.toml` `[logging]` parsing for startup hydration and standalone `kqueue`
+//!   hot reload.
 //! - `owod` `StateTable` (`("control", "logging")`) and `logging.changed` JSON payload parsing.
 //! - Fail-safe single-warning `stderr` fallback so sink I/O or permission failures never crash
 //!   `owo-maker` (`RULE-025`, `policies/logging.md` §3.1 & §5.1).
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,7 +70,7 @@ impl MakerLoggingSettings {
 
 /// Resolves the canonical hub config path `~/.config/owo/owo.toml`.
 #[must_use]
-pub fn default_owo_config_path() -> Option<PathBuf> {
+fn default_owo_config_path() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| {
         PathBuf::from(home)
             .join(".config")
@@ -79,7 +80,7 @@ pub fn default_owo_config_path() -> Option<PathBuf> {
 }
 
 /// Resolves `owo.toml` as a sibling of `maker_config_path` when non-empty, falling back to
-/// [`default_owo_config_path`].
+/// `~/.config/owo/owo.toml`.
 #[must_use]
 pub fn resolve_owo_config_path(maker_config_path: &Path) -> Option<PathBuf> {
     if !maker_config_path.as_os_str().is_empty()
@@ -89,6 +90,61 @@ pub fn resolve_owo_config_path(maker_config_path: &Path) -> Option<PathBuf> {
         return Some(parent.join("owo.toml"));
     }
     default_owo_config_path()
+}
+
+/// Reads a bounded private regular file using `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK` and
+/// post-open `fstat` verification (`is_file()` and non-group/world-writable `mode & 0o022 == 0`).
+/// Returns `Ok(None)` when the path does not exist.
+pub(crate) fn read_bounded_private_file_bytes(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let lstat = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("stat {}: {err}", path.display())),
+    };
+    if lstat.file_type().is_symlink() {
+        return Err(format!("refusing symlink config file: {}", path.display()));
+    }
+    if !lstat.is_file() {
+        return Err(format!(
+            "config path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| format!("open {}: {err}", path.display()))?;
+    let fstat = file
+        .metadata()
+        .map_err(|err| format!("fstat {}: {err}", path.display()))?;
+    if !fstat.is_file() {
+        return Err(format!(
+            "opened config path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    let mode = fstat.permissions().mode() & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "refusing group/world-writable config file ({mode:04o}): {}",
+            path.display()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("read {}: {err}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "config file exceeds maximum size ({max_bytes} bytes): {}",
+            path.display()
+        ));
+    }
+    Ok(Some(buf))
 }
 
 /// Parses `[logging]` settings from an `owo.toml` string fail-closed.
@@ -157,8 +213,9 @@ pub fn parse_logging_settings_from_toml(raw: &str) -> Result<MakerLoggingSetting
     Ok(settings)
 }
 
-/// Parses `[logging]` settings from an `owod` `StateTable` (`("control", "logging")`) or
-/// `logging.changed` JSON payload fail-closed. Returns `None` if any present field is invalid.
+/// Parses `[logging]` level settings from an `owod` `StateTable` (`("control", "logging")`) or
+/// `logging.changed` JSON payload fail-closed. Returns `None` if no valid level/services fields
+/// are present or if any present level/services field is invalid.
 #[must_use]
 pub fn parse_logging_settings_from_json(
     payload: &Map<String, Value>,
@@ -181,60 +238,61 @@ pub fn parse_logging_settings_from_json(
         saw_level_or_services = true;
     }
 
-    if !saw_level_or_services {
-        return None;
-    }
-
-    if let Some(mb_val) = payload.get("max_file_mb") {
-        let mb = mb_val.as_u64()?;
-        settings.max_file_mb = mb.clamp(MIN_MAX_FILE_MB, MAX_MAX_FILE_MB);
-    }
-
-    if let Some(rot_val) = payload.get("max_rotated_files") {
-        let rot_u64 = rot_val.as_u64()?;
-        let rot = usize::try_from(rot_u64).ok()?;
-        settings.max_rotated_files = rot.clamp(MIN_MAX_ROTATED_FILES, MAX_MAX_ROTATED_FILES);
-    }
-
-    Some(settings)
+    saw_level_or_services.then_some(settings)
 }
 
-/// Reads and parses `[logging]` settings from `path` using `O_NOFOLLOW | O_CLOEXEC` and a
-/// `256 KiB` cap. Returns `Ok(None)` when `path` does not exist.
-pub fn load_logging_settings_from_path(
-    path: &Path,
-) -> Result<Option<MakerLoggingSettings>, String> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("stat {}: {err}", path.display())),
-    };
-    if meta.file_type().is_symlink() {
-        return Err(format!("refusing symlink owo.toml: {}", path.display()));
+fn load_logging_settings_or_warn(path: &Path) -> MakerLoggingSettings {
+    match read_bounded_private_file_bytes(path, MAX_OWO_CONFIG_BYTES) {
+        Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
+            Ok(raw) => match parse_logging_settings_from_toml(raw) {
+                Ok(settings) => settings,
+                Err(err) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "owo-maker: ignoring invalid [logging] in {} (using defaults): {err}",
+                        path.display()
+                    );
+                    MakerLoggingSettings::default()
+                }
+            },
+            Err(err) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "owo-maker: ignoring non-UTF-8 {} (using defaults): {err}",
+                    path.display()
+                );
+                MakerLoggingSettings::default()
+            }
+        },
+        Ok(None) => MakerLoggingSettings::default(),
+        Err(err) => {
+            let _ = writeln!(
+                io::stderr(),
+                "owo-maker: unable to read {} for [logging] (using defaults): {err}",
+                path.display()
+            );
+            MakerLoggingSettings::default()
+        }
     }
-    if !meta.is_file() {
-        return Err(format!(
-            "owo.toml is not a regular file: {}",
-            path.display()
-        ));
+}
+
+fn build_logger_config(
+    owo_config_path: Option<&Path>,
+    log_dir: Option<PathBuf>,
+    env_override: Option<Option<LogLevel>>,
+) -> (LoggerConfig, MakerLoggingSettings) {
+    let settings = owo_config_path
+        .map(load_logging_settings_or_warn)
+        .unwrap_or_default();
+    let mut cfg = LoggerConfig::for_service(SERVICE_NAME)
+        .with_max_file_mb(settings.max_file_mb)
+        .with_max_rotated_files(settings.max_rotated_files);
+    cfg.level = settings.effective_configured_level();
+    cfg.log_dir = log_dir;
+    if let Some(explicit_env) = env_override {
+        cfg.env_override = explicit_env;
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|err| format!("open {}: {err}", path.display()))?;
-    let mut buf = Vec::new();
-    file.take((MAX_OWO_CONFIG_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|err| format!("read {}: {err}", path.display()))?;
-    if buf.len() > MAX_OWO_CONFIG_BYTES {
-        return Err(format!(
-            "owo.toml exceeds maximum size ({MAX_OWO_CONFIG_BYTES} bytes)"
-        ));
-    }
-    let raw =
-        String::from_utf8(buf).map_err(|err| format!("owo.toml is not valid UTF-8: {err}"))?;
-    parse_logging_settings_from_toml(&raw).map(Some)
+    (cfg, settings)
 }
 
 /// Constructs an isolated [`OwoLogger`] for `service = "maker"`, hydrated from `owo_config_path`
@@ -244,15 +302,7 @@ pub fn create_maker_logger(
     log_dir: Option<PathBuf>,
     env_override: Option<LogLevel>,
 ) -> io::Result<OwoLogger> {
-    let settings = owo_config_path
-        .and_then(|path| load_logging_settings_from_path(path).ok().flatten())
-        .unwrap_or_default();
-    let mut cfg = LoggerConfig::for_service(SERVICE_NAME)
-        .with_max_file_mb(settings.max_file_mb)
-        .with_max_rotated_files(settings.max_rotated_files);
-    cfg.level = settings.effective_configured_level();
-    cfg.log_dir = log_dir;
-    cfg.env_override = env_override;
+    let (cfg, _) = build_logger_config(owo_config_path, log_dir, Some(env_override));
     OwoLogger::new(cfg)
 }
 
@@ -265,15 +315,7 @@ pub fn init_maker_logger(
     let resolved_cfg = owo_config_path
         .map(Path::to_path_buf)
         .or_else(default_owo_config_path);
-    let settings = resolved_cfg
-        .as_deref()
-        .and_then(|path| load_logging_settings_from_path(path).ok().flatten())
-        .unwrap_or_default();
-    let mut cfg = LoggerConfig::for_service(SERVICE_NAME)
-        .with_max_file_mb(settings.max_file_mb)
-        .with_max_rotated_files(settings.max_rotated_files);
-    cfg.level = settings.effective_configured_level();
-    cfg.log_dir = log_dir;
+    let (cfg, settings) = build_logger_config(resolved_cfg.as_deref(), log_dir, None);
     let logger = OwoLogger::init_global(cfg)?;
     logger.set_level(settings.effective_configured_level());
     Ok(logger)

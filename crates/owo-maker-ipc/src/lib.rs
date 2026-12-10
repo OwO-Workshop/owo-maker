@@ -39,16 +39,10 @@ pub use framing::{MAX_FRAME_BYTES, read_frame, read_frame_bytes, write_frame};
 pub use gates::{DfmGatesReport, resolve_confined_gates_path, run_dfm_gates_report};
 pub use launchd::{ControlSocketListener, LAUNCHD_CONTROL_SOCKET_NAME};
 pub use logging::{
-    MakerLoggingSettings, create_maker_logger, default_owo_config_path, emit_daemon_lifecycle_log,
-    emit_maker_log, init_maker_logger, load_logging_settings_from_path,
+    create_maker_logger, emit_daemon_lifecycle_log, emit_maker_log, init_maker_logger,
     parse_logging_settings_from_json, parse_logging_settings_from_toml, resolve_owo_config_path,
 };
-pub use owo_ctl::{
-    DEFAULT_MAX_FILE_MB, DEFAULT_MAX_ROTATED_FILES, LogContext, LogLevel, LoggerConfig,
-    MAX_MAX_FILE_MB, MAX_MAX_ROTATED_FILES, MIN_MAX_FILE_MB, MIN_MAX_ROTATED_FILES, OwoLogger,
-    PollInterest, PollReady, REDACTED, default_log_dir, parse_owo_log_env, redact_fields,
-    resolve_socket_path, wait_ready,
-};
+pub use owo_ctl::{LogLevel, PollInterest, PollReady, resolve_socket_path, wait_ready};
 pub use peer::{
     AuditToken, INVALID_AUDIT_TOKEN, PeerCodeSigningIdentity, PeerCredentials,
     validate_audit_token_fields, verify_peer, verify_peer_with_expected_uid,

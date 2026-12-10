@@ -19,15 +19,14 @@ use std::time::{Duration, Instant};
 use owo_cad_fs::{StagedTempDir, resolve_staging_root};
 use owo_cad_mcp::{CadToolBackend, ServerConfig, ToolDomainError};
 use owo_ctl::{
-    BackoffConfig, CtlServerSession, CtlUnixListener, Envelope, HelloSnapshot, PeerAuthPolicy,
-    ServerConfig as CtlServerConfig, StateDeltaParams, StateEntry, StateWatchResult, ThemePreset,
-    read_frame, write_frame,
+    BackoffConfig, CtlServerSession, CtlUnixListener, Envelope, HelloSnapshot, LogContext,
+    LogLevel, LoggerConfig, OwoLogger, PeerAuthPolicy, REDACTED, ServerConfig as CtlServerConfig,
+    StateDeltaParams, StateEntry, StateWatchResult, ThemePreset, read_frame, write_frame,
 };
 use owo_maker_ipc::{
-    ApprovalDecision, CtlDaemonConfig, CtlDaemonState, LogContext, LogLevel, LoggerConfig,
-    MakerService, MakerServiceConfig, OwoLogger, REDACTED, create_maker_logger, emit_maker_log,
-    parse_logging_settings_from_json, parse_logging_settings_from_toml, run_ctl_reconnect_loop_ref,
-    run_local_config_watcher,
+    ApprovalDecision, CtlDaemonConfig, CtlDaemonState, MakerService, MakerServiceConfig,
+    create_maker_logger, emit_maker_log, parse_logging_settings_from_json,
+    parse_logging_settings_from_toml, run_ctl_reconnect_loop_ref, run_local_config_watcher,
 };
 use serde_json::{Map, Value, json};
 
@@ -540,9 +539,87 @@ fn live_owod_reload_via_statetable_and_logging_changed_and_precedence() -> TestR
     .map_err(|e| e.to_string())?;
     wait_level(LogLevel::Error)?;
 
+    // Malformed logging.changed carrying a valid blake3 must NOT poison the owo.toml hash cache.
+    let bad_ev_hash = "b".repeat(64);
+    let mut bad_ev = Map::new();
+    bad_ev.insert("topic".into(), json!("logging.changed"));
+    bad_ev.insert("source_service".into(), json!("control"));
+    bad_ev.insert(
+        "payload".into(),
+        json!({
+            "level": "not_a_level",
+            "blake3": bad_ev_hash
+        }),
+    );
+    write_frame(
+        &mut stream,
+        &Envelope::Notify {
+            method: "event.emit".into(),
+            params: bad_ev,
+            seq: None,
+            ts_ms: Some(4),
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Send a valid logging.changed with the exact same blake3 -> must still apply!
+    let mut valid_same_hash = Map::new();
+    valid_same_hash.insert("topic".into(), json!("logging.changed"));
+    valid_same_hash.insert("source_service".into(), json!("control"));
+    valid_same_hash.insert(
+        "payload".into(),
+        json!({
+            "level": "warn",
+            "services": {},
+            "blake3": bad_ev_hash
+        }),
+    );
+    write_frame(
+        &mut stream,
+        &Envelope::Notify {
+            method: "event.emit".into(),
+            params: valid_same_hash,
+            seq: None,
+            ts_ms: Some(5),
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    wait_level(LogLevel::Warn)?;
+
+    // Dotted config.changed key ("logging.services.maker") must trigger owo.toml reload.
+    let owo_toml_sibling = tmp.path().join("owo.toml");
+    fs::write(
+        &owo_toml_sibling,
+        "schema_version = 1\n\n[logging]\nlevel = \"info\"\n\n[logging.services]\nmaker = \"trace\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::set_permissions(&owo_toml_sibling, fs::Permissions::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    let mut dotted_cfg = Map::new();
+    dotted_cfg.insert("file".into(), json!("owo.toml"));
+    dotted_cfg.insert("generation".into(), json!(3));
+    dotted_cfg.insert("blake3".into(), json!("c".repeat(64)));
+    dotted_cfg.insert("changed_keys".into(), json!(["logging.services.maker"]));
+    write_frame(
+        &mut stream,
+        &Envelope::Notify {
+            method: "config.changed".into(),
+            params: dotted_cfg,
+            seq: None,
+            ts_ms: Some(6),
+        },
+        owo_ctl::MAX_FRAME_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    wait_level(LogLevel::Trace)?;
+
     state.request_shutdown();
     drop(stream);
-    let _ = daemon_thread.join();
+    daemon_thread
+        .join()
+        .map_err(|_| "daemon thread panicked".to_owned())?;
 
     // Verify OWO_LOG env_override beats logging.services.maker and logging.level.
     let env_logger = create_maker_logger(None, Some(log_dir.clone()), Some(LogLevel::Trace))
@@ -592,6 +669,7 @@ fn standalone_kqueue_owo_toml_live_reload_without_owod() -> TestResult {
         "schema_version = 1\n\n[logging]\nlevel = \"error\"\n\n[logging.services]\nmaker = \"debug\"\n",
     )
     .map_err(|e| e.to_string())?;
+    fs::set_permissions(&owo_tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     fs::rename(&owo_tmp, &owo_toml).map_err(|e| e.to_string())?;
 
     let dl = Instant::now() + Duration::from_secs(4);
@@ -620,13 +698,31 @@ fn standalone_kqueue_owo_toml_live_reload_without_owod() -> TestResult {
         "standalone watcher did not pick up in-place owo.toml overwrite"
     );
 
-    // Malformed owo.toml must fail closed and retain LKG Trace level.
-    fs::write(&owo_toml, "[logging]\nlevel = \"not_a_real_level\"\n").map_err(|e| e.to_string())?;
+    // Malformed owo.toml via atomic rename triggers kqueue immediately, must fail closed and
+    // retain LKG Trace level, and must not block a subsequent valid reload.
+    fs::write(&owo_tmp, "[logging]\nlevel = \"not_a_real_level\"\n").map_err(|e| e.to_string())?;
+    fs::set_permissions(&owo_tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    fs::rename(&owo_tmp, &owo_toml).map_err(|e| e.to_string())?;
     thread::sleep(Duration::from_millis(200));
     assert_eq!(logger.level(), LogLevel::Trace);
 
+    fs::write(
+        &owo_tmp,
+        "schema_version = 1\n\n[logging]\nlevel = \"warn\"\n",
+    )
+    .map_err(|e| e.to_string())?;
+    fs::set_permissions(&owo_tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+    fs::rename(&owo_tmp, &owo_toml).map_err(|e| e.to_string())?;
+    let dl3 = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl3 && logger.level() != LogLevel::Warn {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(logger.level(), LogLevel::Warn);
+
     state.request_shutdown();
-    let _ = watcher_thread.join();
+    watcher_thread
+        .join()
+        .map_err(|_| "watcher thread panicked".to_owned())?;
     Ok(())
 }
 
@@ -679,10 +775,15 @@ fn rejects_symlink_log_file_and_keeps_service_running() -> TestResult {
 
 #[test]
 fn fuzz_malformed_logging_toml_and_json_never_panics() {
-    let toml_cases = [
-        "",
-        "schema_version = 1",
-        "[logging]",
+    let valid_toml_cases = ["", "schema_version = 1", "[logging]"];
+    for raw in valid_toml_cases {
+        assert!(
+            parse_logging_settings_from_toml(raw).is_ok(),
+            "expected valid default TOML: {raw:?}"
+        );
+    }
+
+    let invalid_toml_cases = [
         "[logging]\nlevel = \"verbose\"",
         "[logging]\nlevel = 123",
         "[logging]\nmax_file_mb = -5",
@@ -693,22 +794,27 @@ fn fuzz_malformed_logging_toml_and_json_never_panics() {
         "not valid toml {{{",
         "[logging]\nservices = \"not_a_table\"",
     ];
-    for raw in toml_cases {
-        let _ = parse_logging_settings_from_toml(raw);
+    for raw in invalid_toml_cases {
+        assert!(
+            parse_logging_settings_from_toml(raw).is_err(),
+            "expected fail-closed Err for malformed TOML: {raw:?}"
+        );
     }
 
-    let json_cases = [
+    let invalid_json_cases = [
         json!({}),
         json!({ "level": "invalid" }),
         json!({ "level": 123 }),
         json!({ "level": "debug", "services": "bad" }),
         json!({ "level": "debug", "services": { "maker": "bogus" } }),
         json!({ "level": "debug", "services": { "maker": null } }),
-        json!({ "level": "info", "max_file_mb": 0, "max_rotated_files": 999 }),
     ];
-    for val in json_cases {
+    for val in invalid_json_cases {
         if let Value::Object(map) = val {
-            let _ = parse_logging_settings_from_json(&map);
+            assert!(
+                parse_logging_settings_from_json(&map).is_none(),
+                "expected fail-closed None for malformed JSON: {map:?}"
+            );
         }
     }
 }

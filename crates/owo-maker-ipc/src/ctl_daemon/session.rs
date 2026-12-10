@@ -524,7 +524,8 @@ fn handle_inbound_res_ok<B: CadToolBackend>(
                     && entry.key == "logging"
                     && let Some(settings) = parse_logging_settings_from_json(&entry.payload)
                 {
-                    let _ = state.apply_logging_settings(&settings, "owod_state_snapshot");
+                    let _ =
+                        state.apply_owo_logging_with_hash(&settings, None, "owod_state_snapshot");
                 }
             }
         }
@@ -853,7 +854,7 @@ where
                 && let Some(ref payload) = parsed.payload
                 && let Some(settings) = parse_logging_settings_from_json(payload)
             {
-                let _ = state.apply_logging_settings(&settings, "owod_state_delta");
+                let _ = state.apply_owo_logging_with_hash(&settings, None, "owod_state_delta");
             }
             None
         }
@@ -885,14 +886,11 @@ where
             }
             if topic == Some("logging.changed")
                 && let Some(payload) = params.get("payload").and_then(Value::as_object)
+                && let Some(settings) = parse_logging_settings_from_json(payload)
             {
-                let is_fresh = payload
-                    .get("blake3")
-                    .and_then(Value::as_str)
-                    .is_none_or(|digest| state.check_and_record_hash("owo.toml", digest));
-                if is_fresh && let Some(settings) = parse_logging_settings_from_json(payload) {
-                    let _ = state.apply_logging_settings(&settings, "owod_logging_changed");
-                }
+                let digest = payload.get("blake3").and_then(Value::as_str);
+                let _ =
+                    state.apply_owo_logging_with_hash(&settings, digest, "owod_logging_changed");
             }
             None
         }
@@ -908,11 +906,20 @@ fn handle_config_changed_notification<B: CadToolBackend>(
     broker: &mut SessionBrokerState,
 ) {
     if parsed.file != "maker.toml" {
+        let touches_logging = parsed.changed_keys.is_empty()
+            || parsed
+                .changed_keys
+                .iter()
+                .any(|k| k == "logging" || k.starts_with("logging."));
         if parsed.file == "owo.toml"
-            && parsed.changed_keys.iter().any(|k| k == "logging")
+            && touches_logging
             && let Some(owo_path) = resolve_owo_config_path(&service.config().maker_config_path)
         {
-            let _ = state.reload_owo_logging_if_changed(&owo_path, Some(&parsed.blake3));
+            let _ = state.reload_owo_logging_if_changed(
+                &owo_path,
+                Some(&parsed.blake3),
+                "owod_config_changed",
+            );
             return;
         }
         let _ = state.check_and_record_hash(&parsed.file, &parsed.blake3);
