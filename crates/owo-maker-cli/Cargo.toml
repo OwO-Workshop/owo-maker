@@ -15,6 +15,6 @@ name = "owo-maker"
 path = "src/main.rs"
 
 [dependencies]
-owo-cad-mcp = { version = "=0.2.0", path = "../owo-cad-mcp" }
-owo-maker-config = { version = "=0.2.0", path = "../owo-maker-config" }
-owo-maker-ipc = { version = "=0.2.0", path = "../owo-maker-ipc" }
+owo-cad-mcp = { version = "=0.3.0", path = "../owo-cad-mcp" }
+owo-maker-config = { version = "=0.3.0", path = "../owo-maker-config" }
+owo-maker-ipc = { version = "=0.3.0", path = "../owo-maker-ipc" }
