@@ -86,6 +86,7 @@ fn theme_presets_and_subpaths_validate_fail_closed() {
     assert_eq!(theme_color_scheme("slate_light"), "light");
     assert_eq!(theme_color_scheme("owo_brass"), "dark");
 
+    assert_eq!(CANONICAL_SUBPATHS, ["runs", "health", "config"]);
     for sub in CANONICAL_SUBPATHS {
         assert_eq!(validate_subpath(sub), Ok(sub));
     }
@@ -98,11 +99,20 @@ fn theme_presets_and_subpaths_validate_fail_closed() {
 
 #[test]
 fn render_index_html_injects_theme_subpath_and_loopback_token_safely() {
-    let mux_html = render_index_html("nord", Some("approvals"), None);
+    let default_html = render_index_html("nord", None, None);
+    assert!(default_html.is_ok());
+    if let Ok(html) = default_html {
+        assert!(html.contains(r#"data-owo-theme="nord""#));
+        assert!(html.contains(r#"data-owo-subpath="runs""#));
+        assert!(html.contains(r#"<meta name="color-scheme" content="dark">"#));
+        assert!(html.contains(r#"<meta name="owo-token" content="">"#));
+    }
+
+    let mux_html = render_index_html("nord", Some("health"), None);
     assert!(mux_html.is_ok());
     if let Ok(html) = mux_html {
         assert!(html.contains(r#"data-owo-theme="nord""#));
-        assert!(html.contains(r#"data-owo-subpath="approvals""#));
+        assert!(html.contains(r#"data-owo-subpath="health""#));
         assert!(html.contains(r#"<meta name="color-scheme" content="dark">"#));
         assert!(html.contains(r#"<meta name="owo-token" content="">"#));
     }
@@ -112,17 +122,19 @@ fn render_index_html_injects_theme_subpath_and_loopback_token_safely() {
     assert!(browser_html.is_ok());
     if let Ok(html) = browser_html {
         assert!(html.contains(r#"data-owo-theme="slate_light""#));
+        assert!(html.contains(r#"data-owo-subpath="config""#));
         assert!(html.contains(r#"<meta name="color-scheme" content="light">"#));
         assert!(html.contains(&format!(r#"<meta name="owo-token" content="{token}">"#)));
     }
 
+    assert!(render_index_html("owo_brass", Some("approvals"), None).is_err());
     assert!(render_index_html("owo_brass", Some("../escape"), None).is_err());
     assert!(render_index_html("owo_brass", Some("unknown-tab"), None).is_err());
     assert!(render_index_html("owo_brass", None, Some("not-hex!")).is_err());
 }
 
 #[test]
-fn ui_standardization_assets_have_product_badge_favicon_and_no_dark_hex_fallbacks() {
+fn ui_standardization_assets_have_3tab_embedded_chrome_and_zero_hardcoded_hexes() {
     let html_asset = embedded_asset("/index.html");
     assert!(html_asset.is_some());
     if let Some(asset) = html_asset {
@@ -134,6 +146,25 @@ fn ui_standardization_assets_have_product_badge_favicon_and_no_dark_hex_fallback
         assert!(
             html.contains(r#"class="owo-product-badge""#),
             "index.html must include canonical top-right .owo-product-badge"
+        );
+        assert!(
+            html.contains(r#"data-owo-subpath="runs""#),
+            "index.html must default to Runs landing tab"
+        );
+        let runs_pos = html.find(r#"data-section="runs""#);
+        let health_pos = html.find(r#"data-section="health""#);
+        let config_pos = html.find(r#"data-section="config""#);
+        assert!(
+            matches!((runs_pos, health_pos, config_pos), (Some(r), Some(h), Some(c)) if r < h && h < c),
+            "index.html must render 3 tabs in Runs / Health / Config order"
+        );
+        assert!(
+            !html.contains(r#"data-section="approvals""#) && !html.contains("nav-approvals-count"),
+            "local Approvals tab must be removed (approvals live in OwO Control)"
+        );
+        assert!(
+            !html.contains("maker-theme-select"),
+            "redundant theme switcher must be removed (themes live in OwO Control)"
         );
         assert!(
             !html.contains(r#"alt="OwO Maker""#),
@@ -149,12 +180,25 @@ fn ui_standardization_assets_have_product_badge_favicon_and_no_dark_hex_fallback
     assert!(css_asset.is_some());
     if let Some(asset) = css_asset {
         let css = String::from_utf8_lossy(asset.bytes);
-        for forbidden in ["#8c8f96", "#eceae4", "#262930", "#121417"] {
-            assert!(
-                !css.contains(forbidden),
-                "maker.css must rely on semantic theme variables instead of hardcoded dark fallback {forbidden}"
-            );
-        }
+        assert!(
+            css.contains(r#"html[data-owo-embedded="true"] .owo-topbar"#),
+            "maker.css must hide .owo-topbar under [data-owo-embedded=\"true\"]"
+        );
+        assert!(
+            css.contains(r#"html[data-owo-embedded="true"] .owo-sidebar"#),
+            "maker.css must collapse .owo-sidebar into 32px inline sub-nav under [data-owo-embedded=\"true\"]"
+        );
+        // Zero hardcoded hex color literals anywhere in maker.css.
+        let has_hex = css.as_bytes().windows(4).any(|w| {
+            w[0] == b'#'
+                && w[1].is_ascii_hexdigit()
+                && w[2].is_ascii_hexdigit()
+                && w[3].is_ascii_hexdigit()
+        });
+        assert!(
+            !has_hex,
+            "maker.css must contain zero hardcoded hex colors (inherit host theme tokens)"
+        );
     }
 
     let kit_css = embedded_asset("/ui-kit/owo-ui.css");

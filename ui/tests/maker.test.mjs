@@ -99,7 +99,7 @@ class FakeElement {
   }
 }
 
-function createFakeDocument(subpath = 'health') {
+function createFakeDocument(subpath = 'runs') {
   const byId = new Map();
   const make = (tag, id) => {
     const el = new FakeElement(tag, id);
@@ -111,12 +111,10 @@ function createFakeDocument(subpath = 'health') {
   const main = make('main', 'maker-main');
   const transportPill = make('span', 'maker-transport-pill');
   const runsBadge = make('span', 'nav-runs-count');
-  const approvalsBadge = make('span', 'nav-approvals-count');
-  const themeSelect = make('select', 'maker-theme-select');
   const refreshBtn = make('button', 'maker-refresh-btn');
   refreshBtn.textContent = 'Refresh';
   const productBadge = make('div', 'maker-product-badge');
-  const navItems = ['health', 'runs', 'config', 'approvals'].map((sec) => {
+  const navItems = ['runs', 'health', 'config'].map((sec) => {
     const btn = new FakeElement('button');
     btn.className = 'owo-nav-item';
     btn.setAttribute('data-section', sec);
@@ -132,8 +130,6 @@ function createFakeDocument(subpath = 'health') {
     _main: main,
     _transportPill: transportPill,
     _runsBadge: runsBadge,
-    _approvalsBadge: approvalsBadge,
-    _themeSelect: themeSelect,
     _refreshBtn: refreshBtn,
     _productBadge: productBadge,
     _navItems: navItems,
@@ -148,21 +144,30 @@ function loadMakerModule() {
   return sandbox.OwOMakerUI;
 }
 
-test('maker.js renders toolchain health, runs, config, and approvals over owo-ui:// (OwO Mux --surface maker)', async () => {
+test('maker.js exposes exactly 3 sections (runs, health, config) with runs as default', async () => {
   const OwOMakerUI = loadMakerModule();
-  const doc = createFakeDocument('health');
+  assert.deepEqual([...OwOMakerUI.VALID_SECTIONS], ['runs', 'health', 'config']);
+
+  const doc = createFakeDocument('approvals');
+  const controller = OwOMakerUI.createController({
+    document: doc,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: { transport: () => 'offline', applyTheme: (p) => p },
+  });
+  await controller.boot();
+  assert.equal(controller.state.section, 'runs', 'removed approvals subpath must fall back to runs');
+});
+
+test('maker.js renders runs (default), health, and config over owo-ui:// without polling local approvals', async () => {
+  const OwOMakerUI = loadMakerModule();
+  const doc = createFakeDocument('runs');
   const calls = [];
   const toasts = [];
-  let confirmedPayload = null;
 
   const mockOwOUI = {
     transport: () => 'owo-ui',
     applyTheme: (preset) => preset,
     toast: (msg, kind) => toasts.push({ msg, kind }),
-    confirmApproval: async (cfg) => {
-      confirmedPayload = cfg;
-      return true;
-    },
     call: async (endpoint, body) => {
       calls.push({ endpoint, body });
       switch (endpoint) {
@@ -188,8 +193,19 @@ test('maker.js renders toolchain health, runs, config, and approvals over owo-ui
                 type: 'text',
                 text: JSON.stringify({
                   runs: [
-                    { wire_tool: 'owo_maker_mcad_build', category: 'mcad', status: 'ok', summary: 'enclosure.step built' },
-                    { wire_tool: 'owo_maker_ecad_check_drc', category: 'ecad', status: 'ok', summary: '0 DRC violations' },
+                    {
+                      wire_tool: 'owo_maker_mcad_build',
+                      category: 'mcad',
+                      status: 'ok',
+                      summary: 'enclosure.step built',
+                      artifact_path: 'build/enclosure.step',
+                    },
+                    {
+                      wire_tool: 'owo_maker_ecad_check_drc',
+                      category: 'ecad',
+                      status: 'ok',
+                      summary: '0 DRC violations',
+                    },
                   ],
                 }),
               },
@@ -215,29 +231,6 @@ test('maker.js renders toolchain health, runs, config, and approvals over owo-ui
               },
             ],
           };
-        case '/api/svc/maker/owo_maker_approvals_list':
-          return {
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  pending_count: 1,
-                  approvals: [
-                    {
-                      approval_id: '0123456789abcdef0123456789abcdef',
-                      wire_tool: 'owo_maker_config_propose',
-                      summary: 'Overwrite maker.toml',
-                      target_paths: ['~/.config/owo/maker.toml'],
-                      diff_preview: 'local_only = true',
-                      status: 'pending',
-                    },
-                  ],
-                }),
-              },
-            ],
-          };
-        case '/api/approve/confirm':
-          return { ok: true };
         default:
           return { ok: true };
       }
@@ -252,27 +245,144 @@ test('maker.js renders toolchain health, runs, config, and approvals over owo-ui
 
   await controller.boot();
 
+  assert.equal(controller.state.section, 'runs');
   assert.equal(doc._transportPill.textContent, 'AF_UNIX');
-  assert.equal(doc._productBadge.getAttribute('data-owo-state'), 'working');
+  assert.equal(doc._productBadge.getAttribute('data-owo-state'), 'happy');
   assert.equal(doc._runsBadge.textContent, '2');
-  assert.equal(doc._approvalsBadge.textContent, '1');
+  assert.equal(
+    calls.some((c) => c.endpoint === '/api/svc/maker/owo_maker_approvals_list'),
+    false,
+    'maker UI must not poll local approvals list'
+  );
+  assert.match(doc._main.collectText(), /enclosure\.step built/);
+  assert.match(doc._main.collectText(), /0 DRC violations/);
+
+  controller.state.section = 'health';
+  controller.render();
   const healthText = doc._main.collectText();
   assert.match(healthText, /build123d/);
   assert.match(healthText, /KiCad 10/);
   assert.match(healthText, /Blender 5\.2\.1 LTS/);
   assert.match(healthText, /0\.9\.1/);
+});
+
+test('1-click Send to OwO Print renders on printable outputs and invokes owo_print_cad_to_plate', async () => {
+  const OwOMakerUI = loadMakerModule();
+  const doc = createFakeDocument('runs');
+  const calls = [];
+  const toasts = [];
+
+  const controller = OwOMakerUI.createController({
+    document: doc,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      toast: (msg, kind) => toasts.push({ msg, kind }),
+      call: async (endpoint, body) => {
+        calls.push({ endpoint, body });
+        if (endpoint === '/api/svc/print/owo_print_list_printers') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  printers: [{ id: 'h2c', default: true, name: 'Bambu H2C' }],
+                }),
+              },
+            ],
+          };
+        }
+        if (endpoint === '/api/svc/print/owo_print_cad_to_plate') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  plan: { output_path: 'enclosure.gcode.3mf' },
+                }),
+              },
+            ],
+          };
+        }
+        return { content: [{ type: 'text', text: '{}' }] };
+      },
+    },
+  });
 
   controller.state.section = 'runs';
+  controller.state.runs = [
+    {
+      wire_tool: 'owo_maker_mcad_build',
+      category: 'mcad',
+      status: 'ok',
+      summary: 'enclosure.step built',
+      artifact_path: 'build/enclosure.step',
+    },
+    {
+      wire_tool: 'owo_maker_ecad_check_drc',
+      category: 'ecad',
+      status: 'ok',
+      summary: '0 DRC violations',
+    },
+    {
+      wire_tool: 'owo_maker_mcad_build',
+      category: 'mcad',
+      status: 'error',
+      summary: 'failed.step error',
+      artifact_path: 'build/failed.step',
+    },
+  ];
   controller.render();
-  assert.match(doc._main.collectText(), /enclosure\.step built/);
-  assert.match(doc._main.collectText(), /0 DRC violations/);
 
-  controller.state.section = 'approvals';
-  controller.render();
-  const approved = await controller.reviewApprovalCard(controller.state.approvals[0], new FakeElement('div'));
-  assert.equal(approved, true);
-  assert.equal(confirmedPayload.title, 'Approve owo_maker_config_propose');
-  assert.ok(calls.some((c) => c.endpoint === '/api/approve/confirm' && c.body.decision === 'approve'));
+  const printBtns = doc._main.findAll((n) => n.className.includes('maker-print-btn'));
+  assert.equal(printBtns.length, 1, 'only successful printable run should render Send to OwO Print CTA');
+  assert.equal(printBtns[0].textContent, 'Send to OwO Print');
+
+  await controller.sendToPrint('build/enclosure.step', printBtns[0]);
+
+  assert.ok(
+    calls.some((c) => c.endpoint === '/api/svc/print/owo_print_list_printers'),
+    'expected printer lookup before cad_to_plate'
+  );
+  const handoff = calls.find((c) => c.endpoint === '/api/svc/print/owo_print_cad_to_plate');
+  assert.ok(handoff, 'expected owo_print_cad_to_plate call');
+  assert.equal(handoff.body.printer_id, 'h2c');
+  assert.deepEqual([...handoff.body.models], ['build/enclosure.step']);
+  assert.equal(handoff.body.output_path, 'enclosure.gcode.3mf');
+  assert.equal(printBtns[0].textContent, 'Sent to Print');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].kind, 'ok');
+  assert.match(toasts[0].msg, /OwO Print/);
+});
+
+test('Send to OwO Print surfaces error cleanly when owo-print has no printers', async () => {
+  const OwOMakerUI = loadMakerModule();
+  const doc = createFakeDocument('runs');
+  const toasts = [];
+
+  const controller = OwOMakerUI.createController({
+    document: doc,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      toast: (msg, kind) => toasts.push({ msg, kind }),
+      call: async () => ({
+        content: [{ type: 'text', text: JSON.stringify({ printers: [] }) }],
+      }),
+    },
+  });
+
+  const btn = new FakeElement('button');
+  btn.textContent = 'Send to OwO Print';
+  await controller.sendToPrint('build/case.stl', btn);
+
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, 'Send to OwO Print');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].kind, 'error');
+  assert.match(toasts[0].msg, /printer/i);
 });
 
 test('maker.js hydrates 127.0.0.1 loopback #t=<token>/<subpath> fragment cleanly', () => {
@@ -285,7 +395,7 @@ test('maker.js hydrates 127.0.0.1 loopback #t=<token>/<subpath> fragment cleanly
       protocol: 'http:',
       hostname: '127.0.0.1',
       pathname: '/maker',
-      hash: '#t=0123456789abcdef0123456789abcdef/approvals',
+      hash: '#t=0123456789abcdef0123456789abcdef/config',
     },
     sessionStorage: {
       setItem: (k, v) => storage.set(k, v),
@@ -305,8 +415,8 @@ test('maker.js hydrates 127.0.0.1 loopback #t=<token>/<subpath> fragment cleanly
   });
 
   assert.equal(capturedToken, '0123456789abcdef0123456789abcdef');
-  assert.equal(hydrated.subpath, 'approvals');
-  assert.equal(replacedUrl, '/maker#/approvals');
+  assert.equal(hydrated.subpath, 'config');
+  assert.equal(replacedUrl, '/maker#/config');
 });
 
 test('renderMakerToml enforces hard ADR-0014 local_only and allow_cloud_upload invariants', () => {
@@ -325,6 +435,44 @@ test('renderMakerToml enforces hard ADR-0014 local_only and allow_cloud_upload i
   assert.match(toml, /allow_cloud_upload = false/);
   assert.match(toml, /engine = "build123d"/);
   assert.match(toml, /engine = "kicad"/);
+});
+
+test('proposeConfig directs staged approvals to OwO Control instead of switching to a removed tab', async () => {
+  const OwOMakerUI = loadMakerModule();
+  const doc = createFakeDocument('config');
+  const toasts = [];
+  const controller = OwOMakerUI.createController({
+    document: doc,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      toast: (msg, kind) => toasts.push({ msg, kind }),
+      call: async (endpoint) => {
+        if (endpoint === '/api/svc/maker/owo_maker_config_propose') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  status: 'pending_approval',
+                  approval_id: 'abcd1234',
+                }),
+              },
+            ],
+          };
+        }
+        return { content: [{ type: 'text', text: '{}' }] };
+      },
+    },
+  });
+
+  controller.state.section = 'config';
+  await controller.proposeConfig('schema_version = 1\n', 'test');
+  assert.equal(controller.state.section, 'config', 'must stay on config tab when approval is staged');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].kind, 'ok');
+  assert.match(toasts[0].msg, /OwO Control/);
 });
 
 test('maker.js surfaces MCP isError responses as errors instead of silent ok', async () => {
@@ -354,7 +502,7 @@ test('maker.js surfaces MCP isError responses as errors instead of silent ok', a
   });
 
   await controller.proposeConfig('schema_version = 1\n', 'test');
-  assert.equal(controller.state.section, 'health');
+  assert.equal(controller.state.section, 'runs');
   assert.equal(toasts.length, 1);
   assert.equal(toasts[0].kind, 'error');
   assert.match(toasts[0].msg, /READ_ONLY_MODE/);
@@ -459,63 +607,6 @@ test('maker.toml links Blender -> Metal GPU checkbox and places CTA in .owo-card
   assert.match(footers[0].collectText(), /Apply maker\.toml Update/);
 });
 
-test('active approval disables nav and refresh controls and restores on close; host mounts above list', async () => {
-  const OwOMakerUI = loadMakerModule();
-  const doc = createFakeDocument('approvals');
-  let resolveApproval;
-  const controller = OwOMakerUI.createController({
-    document: doc,
-    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
-    OwOUI: {
-      transport: () => 'owo-ui',
-      applyTheme: (p) => p,
-      toast: () => {},
-      call: async () => ({ content: [{ type: 'text', text: '{}' }] }),
-      confirmApproval: () =>
-        new Promise((resolve) => {
-          resolveApproval = resolve;
-        }),
-    },
-  });
-
-  controller.state.section = 'approvals';
-  controller.state.approvals = [
-    {
-      approval_id: 'abcd1234',
-      wire_tool: 'owo_maker_config_propose',
-      summary: 'Stage maker.toml',
-      status: 'pending',
-    },
-  ];
-  controller.render();
-
-  const cardBody = doc._main.findAll((n) => n.className.includes('owo-card-body'))[0];
-  const hostIdx = cardBody.children.findIndex((n) => n.id === 'maker-approval-host');
-  const listIdx = cardBody.children.findIndex((n) => n.className.includes('maker-list'));
-  assert.ok(hostIdx >= 0 && listIdx >= 0 && hostIdx < listIdx, 'approval host must render above .maker-list');
-
-  const hostEl = cardBody.children[hostIdx];
-  const pendingReview = controller.reviewApprovalCard(controller.state.approvals[0], hostEl);
-
-  assert.equal(hostEl.scrolledIntoView, true);
-  assert.equal(doc._refreshBtn.disabled, true);
-  assert.equal(doc._refreshBtn.getAttribute('aria-disabled'), 'true');
-  for (const item of doc._navItems) {
-    assert.equal(item.disabled, true);
-    assert.equal(item.getAttribute('aria-disabled'), 'true');
-  }
-
-  resolveApproval(false);
-  await pendingReview;
-
-  assert.equal(doc._refreshBtn.disabled, false);
-  assert.equal(doc._refreshBtn.getAttribute('aria-disabled'), null);
-  for (const item of doc._navItems) {
-    assert.equal(item.disabled, false);
-    assert.equal(item.getAttribute('aria-disabled'), null);
-  }
-});
-
 test('refresh and proposeConfig show busy states and guard against duplicate RPCs', async () => {
   const OwOMakerUI = loadMakerModule();
   const doc = createFakeDocument('config');
@@ -548,7 +639,7 @@ test('refresh and proposeConfig show busy states and guard against duplicate RPC
   assert.equal(doc._refreshBtn.disabled, true);
   assert.equal(doc._refreshBtn.getAttribute('aria-busy'), 'true');
   assert.equal(doc._refreshBtn.textContent, 'Refreshing…');
-  assert.equal(callCount, 5, 'second concurrent refresh must be ignored');
+  assert.equal(callCount, 4, 'second concurrent refresh must be ignored and approvals_list must not be polled');
 
   releaseCalls();
   await Promise.all([r1, r2]);
@@ -595,7 +686,7 @@ test('refresh and proposeConfig show busy states and guard against duplicate RPC
   assert.equal(submitBtn.textContent, 'Apply maker.toml Update');
 });
 
-test('maker.js renders policy and approval badges dynamically from state.health.details', async () => {
+test('maker.js renders policy badges dynamically from state.health.details', async () => {
   const OwOMakerUI = loadMakerModule();
   const doc = createFakeDocument('config');
   const controller = OwOMakerUI.createController({
@@ -616,10 +707,11 @@ test('maker.js renders policy and approval badges dynamically from state.health.
   controller.render();
   assert.match(doc._main.collectText(), /Approval Gated/);
   assert.match(doc._main.collectText(), /Propose maker\.toml Update/);
+  assert.match(doc._main.collectText(), /OwO Control/);
 
   // 3. Opt-in prompt-user
   controller.state.health = { details: { policy_tier: 'prompt-user', allow_unapproved_writes: false } };
-  controller.state.section = 'approvals';
+  controller.state.section = 'config';
   controller.render();
   assert.match(doc._main.collectText(), /Prompt User/);
 
@@ -657,7 +749,7 @@ test('maker.js renders policy and approval badges dynamically from state.health.
 
 test('offline error card wraps alert pill in .owo-row so it hugs content width', () => {
   const OwOMakerUI = loadMakerModule();
-  const doc = createFakeDocument('health');
+  const doc = createFakeDocument('runs');
   const controller = OwOMakerUI.createController({
     document: doc,
     window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
@@ -673,4 +765,80 @@ test('offline error card wraps alert pill in .owo-row so it hugs content width',
       n.children.some((c) => c.className.includes('owo-pill--alert') && c.textContent === 'Service RPC Offline')
   );
   assert.equal(alertRows.length, 1, 'Service RPC Offline pill must be wrapped in .owo-row');
+});
+
+test('proposeConfig leaves live submit button re-enabled after refresh and sendToPrint recovers across mid-flight re-renders', async () => {
+  const OwOMakerUI = loadMakerModule();
+  const doc = createFakeDocument('config');
+  const controller = OwOMakerUI.createController({
+    document: doc,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      toast: () => {},
+      call: async (endpoint) => {
+        if (endpoint === '/api/svc/maker/owo_maker_config_propose') {
+          return { content: [{ type: 'text', text: JSON.stringify({ status: 'applied', message: 'applied' }) }] };
+        }
+        return { content: [{ type: 'text', text: '{}' }] };
+      },
+    },
+  });
+
+  controller.state.section = 'config';
+  controller.render();
+  const initialBtn = doc._main.findAll((n) => n.id === 'maker-config-submit')[0];
+  await controller.proposeConfig('schema_version = 1\n', 'test', initialBtn);
+  const liveBtn = doc._main.findAll((n) => n.id === 'maker-config-submit')[0];
+  assert.equal(liveBtn.disabled, false, 'live submit button must be re-enabled after proposeConfig refresh');
+  assert.equal(liveBtn.getAttribute('aria-busy'), null);
+
+  // Mid-flight re-render during sendToPrint must update the newly rendered live button on settle.
+  let releasePrint;
+  const printGate = new Promise((resolve) => {
+    releasePrint = resolve;
+  });
+  const docRuns = createFakeDocument('runs');
+  const runsCtrl = OwOMakerUI.createController({
+    document: docRuns,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      toast: () => {},
+      call: async (endpoint) => {
+        if (endpoint === '/api/svc/print/owo_print_list_printers') {
+          await printGate;
+          return { content: [{ type: 'text', text: JSON.stringify({ printers: [{ id: 'h2c', default: true }] }) }] };
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ plan: { output_path: 'box.gcode.3mf' } }) }] };
+      },
+    },
+  });
+  runsCtrl.state.section = 'runs';
+  runsCtrl.state.runs = [
+    { wire_tool: 'owo_maker_mcad_build', category: 'mcad', status: 'ok', summary: 'built', artifact_path: 'build/box.step' },
+  ];
+  runsCtrl.render();
+  const firstPrintBtn = docRuns._main.findAll((n) => n.className.includes('maker-print-btn'))[0];
+  const inflight = runsCtrl.sendToPrint('build/box.step', firstPrintBtn);
+  // Force a mid-flight re-render (e.g., category toggle or refresh) that detaches firstPrintBtn.
+  runsCtrl.render();
+  const midFlightBtn = docRuns._main.findAll((n) => n.className.includes('maker-print-btn'))[0];
+  assert.equal(midFlightBtn.disabled, true);
+  assert.equal(midFlightBtn.textContent, 'Sending…');
+
+  releasePrint();
+  await inflight;
+  const finalBtn = docRuns._main.findAll((n) => n.className.includes('maker-print-btn'))[0];
+  assert.equal(finalBtn.disabled, false, 'live print button must recover after mid-flight re-render');
+  assert.equal(finalBtn.textContent, 'Sent to Print');
+
+  // Edge cases: non-terminal status, wrapper punctuation, dot-prefixed stems.
+  assert.equal(OwOMakerUI.extractPrintableArtifact({ status: 'running', artifact_path: 'a.step' }), null);
+  assert.equal(OwOMakerUI.extractPrintableArtifact({ status: 'ok', artifact_path: '.step' }), null);
+  assert.equal(OwOMakerUI.extractPrintableArtifact({ status: 'ok', summary: 'built (enclosure.step) ok' }), 'enclosure.step');
+  assert.equal(OwOMakerUI.derivePlateOutputName('..step'), 'plate.gcode.3mf');
+  assert.equal(OwOMakerUI.derivePlateOutputName('.gcode.3mf'), 'plate.gcode.3mf');
 });

@@ -178,10 +178,12 @@ impl<B: CadToolBackend> MakerService<B> {
                 match dispatch_tool_call(&self.backend, &server_cfg, internal_tool, arguments) {
                     DispatchOutcome::Success(payload) => {
                         self.maybe_record_print_handoff(wire_tool, arguments, &payload);
-                        self.record_run(
+                        let artifact_path = extract_run_artifact_path(arguments, &payload);
+                        self.record_run_with_artifact(
                             wire_tool,
                             "ok",
                             format!("{wire_tool} approved and applied"),
+                            artifact_path,
                         );
                         self.log_approval_resolved(
                             &card.approval_id,
@@ -432,7 +434,7 @@ impl<B: CadToolBackend> MakerService<B> {
                 ok_json_result(json!({
                     "status": "pending_approval",
                     "approval_id": card.approval_id,
-                    "message": "Pillar 5 Micro-Approval Card staged; confirm in owo ui maker to apply ~/.config/owo/maker.toml",
+                    "message": "Pillar 5 Micro-Approval Card staged; confirm in OwO Control -> Approvals to apply ~/.config/owo/maker.toml",
                     "card": card,
                 }))
             }
@@ -649,6 +651,16 @@ impl<B: CadToolBackend> MakerService<B> {
     }
 
     fn record_run(&self, wire_name: &str, status: &str, summary: String) {
+        self.record_run_with_artifact(wire_name, status, summary, None);
+    }
+
+    fn record_run_with_artifact(
+        &self,
+        wire_name: &str,
+        status: &str,
+        summary: String,
+        artifact_path: Option<String>,
+    ) {
         let Some(category) = run_category_for_tool(wire_name) else {
             return;
         };
@@ -668,6 +680,7 @@ impl<B: CadToolBackend> MakerService<B> {
             category: category.to_owned(),
             status: status.to_owned(),
             summary: summary.clone(),
+            artifact_path,
             timestamp_unix,
         });
         drop(guard);
@@ -765,7 +778,7 @@ impl<B: CadToolBackend> MakerService<B> {
                             "status": "pending_approval",
                             "approval_id": card.approval_id,
                             "message": format!(
-                                "Pillar 5 Micro-Approval Card staged for '{wire_name}'; confirm in owo ui maker to apply"
+                                "Pillar 5 Micro-Approval Card staged for '{wire_name}'; confirm in OwO Control -> Approvals to apply"
                             ),
                             "card": card,
                         }))
@@ -788,7 +801,13 @@ impl<B: CadToolBackend> MakerService<B> {
         match dispatch_tool_call(&self.backend, &server_cfg, internal_name, arguments) {
             DispatchOutcome::Success(payload) => {
                 self.maybe_record_print_handoff(wire_name, arguments, &payload);
-                self.record_run(wire_name, "ok", format!("{wire_name} succeeded"));
+                let artifact_path = extract_run_artifact_path(arguments, &payload);
+                self.record_run_with_artifact(
+                    wire_name,
+                    "ok",
+                    format!("{wire_name} succeeded"),
+                    artifact_path,
+                );
                 ok_json_result(payload)
             }
             DispatchOutcome::DomainError(err) => {
@@ -935,5 +954,62 @@ impl<B: CadToolBackend> MakerService<B> {
             uptime_secs: self.started_at.elapsed().as_secs(),
             details,
         }
+    }
+}
+
+const MAX_RUN_ARTIFACT_PATH_BYTES: usize = 1024;
+
+fn extract_run_artifact_path(arguments: &Value, payload: &Value) -> Option<String> {
+    const KEYS: [&str; 6] = [
+        "output_3mf",
+        "output_step",
+        "output_stl",
+        "output_glb",
+        "output_path",
+        "step_path",
+    ];
+    fn non_empty(val: Option<&Value>) -> Option<&str> {
+        val.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_RUN_ARTIFACT_PATH_BYTES)
+    }
+    for key in KEYS {
+        if let Some(found) = non_empty(payload.get(key))
+            .or_else(|| non_empty(payload.get("plate").and_then(|p| p.get(key))))
+            .or_else(|| non_empty(arguments.get(key)))
+        {
+            return Some(found.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_run_artifact_path_honors_precedence_skips_blank_and_caps_length() {
+        let args = json!({ "step_path": "args/part.step" });
+        let payload = json!({
+            "output_step": "   ",
+            "plate": { "output_step": "plate/part.step" }
+        });
+        assert_eq!(
+            extract_run_artifact_path(&args, &payload),
+            Some("plate/part.step".to_owned())
+        );
+
+        let direct = json!({ "output_3mf": "dist/enclosure.3mf" });
+        assert_eq!(
+            extract_run_artifact_path(&args, &direct),
+            Some("dist/enclosure.3mf".to_owned())
+        );
+
+        let oversize = "a".repeat(MAX_RUN_ARTIFACT_PATH_BYTES + 1);
+        assert_eq!(
+            extract_run_artifact_path(&json!({}), &json!({ "output_step": oversize })),
+            None
+        );
     }
 }
