@@ -7,6 +7,7 @@
   <meta name="color-scheme" content="dark">
   <meta name="owo-token" content="">
   <title>OwO Maker — Local CAD / ECAD / Blender / DFM</title>
+  <link rel="icon" href="./icons/owo-maker.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./tokens/tokens.css">
   <link rel="stylesheet" href="./themes/themes.css">
   <link rel="stylesheet" href="./ui-kit/owo-ui.css">
@@ -18,15 +19,13 @@
   <div class="owo-shell">
     <header class="owo-topbar">
       <div class="owo-topbar-title">
-        <img class="owo-brand-icon" src="./icons/owo-maker.svg" alt="OwO Maker" width="24" height="24">
         <div>
           <h1>OwO Maker</h1>
           <p class="owo-muted owo-topbar-subtitle">Local-Only Apple Silicon CAD, ECAD, Blender &amp; Offline DFM</p>
         </div>
       </div>
       <div class="owo-topbar-actions">
-        <span id="maker-transport-pill" class="owo-pill owo-pill--idle">offline</span>
-        <span id="maker-local-pill" class="owo-pill owo-pill--happy">local_only = true</span>
+        <span id="maker-transport-pill" class="owo-pill owo-pill--idle">Offline</span>
         <label class="owo-sr-only" for="maker-theme-select">Theme</label>
         <select id="maker-theme-select" class="owo-select owo-theme-select" aria-label="Theme preset">
           <option value="owo_brass">OwO Brass</option>
@@ -40,6 +39,11 @@
           <option value="monochrome_light">Monochrome Light</option>
         </select>
         <button id="maker-refresh-btn" type="button" class="owo-btn">Refresh</button>
+        <div id="maker-product-badge" class="owo-product-badge" data-owo-state="idle">
+          <img class="owo-product-badge-icon" src="./icons/owo-maker.svg" alt="" width="24" height="24" decoding="async">
+          <span class="owo-product-badge-title">OwO Maker</span>
+          <span class="owo-product-badge-dot" aria-hidden="true"></span>
+        </div>
       </div>
     </header>
 
