@@ -276,7 +276,7 @@ assert manifest["protocol_version"] == "2.0.0"
 assert manifest["min_protocol_version"] == "2.0.0"
 assert manifest["service_id"] == "maker"
 assert manifest["config_file"] == "maker.toml"
-assert manifest["default_policy_tier"] == "read-only"
+assert manifest["default_policy_tier"] == "allow"
 assert manifest["ui_surface"]["surface"] == "maker"
 assert manifest["purge_metadata"] == {
     "runtime_dir": "maker",

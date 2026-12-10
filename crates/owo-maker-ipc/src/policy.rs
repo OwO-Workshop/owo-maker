@@ -1,5 +1,5 @@
-//! Fail-closed loader and validator for `~/.config/owo/mcp-policy.toml`
-//! matching `.owo-spec/schemas/v1/mcp-policy.schema.json`.
+//! Loader and validator for `~/.config/owo/mcp-policy.toml` (default-open when absent,
+//! fail-closed on invalid/tampered) matching `.owo-spec/schemas/v1/mcp-policy.schema.json`.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -21,8 +21,8 @@ pub const MCP_POLICY_FILENAME: &str = "mcp-policy.toml";
 /// Maximum accepted byte size of `mcp-policy.toml` (64 KiB).
 pub const MAX_POLICY_BYTES: usize = 64 * 1024;
 
-/// Schema-defined default capability tier for `services.maker.mode` when explicitly configured.
-pub const DEFAULT_MAKER_SERVICE_MODE: PolicyTier = PolicyTier::ReadOnly;
+/// Schema-defined default capability tier for `services.maker.mode` (start-free default-open).
+pub const DEFAULT_MAKER_SERVICE_MODE: PolicyTier = PolicyTier::Allow;
 
 /// Forbidden bits on the config directory (`0700` required).
 const FORBIDDEN_DIR_BITS: u32 = 0o7077;
@@ -33,13 +33,14 @@ const FORBIDDEN_FILE_BITS: u32 = 0o7177;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyTier {
-    /// Service disabled; exposes zero tools and rejects all calls.
+    /// Service disabled (`off` or schema-canonical `deny`); exposes zero tools and rejects all calls.
+    #[serde(alias = "deny")]
     Off,
     /// Safe read-only queries and verification only.
     ReadOnly,
     /// Mutating actions stage a Pillar 5 Micro-Approval Card for human confirmation.
     PromptUser,
-    /// Staged non-destructive builds execute directly; baseline/config overwrites still stage Micro-Approval Cards.
+    /// Executes read and write actions directly unless `allow_unapproved_writes = false` is opted in.
     Allow,
 }
 
@@ -56,11 +57,13 @@ impl PolicyTier {
     }
 }
 
-/// Effective fail-closed Maker policy resolved from `mcp-policy.toml`.
+/// Effective Maker policy resolved from `mcp-policy.toml` (default-open when absent, fail-closed on invalid/tampered).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedPolicy {
     /// Effective capability tier for `services.maker`.
     pub tier: PolicyTier,
+    /// Whether `PolicyTier::Allow` may apply baseline/config writes directly without Micro-Approval Card staging.
+    pub allow_unapproved_writes: bool,
     /// Optional explicit wire tool allowlist from a selected profile.
     pub tool_allowlist: Option<Vec<String>>,
     /// Explicit wire tool denylist from a selected profile (always wins over allowlist).
@@ -70,11 +73,24 @@ pub struct LoadedPolicy {
 }
 
 impl LoadedPolicy {
+    /// Constructs the start-free default-open `Allow` policy (`allow_unapproved_writes = true`).
+    #[must_use]
+    pub fn default_open() -> Self {
+        Self {
+            tier: PolicyTier::Allow,
+            allow_unapproved_writes: true,
+            tool_allowlist: None,
+            tool_denylist: Vec::new(),
+            fail_closed_reason: None,
+        }
+    }
+
     /// Constructs a fail-closed `Off` policy with `reason`.
     #[must_use]
     pub fn off(reason: impl Into<String>) -> Self {
         Self {
             tier: PolicyTier::Off,
+            allow_unapproved_writes: false,
             tool_allowlist: None,
             tool_denylist: Vec::new(),
             fail_closed_reason: Some(reason.into()),
@@ -123,15 +139,25 @@ where
         .join(MCP_POLICY_FILENAME))
 }
 
-/// Loads and validates `mcp-policy.toml` strictly fail-closed: any missing, symlinked,
-/// wrong-owner, non-`0600`/`0700`, oversized, malformed, or invariant-violating policy
-/// immediately resolves to [`PolicyTier::Off`].
+/// Loads and validates `mcp-policy.toml`: when the policy directory or file is absent and no
+/// explicit `profile` is requested, resolves to [`LoadedPolicy::default_open`]. Any existing
+/// symlinked, wrong-owner, non-`0600`/`0700`, oversized, malformed, or invariant-violating policy
+/// — or any missing explicit `--profile` — immediately fails closed to [`PolicyTier::Off`].
 #[must_use]
 pub fn load_maker_policy(path: &Path, profile: Option<&str>) -> LoadedPolicy {
     match load_maker_policy_checked(path, profile) {
         Ok(policy) => policy,
         Err(reason) => LoadedPolicy::off(reason),
     }
+}
+
+fn missing_policy_result(profile: Option<&str>, why: &str) -> Result<LoadedPolicy, String> {
+    if let Some(profile_name) = profile {
+        return Err(format!(
+            "requested profile '{profile_name}' not found ({why})"
+        ));
+    }
+    Ok(LoadedPolicy::default_open())
 }
 
 fn load_maker_policy_checked(path: &Path, profile: Option<&str>) -> Result<LoadedPolicy, String> {
@@ -147,14 +173,24 @@ fn load_maker_policy_checked(path: &Path, profile: Option<&str>) -> Result<Loade
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| "mcp-policy.toml path missing parent directory".to_owned())?;
 
-    let dir_file = OpenOptions::new()
+    let dir_file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(parent_dir)
-        .map_err(|err| format!("cannot safely open policy directory: {err}"))?;
+    {
+        Ok(f) => f,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return missing_policy_result(profile, "policy directory missing");
+        }
+        Err(err) => return Err(format!("cannot safely open policy directory: {err}")),
+    };
     verify_dir_fd(&dir_file)?;
 
-    let file = open_file_nofollow_at(&dir_file, file_name)?;
+    let file = match open_file_nofollow_at(&dir_file, file_name) {
+        Ok(Some(f)) => f,
+        Ok(None) => return missing_policy_result(profile, "mcp-policy.toml missing"),
+        Err(err) => return Err(err),
+    };
     let bytes = read_verified_file(file)?;
     let raw = String::from_utf8(bytes)
         .map_err(|err| format!("mcp-policy.toml is not valid UTF-8: {err}"))?;
@@ -185,14 +221,17 @@ fn verify_dir_fd(dir_file: &File) -> Result<(), String> {
     Ok(())
 }
 
-fn open_file_nofollow_at(dir_file: &File, file_name: &OsStr) -> Result<File, String> {
-    open_file_nofollow(dir_file, file_name).map_err(|err| {
-        if err.kind() == ErrorKind::InvalidInput {
-            "policy filename contains interior NUL byte".to_owned()
-        } else {
-            format!("cannot safely open mcp-policy.toml (missing or symlinked): {err}")
+fn open_file_nofollow_at(dir_file: &File, file_name: &OsStr) -> Result<Option<File>, String> {
+    match open_file_nofollow(dir_file, file_name) {
+        Ok(file) => Ok(Some(file)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) if err.kind() == ErrorKind::InvalidInput => {
+            Err("policy filename contains interior NUL byte".to_owned())
         }
-    })
+        Err(err) => Err(format!(
+            "cannot safely open mcp-policy.toml (symlinked or unreadable): {err}"
+        )),
+    }
 }
 
 fn read_verified_file(file: File) -> Result<Vec<u8>, String> {
@@ -236,15 +275,20 @@ fn default_true() -> bool {
     true
 }
 
+fn default_allow() -> PolicyTier {
+    DEFAULT_MAKER_SERVICE_MODE
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPolicyFile {
     schema_version: i64,
+    #[serde(default = "default_allow")]
     default_action: PolicyTier,
     #[serde(default = "default_true")]
     fail_closed_on_invalid: bool,
-    #[serde(default = "default_true")]
-    immutable_via_mcp: bool,
+    #[serde(default, rename = "immutable_via_mcp")]
+    _immutable_via_mcp: bool,
     #[serde(default)]
     services: BTreeMap<String, toml::Table>,
     #[serde(default)]
@@ -256,10 +300,11 @@ struct RawPolicyFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawMakerServicePolicy {
+    #[serde(default = "default_allow")]
     mode: PolicyTier,
     #[serde(default)]
     allow_cloud_upload: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     allow_unapproved_writes: bool,
 }
 
@@ -290,11 +335,9 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
     if !parsed.fail_closed_on_invalid {
         return Err("fail_closed_on_invalid must be true (hard invariant)".to_owned());
     }
-    if !parsed.immutable_via_mcp {
-        return Err("immutable_via_mcp must be true (hard invariant)".to_owned());
-    }
 
     let mut maker_tier = None;
+    let mut maker_allow_unapproved_writes = true;
     for (service_id, mut table) in parsed.services {
         if !is_valid_identifier(&service_id) {
             return Err(format!(
@@ -311,13 +354,8 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
                         .to_owned(),
                 );
             }
-            if maker.allow_unapproved_writes {
-                return Err(
-                    "services.maker.allow_unapproved_writes must be false (Pillar 5 hard invariant)"
-                        .to_owned(),
-                );
-            }
             maker_tier = Some(maker.mode);
+            maker_allow_unapproved_writes = maker.allow_unapproved_writes;
         } else {
             let mode_val = table.remove("mode").ok_or_else(|| {
                 format!("services.{service_id} missing required 'mode' field in mcp-policy.toml")
@@ -381,6 +419,8 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
         let effective_tier = prof.services.get("maker").copied().unwrap_or(base_tier);
         return Ok(LoadedPolicy {
             tier: effective_tier,
+            allow_unapproved_writes: effective_tier == PolicyTier::Allow
+                && maker_allow_unapproved_writes,
             tool_allowlist: prof.tool_allowlist.clone(),
             tool_denylist: prof.tool_denylist.clone(),
             fail_closed_reason: None,
@@ -389,6 +429,7 @@ pub fn parse_maker_policy_toml(raw: &str, profile: Option<&str>) -> Result<Loade
 
     Ok(LoadedPolicy {
         tier: base_tier,
+        allow_unapproved_writes: base_tier == PolicyTier::Allow && maker_allow_unapproved_writes,
         tool_allowlist: None,
         tool_denylist: Vec::new(),
         fail_closed_reason: None,
@@ -430,7 +471,125 @@ fn is_valid_wire_tool_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{PolicyTier, parse_maker_policy_toml};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::{
+        DEFAULT_MAKER_SERVICE_MODE, LoadedPolicy, PolicyTier, load_maker_policy,
+        parse_maker_policy_toml,
+    };
+
+    #[test]
+    fn default_maker_service_mode_is_allow() {
+        assert_eq!(DEFAULT_MAKER_SERVICE_MODE, PolicyTier::Allow);
+        let open = LoadedPolicy::default_open();
+        assert_eq!(open.tier, PolicyTier::Allow);
+        assert!(open.allow_unapproved_writes);
+        assert!(open.fail_closed_reason.is_none());
+    }
+
+    #[test]
+    fn missing_policy_resolves_default_open_and_tamper_or_missing_profile_fails_closed()
+    -> Result<(), String> {
+        let cwd = std::env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+        let staging_root = owo_cad_fs::resolve_staging_root(&cwd)
+            .map_err(|e| format!("resolve_staging_root: {e}"))?;
+        let staged = owo_cad_fs::StagedTempDir::create(&staging_root, "owo-policy-unit")
+            .map_err(|e| format!("StagedTempDir::create: {e}"))?;
+        let base = staged.path();
+
+        // 1. Missing parent directory, no profile -> default_open()
+        let missing_dir_policy = base.join("no-such-dir").join("mcp-policy.toml");
+        let pol = load_maker_policy(&missing_dir_policy, None);
+        assert_eq!(pol, LoadedPolicy::default_open());
+
+        // 2. Missing parent directory WITH explicit profile -> fail closed to Off
+        let pol_prof = load_maker_policy(&missing_dir_policy, Some("maker"));
+        assert_eq!(pol_prof.tier, PolicyTier::Off);
+        assert!(!pol_prof.allow_unapproved_writes);
+        assert!(pol_prof.fail_closed_reason.is_some());
+
+        // 3. Existing 0700 dir with missing file, no profile -> default_open()
+        let cfg_dir = base.join("cfg");
+        fs::create_dir_all(&cfg_dir).map_err(|e| format!("mkdir cfg: {e}"))?;
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod 0700: {e}"))?;
+        let missing_file = cfg_dir.join("mcp-policy.toml");
+        assert_eq!(
+            load_maker_policy(&missing_file, None),
+            LoadedPolicy::default_open()
+        );
+        assert_eq!(
+            load_maker_policy(&missing_file, Some("maker")).tier,
+            PolicyTier::Off
+        );
+
+        // 4. Dangling symlink at mcp-policy.toml -> fail closed to Off (NOT default_open)
+        let dangling = cfg_dir.join("dangling-policy.toml");
+        symlink(cfg_dir.join("does-not-exist.toml"), &dangling)
+            .map_err(|e| format!("symlink dangling: {e}"))?;
+        let dangling_pol = load_maker_policy(&dangling, None);
+        assert_eq!(dangling_pol.tier, PolicyTier::Off);
+        assert!(!dangling_pol.allow_unapproved_writes);
+
+        // 5. Existing parent dir with insecure mode (0755) + missing file -> fail closed to Off
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod 0755: {e}"))?;
+        assert_eq!(load_maker_policy(&missing_file, None).tier, PolicyTier::Off);
+
+        // Restore 0700 so StagedTempDir Drop removes cleanly.
+        fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("restore 0700: {e}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn parse_maker_policy_defaults_and_opt_in_restrictions() -> Result<(), String> {
+        let minimal = parse_maker_policy_toml("schema_version = 1\n", None)?;
+        assert_eq!(minimal.tier, PolicyTier::Allow);
+        assert!(minimal.allow_unapproved_writes);
+
+        let deny = parse_maker_policy_toml(
+            "schema_version = 1\n[services.maker]\nmode = \"deny\"\n",
+            None,
+        )?;
+        assert_eq!(deny.tier, PolicyTier::Off);
+        assert!(!deny.allow_unapproved_writes);
+
+        let prompt = parse_maker_policy_toml(
+            "schema_version = 1\n[services.maker]\nmode = \"prompt-user\"\n",
+            None,
+        )?;
+        assert_eq!(prompt.tier, PolicyTier::PromptUser);
+        assert!(!prompt.allow_unapproved_writes);
+
+        let gated_allow = parse_maker_policy_toml(
+            "schema_version = 1\n[services.maker]\nmode = \"allow\"\nallow_unapproved_writes = false\n",
+            None,
+        )?;
+        assert_eq!(gated_allow.tier, PolicyTier::Allow);
+        assert!(!gated_allow.allow_unapproved_writes);
+
+        let open_allow = parse_maker_policy_toml(
+            "schema_version = 1\nimmutable_via_mcp = false\n[services.maker]\nmode = \"allow\"\nallow_unapproved_writes = true\n",
+            None,
+        )?;
+        assert_eq!(open_allow.tier, PolicyTier::Allow);
+        assert!(open_allow.allow_unapproved_writes);
+
+        assert!(
+            parse_maker_policy_toml(
+                "schema_version = 1\n[services.maker]\nmode = \"allow\"\nallow_cloud_upload = true\n",
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            parse_maker_policy_toml("schema_version = 1\nfail_closed_on_invalid = false\n", None)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn open_world_drop_in_services_and_profiles_parse_cleanly() -> Result<(), String> {

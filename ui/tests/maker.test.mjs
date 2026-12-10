@@ -456,7 +456,7 @@ test('maker.toml links Blender -> Metal GPU checkbox and places CTA in .owo-card
 
   const footers = doc._main.findAll((n) => n.className.includes('owo-card-footer'));
   assert.equal(footers.length, 1, 'expected .owo-card-footer in config card');
-  assert.match(footers[0].collectText(), /Propose maker\.toml Update/);
+  assert.match(footers[0].collectText(), /Apply maker\.toml Update/);
 });
 
 test('active approval disables nav and refresh controls and restores on close; host mounts above list', async () => {
@@ -548,7 +548,7 @@ test('refresh and proposeConfig show busy states and guard against duplicate RPC
   assert.equal(doc._refreshBtn.disabled, true);
   assert.equal(doc._refreshBtn.getAttribute('aria-busy'), 'true');
   assert.equal(doc._refreshBtn.textContent, 'Refreshing…');
-  assert.equal(callCount, 4, 'second concurrent refresh must be ignored');
+  assert.equal(callCount, 5, 'second concurrent refresh must be ignored');
 
   releaseCalls();
   await Promise.all([r1, r2]);
@@ -562,7 +562,7 @@ test('refresh and proposeConfig show busy states and guard against duplicate RPC
     releasePropose = resolve;
   });
   const submitBtn = new FakeElement('button', 'maker-config-submit');
-  submitBtn.textContent = 'Propose maker.toml Update';
+  submitBtn.textContent = 'Apply maker.toml Update';
   const c2 = OwOMakerUI.createController({
     document: doc,
     window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
@@ -574,7 +574,7 @@ test('refresh and proposeConfig show busy states and guard against duplicate RPC
         if (endpoint === '/api/svc/maker/owo_maker_config_propose') {
           proposeCalls += 1;
           await proposeGate;
-          return { content: [{ type: 'text', text: JSON.stringify({ message: 'staged' }) }] };
+          return { content: [{ type: 'text', text: JSON.stringify({ status: 'applied', message: 'applied' }) }] };
         }
         return { content: [{ type: 'text', text: '{}' }] };
       },
@@ -585,14 +585,74 @@ test('refresh and proposeConfig show busy states and guard against duplicate RPC
   const p2 = c2.proposeConfig('schema_version = 1\n', 'reason', submitBtn);
   assert.equal(submitBtn.disabled, true);
   assert.equal(submitBtn.getAttribute('aria-busy'), 'true');
-  assert.equal(submitBtn.textContent, 'Staging…');
+  assert.equal(submitBtn.textContent, 'Applying…');
   assert.equal(proposeCalls, 1, 'second concurrent proposeConfig must be ignored');
 
   releasePropose();
   await Promise.all([p1, p2]);
   assert.equal(submitBtn.disabled, false);
   assert.equal(submitBtn.getAttribute('aria-busy'), null);
-  assert.equal(submitBtn.textContent, 'Propose maker.toml Update');
+  assert.equal(submitBtn.textContent, 'Apply maker.toml Update');
+});
+
+test('maker.js renders policy and approval badges dynamically from state.health.details', async () => {
+  const OwOMakerUI = loadMakerModule();
+  const doc = createFakeDocument('config');
+  const controller = OwOMakerUI.createController({
+    document: doc,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: { transport: () => 'offline', applyTheme: (p) => p },
+  });
+
+  // 1. Default-open allow (allow_unapproved_writes = true)
+  controller.state.health = { details: { policy_tier: 'allow', allow_unapproved_writes: true } };
+  controller.state.section = 'config';
+  controller.render();
+  assert.match(doc._main.collectText(), /Allow \(Direct\)/);
+  assert.match(doc._main.collectText(), /Apply maker\.toml Update/);
+
+  // 2. Opt-in allow with allow_unapproved_writes = false -> Approval Gated
+  controller.state.health = { details: { policy_tier: 'allow', allow_unapproved_writes: false } };
+  controller.render();
+  assert.match(doc._main.collectText(), /Approval Gated/);
+  assert.match(doc._main.collectText(), /Propose maker\.toml Update/);
+
+  // 3. Opt-in prompt-user
+  controller.state.health = { details: { policy_tier: 'prompt-user', allow_unapproved_writes: false } };
+  controller.state.section = 'approvals';
+  controller.render();
+  assert.match(doc._main.collectText(), /Prompt User/);
+
+  // 4. Opt-in read-only
+  controller.state.health = { details: { policy_tier: 'read-only', allow_unapproved_writes: false } };
+  controller.state.section = 'config';
+  controller.render();
+  assert.match(doc._main.collectText(), /Read-Only/);
+
+  // 5. POLICY_OFF error from owo_maker_health renders Disabled (Off) instead of stale Allow
+  const docOff = createFakeDocument('config');
+  const offController = OwOMakerUI.createController({
+    document: docOff,
+    window: { location: { protocol: 'owo-ui:', hash: '', pathname: '/maker' } },
+    OwOUI: {
+      transport: () => 'owo-ui',
+      applyTheme: (p) => p,
+      call: async (endpoint) => {
+        if (endpoint === '/api/svc/maker/owo_maker_health') {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ error_code: 'POLICY_OFF', message: 'disabled' }) }],
+          };
+        }
+        return { content: [{ type: 'text', text: '{}' }] };
+      },
+    },
+  });
+  offController.state.health = { details: { policy_tier: 'allow', allow_unapproved_writes: true } };
+  await offController.refresh();
+  offController.state.section = 'config';
+  offController.render();
+  assert.match(docOff._main.collectText(), /Disabled \(Off\)/);
 });
 
 test('offline error card wraps alert pill in .owo-row so it hugs content width', () => {

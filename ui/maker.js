@@ -182,6 +182,7 @@
     const state = {
       section: 'health',
       runCategory: 'all',
+      health: null,
       status: null,
       runs: [],
       configEnvelope: null,
@@ -191,6 +192,36 @@
       isProposing: false,
       lastError: null,
     };
+
+    function effectivePolicy() {
+      const details = state.health && state.health.details && typeof state.health.details === 'object'
+        ? state.health.details
+        : null;
+      const tier = details && typeof details.policy_tier === 'string'
+        ? details.policy_tier.toLowerCase()
+        : 'allow';
+      const allowUnapproved = details && typeof details.allow_unapproved_writes === 'boolean'
+        ? details.allow_unapproved_writes
+        : tier === 'allow';
+      return { tier, allowUnapproved, directApply: tier === 'allow' && allowUnapproved };
+    }
+
+    function policyBadgeInfo() {
+      const { tier, allowUnapproved } = effectivePolicy();
+      if (tier === 'allow' && allowUnapproved) {
+        return { label: 'Allow (Direct)', cls: 'owo-pill owo-pill--happy' };
+      }
+      if (tier === 'allow') {
+        return { label: 'Approval Gated', cls: 'owo-pill owo-pill--thinking' };
+      }
+      if (tier === 'prompt-user') {
+        return { label: 'Prompt User', cls: 'owo-pill owo-pill--working' };
+      }
+      if (tier === 'read-only') {
+        return { label: 'Read-Only', cls: 'owo-pill owo-pill--working' };
+      }
+      return { label: 'Disabled (Off)', cls: 'owo-pill owo-pill--alert' };
+    }
 
     function el(tag, className, text) {
       const node = doc.createElement(tag);
@@ -337,7 +368,16 @@
       );
       body.appendChild(list);
 
+      const policy = effectivePolicy();
       const invariants = el('div', 'maker-kv');
+      invariants.appendChild(el('div', 'maker-kv-key', 'policy_tier'));
+      invariants.appendChild(
+        el(
+          'div',
+          'maker-kv-val owo-mono',
+          `${policy.tier} (allow_unapproved_writes=${policy.allowUnapproved})`
+        )
+      );
       invariants.appendChild(el('div', 'maker-kv-key', 'local_only'));
       invariants.appendChild(el('div', 'maker-kv-val owo-mono', 'true (hard ADR-0014 const)'));
       invariants.appendChild(el('div', 'maker-kv-key', 'dfm.allow_cloud_upload'));
@@ -416,10 +456,12 @@
     }
 
     function renderConfig(main) {
+      const policy = effectivePolicy();
+      const badge = policyBadgeInfo();
       const card = el('section', 'owo-card');
       const header = el('div', 'owo-card-header');
       header.appendChild(el('h2', '', 'maker.toml Settings'));
-      header.appendChild(el('span', 'owo-pill owo-pill--thinking', 'Approval Gated'));
+      header.appendChild(el('span', badge.cls, badge.label));
       card.appendChild(header);
 
       const cfg = (state.configEnvelope && state.configEnvelope.config) || {
@@ -439,7 +481,9 @@
         el(
           'p',
           'owo-muted',
-          'Changes are validated against maker.schema.json and staged as a Pillar 5 Micro-Approval Card before touching ~/.config/owo/maker.toml.'
+          policy.directApply
+            ? 'Changes are validated against maker.schema.json and applied atomically to ~/.config/owo/maker.toml under policy tier allow.'
+            : 'Changes are validated against maker.schema.json and staged as a Pillar 5 Micro-Approval Card before touching ~/.config/owo/maker.toml.'
         )
       );
 
@@ -498,10 +542,12 @@
       body.appendChild(reasonField);
 
       const footer = el('div', 'owo-card-footer');
+      const idleSubmitLabel = policy.directApply ? 'Apply maker.toml Update' : 'Propose maker.toml Update';
+      const busySubmitLabel = policy.directApply ? 'Applying…' : 'Staging…';
       const submitBtn = el(
         'button',
         'owo-btn owo-btn-primary',
-        state.isProposing ? 'Staging…' : 'Propose maker.toml Update'
+        state.isProposing ? busySubmitLabel : idleSubmitLabel
       );
       submitBtn.id = 'maker-config-submit';
       submitBtn.type = 'submit';
@@ -536,11 +582,12 @@
       if (state.isProposing) {
         return;
       }
+      const policy = effectivePolicy();
       state.isProposing = true;
       if (submitBtn) {
         submitBtn.disabled = true;
         submitBtn.setAttribute('aria-busy', 'true');
-        submitBtn.textContent = 'Staging…';
+        submitBtn.textContent = policy.directApply ? 'Applying…' : 'Staging…';
       }
       try {
         const res = await ui.call('/api/svc/maker/owo_maker_config_propose', {
@@ -548,11 +595,17 @@
           reason: reason || 'Update maker.toml from owo ui maker',
         });
         const payload = unwrapToolResponse(res, 'owo_maker_config_propose');
+        const directApplied = payload.status === 'applied' || payload.status === 'approved_and_applied';
         if (ui && typeof ui.toast === 'function') {
-          ui.toast(payload.message || 'Staged Micro-Approval Card for maker.toml', 'ok');
+          ui.toast(
+            payload.message || (directApplied ? 'Applied ~/.config/owo/maker.toml' : 'Staged Micro-Approval Card for maker.toml'),
+            'ok'
+          );
         }
         await refresh();
-        state.section = 'approvals';
+        if (!directApplied) {
+          state.section = 'approvals';
+        }
         render();
       } catch (err) {
         if (ui && typeof ui.toast === 'function') {
@@ -563,7 +616,7 @@
         if (submitBtn) {
           submitBtn.disabled = false;
           submitBtn.removeAttribute('aria-busy');
-          submitBtn.textContent = 'Propose maker.toml Update';
+          submitBtn.textContent = effectivePolicy().directApply ? 'Apply maker.toml Update' : 'Propose maker.toml Update';
         }
       }
     }
@@ -620,10 +673,11 @@
     }
 
     function renderApprovals(main) {
+      const badge = policyBadgeInfo();
       const card = el('section', 'owo-card');
       const header = el('div', 'owo-card-header');
       header.appendChild(el('h2', '', 'Pillar 5 Micro-Approval Cards'));
-      header.appendChild(el('span', 'owo-pill owo-pill--working', 'Approval Gated'));
+      header.appendChild(el('span', badge.cls, badge.label));
       card.appendChild(header);
 
       const body = el('div', 'owo-card-body');
@@ -710,12 +764,28 @@
       state.lastError = null;
       updateChrome();
       try {
-        const [statusRes, runsRes, configRes, approvalsRes] = await Promise.all([
+        const [healthRes, statusRes, runsRes, configRes, approvalsRes] = await Promise.all([
+          ui.call('/api/svc/maker/owo_maker_health', {}).catch(() => null),
           ui.call('/api/svc/maker/owo_maker_status', {}),
           ui.call('/api/svc/maker/owo_maker_runs_list', {}),
           ui.call('/api/svc/maker/owo_maker_config_get', {}),
           ui.call('/api/svc/maker/owo_maker_approvals_list', {}),
         ]);
+        if (healthRes && healthRes.isError) {
+          const healthErr = parseToolPayload(healthRes);
+          if (healthErr && healthErr.error_code === 'POLICY_OFF') {
+            state.health = { details: { policy_tier: 'off', allow_unapproved_writes: false } };
+          } else {
+            state.health = null;
+          }
+        } else if (healthRes) {
+          const healthPayload = parseToolPayload(healthRes);
+          if (healthPayload && healthPayload.details && typeof healthPayload.details === 'object') {
+            state.health = healthPayload;
+          }
+        } else {
+          state.health = null;
+        }
         state.status = unwrapToolResponse(statusRes, 'owo_maker_status');
         const runsPayload = unwrapToolResponse(runsRes, 'owo_maker_runs_list');
         state.runs = Array.isArray(runsPayload.runs) ? runsPayload.runs : [];

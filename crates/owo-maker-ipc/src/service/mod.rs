@@ -1,5 +1,6 @@
 //! Pillar 5 `owo_maker_*` Service RPC v1 implementation: canonical tool catalog,
-//! live fail-closed `mcp-policy.toml` enforcement, and Micro-Approval Card staging.
+//! live `mcp-policy.toml` enforcement (default-open when absent, fail-closed on tamper/error),
+//! and opt-in Micro-Approval Card staging.
 
 use std::collections::VecDeque;
 use std::io::Write as _;
@@ -117,7 +118,7 @@ const CAD_TOOL_MAPPINGS: [(&str, &str); 12] = [
 pub struct MakerServiceConfig {
     /// Workspace root for CAD/ECAD/MCAD/Blender/DFM operations.
     pub workspace_root: PathBuf,
-    /// Path to `~/.config/owo/mcp-policy.toml` (re-evaluated fail-closed on every call).
+    /// Path to `~/.config/owo/mcp-policy.toml` (re-evaluated on every call; default-open when absent, fail-closed on tamper/error).
     pub policy_path: PathBuf,
     /// Optional profile name (`--profile <name>`) resolved inside `mcp-policy.toml`.
     pub profile: Option<String>,
@@ -921,13 +922,14 @@ impl<B: CadToolBackend> MakerService<B> {
         &self.config
     }
 
-    /// Loads `mcp-policy.toml` fail-closed and applies any `--read-only` clamp.
+    /// Loads `mcp-policy.toml` (default-open when absent, fail-closed on tamper/error) and applies any `--read-only` clamp.
     #[must_use]
     pub fn effective_policy(&self) -> LoadedPolicy {
         let mut policy =
             load_maker_policy(&self.config.policy_path, self.config.profile.as_deref());
         if self.config.force_read_only && policy.tier != PolicyTier::Off {
             policy.tier = PolicyTier::ReadOnly;
+            policy.allow_unapproved_writes = false;
         }
         policy
     }
