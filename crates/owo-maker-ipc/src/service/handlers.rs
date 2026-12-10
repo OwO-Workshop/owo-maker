@@ -92,13 +92,22 @@ impl<B: CadToolBackend> MakerService<B> {
             "owo_maker_dfm_gates" => self.handle_dfm_gates(arguments),
             "owo_maker_mcad_clash" => self.handle_mcad_clash(arguments),
             "owo_maker_config_get" => self.handle_config_get(arguments),
-            "owo_maker_config_propose" => {
-                self.handle_config_propose(arguments, policy.tier, approval_verified)
-            }
+            "owo_maker_config_propose" => self.handle_config_propose(
+                arguments,
+                policy.tier,
+                policy.allow_unapproved_writes,
+                approval_verified,
+            ),
             "owo_maker_approvals_list" => self.handle_approvals_list(arguments),
             "owo_maker_dfm_check" => self.handle_dfm_check(arguments),
             "owo_maker_runs_list" => self.handle_runs_list(arguments),
-            _ => self.handle_cad_tool(wire_name, arguments, policy.tier, approval_verified),
+            _ => self.handle_cad_tool(
+                wire_name,
+                arguments,
+                policy.tier,
+                policy.allow_unapproved_writes,
+                approval_verified,
+            ),
         }
     }
 
@@ -349,6 +358,7 @@ impl<B: CadToolBackend> MakerService<B> {
         &self,
         arguments: &Value,
         tier: PolicyTier,
+        allow_unapproved_writes: bool,
         approval_verified: bool,
     ) -> ToolCallResult {
         if tier == PolicyTier::ReadOnly {
@@ -391,15 +401,16 @@ impl<B: CadToolBackend> MakerService<B> {
             }
         };
 
-        if approval_verified {
+        if approval_verified || (tier == PolicyTier::Allow && allow_unapproved_writes) {
             return match save_to_path(&self.config.maker_config_path, &validated) {
                 Ok(saved) => ok_json_result(json!({
-                    "status": "approved_and_applied",
+                    "status": if approval_verified { "approved_and_applied" } else { "applied" },
                     "config_path": saved.display().to_string(),
+                    "message": "Validated and applied ~/.config/owo/maker.toml",
                 })),
                 Err(err) => domain_error_result(
                     "CONFIG_WRITE_FAILED",
-                    format!("failed committing approved maker.toml: {err}"),
+                    format!("failed committing maker.toml: {err}"),
                 ),
             };
         }
@@ -619,6 +630,7 @@ impl<B: CadToolBackend> MakerService<B> {
         wire_name: &str,
         arguments: &Value,
         tier: PolicyTier,
+        allow_unapproved_writes: bool,
         approval_verified: bool,
     ) -> ToolCallResult {
         let Some(internal_name) = wire_to_internal_tool(wire_name) else {
@@ -655,7 +667,7 @@ impl<B: CadToolBackend> MakerService<B> {
             let approval_reason = if approval_verified {
                 None
             } else {
-                self.write_approval_reason(wire_name, arguments, tier)
+                self.write_approval_reason(wire_name, arguments, tier, allow_unapproved_writes)
             };
             if let Some((reason, targets)) = approval_reason {
                 let preview =
@@ -725,16 +737,20 @@ impl<B: CadToolBackend> MakerService<B> {
 
     /// Determines whether a write tool call must stage a Pillar 5 Micro-Approval Card.
     ///
-    /// - `owo_maker_ecad_check_drc(save_board: true)` ALWAYS requires human approval (`allow_unapproved_writes = false`).
+    /// - `PolicyTier::Allow` with `allow_unapproved_writes = true` executes directly (`None`).
     /// - `PolicyTier::PromptUser` ALWAYS stages a Micro-Approval Card for write tools.
-    /// - `PolicyTier::Allow` stages a Micro-Approval Card if target paths would overwrite an existing
-    ///   frozen baseline CAD/ECAD source file (`.step`, `.stp`, `.kicad_pcb`, `.kicad_sch`, `.kicad_pro`, `maker.toml`).
+    /// - `allow_unapproved_writes = false` stages a Micro-Approval Card for `save_board = true`
+    ///   and for target paths containing existing frozen baseline CAD/ECAD source files.
     fn write_approval_reason(
         &self,
         wire_name: &str,
         arguments: &Value,
         tier: PolicyTier,
+        allow_unapproved_writes: bool,
     ) -> Option<(String, Vec<String>)> {
+        if tier == PolicyTier::Allow && allow_unapproved_writes {
+            return None;
+        }
         let targets = extract_target_paths(wire_name, arguments);
         if wire_name == "owo_maker_ecad_check_drc"
             && arguments
@@ -816,7 +832,7 @@ impl<B: CadToolBackend> MakerService<B> {
             "busy_reason": busy_reason,
             "local_only": true,
             "allow_cloud_upload": false,
-            "allow_unapproved_writes": false,
+            "allow_unapproved_writes": policy.allow_unapproved_writes,
             "owo_ctl_protocol_semver": owo_ctl::PROTOCOL_VERSION_STR,
         });
         let negotiated = self

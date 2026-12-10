@@ -93,7 +93,7 @@ pub fn build_maker_ability_manifest() -> AbilityManifest {
 
 fn command_risk_and_approval(cmd_name: &str) -> (RiskTier, bool) {
     match cmd_name {
-        "maker.config_propose" => (RiskTier::Privileged, true),
+        "maker.config_propose" => (RiskTier::Privileged, false),
         "maker.mcad_build"
         | "maker.ecad_check_drc"
         | "maker.ecad_export"

@@ -921,13 +921,14 @@ impl<B: CadToolBackend> MakerService<B> {
         &self.config
     }
 
-    /// Loads `mcp-policy.toml` fail-closed and applies any `--read-only` clamp.
+    /// Loads `mcp-policy.toml` (default-open when absent, fail-closed on tamper/error) and applies any `--read-only` clamp.
     #[must_use]
     pub fn effective_policy(&self) -> LoadedPolicy {
         let mut policy =
             load_maker_policy(&self.config.policy_path, self.config.profile.as_deref());
         if self.config.force_read_only && policy.tier != PolicyTier::Off {
             policy.tier = PolicyTier::ReadOnly;
+            policy.allow_unapproved_writes = false;
         }
         policy
     }

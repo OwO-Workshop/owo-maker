@@ -15,7 +15,7 @@
     "bundle_dir": "ui/maker",
     "icon": "owo-maker"
   },
-  "default_policy_tier": "read-only",
+  "default_policy_tier": "allow",
   "purge_metadata": {
     "runtime_dir": "maker",
     "bundle_id": "com.owoworkshop.owo-maker",

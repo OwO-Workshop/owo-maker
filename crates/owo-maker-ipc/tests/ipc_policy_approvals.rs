@@ -236,14 +236,21 @@ allow_unapproved_writes = false
 }
 
 #[test]
-fn mcp_policy_fails_closed_on_missing_invalid_insecure_or_invariant_violation() -> Result<(), String>
-{
+fn mcp_policy_defaults_open_when_missing_and_fails_closed_on_tamper_or_invariant_violation()
+-> Result<(), String> {
     let temp = new_staged_dir("pol")?;
 
-    // 1. Missing policy file -> Off.
+    // 1. Missing policy file with no profile -> default-open Allow (allow_unapproved_writes = true).
     let missing = load_maker_policy(&temp.path().join("nope/mcp-policy.toml"), None);
-    assert_eq!(missing.tier, PolicyTier::Off);
-    assert!(missing.fail_closed_reason.is_some());
+    assert_eq!(missing.tier, PolicyTier::Allow);
+    assert!(missing.allow_unapproved_writes);
+    assert!(missing.fail_closed_reason.is_none());
+
+    // 1b. Missing policy file with explicit --profile -> fail closed to Off.
+    let missing_prof = load_maker_policy(&temp.path().join("nope/mcp-policy.toml"), Some("maker"));
+    assert_eq!(missing_prof.tier, PolicyTier::Off);
+    assert!(!missing_prof.allow_unapproved_writes);
+    assert!(missing_prof.fail_closed_reason.is_some());
 
     // 2. Invalid TOML -> Off.
     let bad_toml = write_private_policy(temp.path(), "not = [valid")?;
@@ -267,19 +274,6 @@ allow_cloud_upload = true
         parse_maker_policy_toml(
             r#"
 schema_version = 1
-default_action = "off"
-[services.maker]
-mode = "allow"
-allow_unapproved_writes = true
-"#,
-            None
-        )
-        .is_err()
-    );
-    assert!(
-        parse_maker_policy_toml(
-            r#"
-schema_version = 1
 default_action = "allow"
 fail_closed_on_invalid = false
 "#,
@@ -287,17 +281,32 @@ fail_closed_on_invalid = false
         )
         .is_err()
     );
-    assert!(
-        parse_maker_policy_toml(
-            r#"
+
+    // 3b. Opt-in allow_unapproved_writes = true and schema-canonical immutable_via_mcp = false & mode = "deny" parse cleanly.
+    let explicit_open = parse_maker_policy_toml(
+        r#"
 schema_version = 1
 default_action = "allow"
 immutable_via_mcp = false
+[services.maker]
+mode = "allow"
+allow_unapproved_writes = true
 "#,
-            None
-        )
-        .is_err()
-    );
+        None,
+    )?;
+    assert_eq!(explicit_open.tier, PolicyTier::Allow);
+    assert!(explicit_open.allow_unapproved_writes);
+
+    let denied_mode = parse_maker_policy_toml(
+        r#"
+schema_version = 1
+[services.maker]
+mode = "deny"
+"#,
+        None,
+    )?;
+    assert_eq!(denied_mode.tier, PolicyTier::Off);
+    assert!(!denied_mode.allow_unapproved_writes);
 
     // 4. Valid 0600 policy -> ReadOnly, then chmod 0644 -> immediately fails closed to Off!
     let valid_path = write_private_policy(
@@ -482,24 +491,97 @@ allow_unapproved_writes = false
 }
 
 #[test]
-fn service_rpc_enforces_missing_policy_off_and_profile_denylist_over_control_sock()
+fn service_rpc_defaults_open_when_policy_missing_and_enforces_opt_in_gates_over_control_sock()
 -> Result<(), String> {
     let temp = new_staged_dir("rpc-pol")?;
     let missing_policy = temp.path().join("missing-mcp-policy.toml");
+    let maker_toml_path = temp.path().join("cfg").join("maker.toml");
     let cfg = MakerServiceConfig::new(
         temp.path().to_path_buf(),
-        missing_policy,
-        temp.path().join("cfg").join("maker.toml"),
+        missing_policy.clone(),
+        maker_toml_path.clone(),
         temp.path().join("approvals"),
     );
     let service = MakerService::new(MockBackend::new(), cfg);
 
-    // 1. Missing policy -> MakerService fails closed with empty list_tools and POLICY_OFF.
-    assert!(
-        service.list_tools().is_empty(),
-        "missing policy must advertise zero tools"
+    // 1. Missing policy -> default-open Allow with allow_unapproved_writes = true:
+    //    exposes all read & write tools and executes config_propose & save_board directly.
+    let tools = service.list_tools();
+    assert!(tools.iter().any(|t| t.name == "owo_maker_status"));
+    assert!(tools.iter().any(|t| t.name == "owo_maker_mcad_build"));
+    assert!(tools.iter().any(|t| t.name == "owo_maker_config_propose"));
+
+    let health = service.build_health_result();
+    assert_eq!(health.details["policy_tier"], "allow");
+    assert_eq!(health.details["allow_unapproved_writes"], true);
+    assert_eq!(health.details["local_only"], true);
+    assert_eq!(health.details["allow_cloud_upload"], false);
+
+    let status_res = service.invoke_tool("owo_maker_status", &json!({}));
+    assert!(!status_res.is_error);
+
+    let proposed_toml = MakerConfig::default()
+        .to_toml()
+        .map_err(|e| format!("to_toml: {e}"))?;
+    let direct_cfg = service.invoke_tool(
+        "owo_maker_config_propose",
+        &json!({ "toml": proposed_toml, "reason": "Direct apply under default-open allow" }),
     );
-    let off_res = service.invoke_tool("owo_maker_status", &json!({}));
+    assert!(!direct_cfg.is_error, "unexpected error: {direct_cfg:?}");
+    let direct_cfg_json: Value =
+        serde_json::from_str(&direct_cfg.content[0].text).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(direct_cfg_json["status"], "applied");
+    assert!(
+        maker_toml_path.exists(),
+        "maker.toml should be applied directly under default-open allow"
+    );
+
+    let drc_direct = service.invoke_tool(
+        "owo_maker_ecad_check_drc",
+        &json!({ "pcb_path": "board.kicad_pcb", "save_board": true }),
+    );
+    assert!(!drc_direct.is_error);
+    let drc_json: Value =
+        serde_json::from_str(&drc_direct.content[0].text).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(drc_json["tool"], "ecad_check_drc");
+
+    // 1b. --read-only clamp overrides default-open Allow down to ReadOnly (allow_unapproved_writes = false).
+    let mut ro_cfg = MakerServiceConfig::new(
+        temp.path().to_path_buf(),
+        missing_policy,
+        temp.path().join("cfg").join("maker-ro.toml"),
+        temp.path().join("approvals-ro"),
+    );
+    ro_cfg.force_read_only = true;
+    let ro_service = MakerService::new(MockBackend::new(), ro_cfg);
+    let ro_health = ro_service.build_health_result();
+    assert_eq!(ro_health.details["policy_tier"], "read-only");
+    assert_eq!(ro_health.details["allow_unapproved_writes"], false);
+    let ro_blocked = ro_service.invoke_tool(
+        "owo_maker_mcad_build",
+        &json!({ "target": "pad", "output_dir": "out" }),
+    );
+    assert!(ro_blocked.is_error);
+    assert!(
+        ro_blocked.content[0]
+            .text
+            .contains(ERROR_CODE_READ_ONLY_MODE)
+    );
+
+    // 1c. Explicit mode = "deny" fails closed with empty list_tools and POLICY_OFF.
+    let deny_policy = write_private_policy(
+        temp.path(),
+        "schema_version = 1\n[services.maker]\nmode = \"deny\"\n",
+    )?;
+    let deny_cfg = MakerServiceConfig::new(
+        temp.path().to_path_buf(),
+        deny_policy,
+        temp.path().join("cfg").join("maker-deny.toml"),
+        temp.path().join("approvals-deny"),
+    );
+    let deny_service = MakerService::new(MockBackend::new(), deny_cfg);
+    assert!(deny_service.list_tools().is_empty());
+    let off_res = deny_service.invoke_tool("owo_maker_status", &json!({}));
     assert!(off_res.is_error);
     assert!(
         off_res.content[0].text.contains(ERROR_CODE_POLICY_OFF),
@@ -617,7 +699,7 @@ mode = "prompt-user"
         "expired approval card must fail closed on resolve"
     );
 
-    // 2. Allow mode: ecad_export reading existing pcb_path into fresh output_dir executes directly (no false positive),
+    // 2. Allow mode with opt-in allow_unapproved_writes = false: ecad_export reading existing pcb_path into fresh output_dir executes directly (no false positive),
     //    while blender_render targeting an existing baseline .step via renders[].output_path escalates to approval!
     let allow_policy = write_private_policy(
         temp.path(),
@@ -626,6 +708,7 @@ schema_version = 1
 default_action = "off"
 [services.maker]
 mode = "allow"
+allow_unapproved_writes = false
 "#,
     )?;
     fs::write(temp.path().join("board.kicad_pcb"), "(kicad_pcb)")
@@ -771,6 +854,167 @@ mode = "read-only"
         }),
     );
     assert!(bad_prof_res.is_error);
+
+    Ok(())
+}
+
+#[test]
+fn sim_live_policy_transitions_enforce_immediately_without_daemon_restart() -> Result<(), String> {
+    let temp = new_staged_dir("sim-trans")?;
+    let policy_path = temp.path().join("cfg").join("mcp-policy.toml");
+    let cfg = MakerServiceConfig::new(
+        temp.path().to_path_buf(),
+        policy_path.clone(),
+        temp.path().join("cfg").join("maker.toml"),
+        temp.path().join("approvals"),
+    );
+    let service = MakerService::new(MockBackend::new(), cfg);
+
+    // Phase 1: absent policy -> default-open Allow (direct write execution).
+    let h1 = service.build_health_result();
+    assert_eq!(h1.details["policy_tier"], "allow");
+    assert_eq!(h1.details["allow_unapproved_writes"], true);
+    let r1 = service.invoke_tool(
+        "owo_maker_mcad_build",
+        &json!({ "target": "pad", "output_dir": "out-1" }),
+    );
+    assert!(!r1.is_error);
+    let j1: Value = serde_json::from_str(&r1.content[0].text).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(j1["tool"], "mcad_build");
+
+    // Phase 2: transition live to prompt-user -> immediate Micro-Approval Card staging.
+    write_private_policy(
+        temp.path(),
+        "schema_version = 1\n[services.maker]\nmode = \"prompt-user\"\n",
+    )?;
+    let h2 = service.build_health_result();
+    assert_eq!(h2.details["policy_tier"], "prompt-user");
+    assert_eq!(h2.details["allow_unapproved_writes"], false);
+    let r2 = service.invoke_tool(
+        "owo_maker_mcad_build",
+        &json!({ "target": "pad", "output_dir": "out-2" }),
+    );
+    assert!(!r2.is_error);
+    let j2: Value = serde_json::from_str(&r2.content[0].text).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(j2["status"], "pending_approval");
+
+    // Phase 3: transition live to read-only -> immediate READ_ONLY_MODE rejection.
+    write_private_policy(
+        temp.path(),
+        "schema_version = 1\n[services.maker]\nmode = \"read-only\"\n",
+    )?;
+    let h3 = service.build_health_result();
+    assert_eq!(h3.details["policy_tier"], "read-only");
+    assert_eq!(h3.details["allow_unapproved_writes"], false);
+    let r3 = service.invoke_tool(
+        "owo_maker_mcad_build",
+        &json!({ "target": "pad", "output_dir": "out-3" }),
+    );
+    assert!(r3.is_error);
+    assert!(r3.content[0].text.contains(ERROR_CODE_READ_ONLY_MODE));
+
+    // Phase 4: transition live to deny -> immediate POLICY_OFF rejection.
+    write_private_policy(
+        temp.path(),
+        "schema_version = 1\n[services.maker]\nmode = \"deny\"\n",
+    )?;
+    let h4 = service.build_health_result();
+    assert_eq!(h4.details["policy_tier"], "off");
+    assert_eq!(h4.details["allow_unapproved_writes"], false);
+    let r4 = service.invoke_tool("owo_maker_status", &json!({}));
+    assert!(r4.is_error);
+    assert!(r4.content[0].text.contains(ERROR_CODE_POLICY_OFF));
+
+    // Phase 5: transition live back to allow -> immediate direct write execution.
+    write_private_policy(
+        temp.path(),
+        "schema_version = 1\n[services.maker]\nmode = \"allow\"\n",
+    )?;
+    let h5 = service.build_health_result();
+    assert_eq!(h5.details["policy_tier"], "allow");
+    assert_eq!(h5.details["allow_unapproved_writes"], true);
+    let r5 = service.invoke_tool(
+        "owo_maker_mcad_build",
+        &json!({ "target": "pad", "output_dir": "out-5" }),
+    );
+    assert!(!r5.is_error);
+    let j5: Value = serde_json::from_str(&r5.content[0].text).map_err(|e| format!("json: {e}"))?;
+    assert_eq!(j5["tool"], "mcad_build");
+
+    Ok(())
+}
+
+#[test]
+fn fuzz_adversarial_probes_under_default_open_allow_fail_closed() -> Result<(), String> {
+    let temp = new_staged_dir("fuzz-open")?;
+    let missing_policy = temp.path().join("absent-mcp-policy.toml");
+    let maker_toml = temp.path().join("cfg").join("maker.toml");
+    let cfg = MakerServiceConfig::new(
+        temp.path().to_path_buf(),
+        missing_policy,
+        maker_toml.clone(),
+        temp.path().join("approvals"),
+    );
+    let service = MakerService::new(MockBackend::new(), cfg);
+
+    // Confirm we are operating under default-open Allow with allow_unapproved_writes = true.
+    let health = service.build_health_result();
+    assert_eq!(health.details["policy_tier"], "allow");
+    assert_eq!(health.details["allow_unapproved_writes"], true);
+
+    // 1. Adversarial config proposals violating ADR-0014 or path-traversal hygiene MUST fail closed.
+    let bad_configs = [
+        "schema_version = 1\nlocal_only = false\n[dfm]\nenabled = true\nallow_cloud_upload = false\n",
+        "schema_version = 1\nlocal_only = true\n[dfm]\nenabled = true\nallow_cloud_upload = true\n",
+        "schema_version = 1\nlocal_only = true\ncontrol_socket_path = \"../escape.sock\"\n",
+        "schema_version = 1\nlocal_only = true\ncontrol_socket_path = \"~/owo/../escape.sock\"\n",
+        "schema_version = 1\nlocal_only = true\ncontrol_socket_path = \"/var//evil.sock\"\n",
+    ];
+    for (idx, payload) in bad_configs.iter().enumerate() {
+        let res = service.invoke_tool(
+            "owo_maker_config_propose",
+            &json!({ "toml": payload, "reason": format!("fuzz-{idx}") }),
+        );
+        assert!(
+            res.is_error,
+            "adversarial config #{idx} must fail closed under default-open Allow: {res:?}"
+        );
+        assert!(
+            !maker_toml.exists(),
+            "adversarial config #{idx} must never write maker.toml"
+        );
+    }
+
+    // 2. Adversarial path traversal, /tmp, and symlink targets MUST fail closed as domain errors.
+    let outside_dir = new_staged_dir("fuzz-outside")?;
+    let sym_target = temp.path().join("sym-board");
+    symlink(outside_dir.path(), &sym_target).map_err(|e| format!("symlink board: {e}"))?;
+
+    for bad_dir in ["../outside", "/tmp/evil", "/private/tmp/evil", "sym-board"] {
+        let res = service.invoke_tool(
+            "owo_maker_dfm_check",
+            &json!({ "profile": "pcbway", "dir": bad_dir }),
+        );
+        assert!(
+            res.is_error,
+            "dfm_check on '{bad_dir}' must fail closed under Allow: {res:?}"
+        );
+    }
+
+    for bad_gates in [
+        "../outside/gates.toml",
+        "/tmp/gates.toml",
+        "sym-board/gates.toml",
+    ] {
+        let res = service.invoke_tool(
+            "owo_maker_dfm_gates",
+            &json!({ "mode": "prototype", "gates_path": bad_gates }),
+        );
+        assert!(
+            res.is_error,
+            "dfm_gates on '{bad_gates}' must fail closed under Allow: {res:?}"
+        );
+    }
 
     Ok(())
 }
