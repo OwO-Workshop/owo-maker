@@ -1871,9 +1871,14 @@ fn t56_sim_and_fuzz_lifecycle_payloads_under_burst_zero_panics() -> TestResult {
     let mut stream = session.into_inner();
 
     // Fuzz malformed inputs on both lifecycle methods: zero panics, zero unintended shutdowns.
-    let fuzz_cases: [(&str, Value); 8] = [
+    let oversized_surface = "!".repeat(131_072);
+    let fuzz_cases: [(&str, Value); 9] = [
         ("lifecycle.close_windows", json!({ "surface": "" })),
         ("lifecycle.close_windows", json!({ "surface": "a\0b" })),
+        (
+            "lifecycle.close_windows",
+            json!({ "surface": oversized_surface }),
+        ),
         ("lifecycle.close_windows", json!({ "all": "yes" })),
         ("lifecycle.close_windows", json!({ "surface": 42 })),
         ("lifecycle.quit", json!({ "deadline_ms": 0 })),

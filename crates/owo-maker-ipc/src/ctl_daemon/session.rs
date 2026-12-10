@@ -40,6 +40,8 @@ use super::{
     set_current_thread_utility_qos, struct_to_map, truncate_utf8,
 };
 
+type OutboundTx = mpsc::SyncSender<Option<Envelope>>;
+
 pub(super) enum SessionExit {
     Shutdown,
     /// Graceful `lifecycle.quit`: flush ACK via `writer_handle.join()` before flipping `state.shutdown`.
@@ -62,8 +64,9 @@ impl LifecycleCloseWindowsParams {
         match (self.surface.as_deref(), self.all) {
             (Some(surface), None | Some(false)) => {
                 if !is_valid_surface_id(surface) {
+                    let preview = truncate_utf8(surface, 64);
                     return Err(CtlError::InvalidParams(format!(
-                        "lifecycle.close_windows: invalid surface id '{surface}'"
+                        "lifecycle.close_windows: invalid surface id '{preview}'"
                     )));
                 }
                 Ok(())
@@ -187,7 +190,7 @@ impl SessionBrokerState {
             .any(|(_, expected)| expected.as_deref() == Some(blake3))
     }
 
-    fn send_subscribe(&mut self, tx: &mpsc::SyncSender<Envelope>) {
+    fn send_subscribe(&mut self, tx: &OutboundTx) {
         let params = EventSubscribeParams {
             topics: vec![
                 "config.maker.changed".to_owned(),
@@ -208,7 +211,7 @@ impl SessionBrokerState {
         }
     }
 
-    fn send_logging_state_watch(&mut self, tx: &mpsc::SyncSender<Envelope>) {
+    fn send_logging_state_watch(&mut self, tx: &OutboundTx) {
         let params = StateWatchParams {
             service_id: Some("control".to_owned()),
             key: Some("logging".to_owned()),
@@ -231,7 +234,7 @@ impl SessionBrokerState {
 
     fn send_config_get(
         &mut self,
-        tx: &mpsc::SyncSender<Envelope>,
+        tx: &OutboundTx,
         is_initial: bool,
         expected_blake3: Option<String>,
     ) {
@@ -241,11 +244,11 @@ impl SessionBrokerState {
         if let Ok(map) = struct_to_map(&params) {
             let id = self.alloc_req_id();
             if tx
-                .try_send(Envelope::Req {
+                .try_send(Some(Envelope::Req {
                     id,
                     method: "config.get".to_owned(),
                     params: map,
-                })
+                }))
                 .is_ok()
             {
                 self.pending_config_gets
@@ -314,7 +317,7 @@ where
         .set_nonblocking(true)
         .map_err(|err| CtlError::io("reader set_nonblocking", err))?;
 
-    let (tx, rx) = mpsc::sync_channel::<Envelope>(OUTBOUND_QUEUE_CAP);
+    let (tx, rx) = mpsc::sync_channel::<Option<Envelope>>(OUTBOUND_QUEUE_CAP);
     let writer_dead = Arc::new(AtomicBool::new(false));
     let writer_dead_flag = Arc::clone(&writer_dead);
     let mut writer_stream = split.writer;
@@ -323,7 +326,7 @@ where
     let exit_reason = thread::scope(|scope| {
         let writer_handle = scope.spawn(move || {
             set_current_thread_utility_qos();
-            while let Ok(env) = rx.recv() {
+            while let Ok(Some(env)) = rx.recv() {
                 if write_frame_nonblocking(&mut writer_stream, &env, max_frame_bytes, write_timeout)
                     .is_err()
                 {
@@ -421,7 +424,7 @@ where
                 || (state_dirty && last_state_published_at.elapsed() >= config.state_debounce)
             {
                 let sent = match build_state_publish_envelope(service, cur_sleeping) {
-                    Some(env) => tx.try_send(env).is_ok(),
+                    Some(env) => tx.try_send(Some(env)).is_ok(),
                     None => true,
                 };
                 if sent {
@@ -528,19 +531,35 @@ where
         service.set_run_event_sink(None);
         service.set_unified_approval_backend(None);
         service.clear_brokered_config();
+        if lifecycle_quit_requested {
+            // FIFO flush-and-stop sentinel so `writer_handle` exits immediately after writing the
+            // ACK without waiting for any in-flight `command.invoke` workers holding `tx` clones.
+            if tx.send(None).is_err() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "owo-maker ctl_daemon: outbound writer disconnected before lifecycle.quit flush sentinel"
+                );
+            }
+        }
         drop(tx);
         let _ = writer_handle.join();
         if lifecycle_quit_requested {
             // Normative ACK-before-exit ([LIFE-01]): only flip shutdown after the writer thread
             // has flushed `{ accepted: true, exiting: true }` onto the socket.
+            let ack_flushed = !writer_dead.load(Ordering::SeqCst);
+            let mut fields = Map::new();
+            fields.insert("ack_flushed".into(), Value::Bool(ack_flushed));
             state.emit_log(
-                LogLevel::Info,
+                if ack_flushed {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Warn
+                },
                 "maker::ctl_daemon",
                 "lifecycle.quit",
-                Map::new(),
+                fields,
             );
             state.request_shutdown();
-            exit_reason = SessionExit::Shutdown;
         }
         exit_reason
     });
@@ -555,7 +574,7 @@ fn handle_inbound_envelope<'scope, 'env, B>(
     service: &'env MakerService<B>,
     config: &'env CtlDaemonConfig,
     state: &'env Arc<CtlDaemonState>,
-    tx: &mpsc::SyncSender<Envelope>,
+    tx: &OutboundTx,
     inflight: &Arc<AtomicUsize>,
     broker: &mut SessionBrokerState,
     peer_audit_token: AuditToken,
@@ -667,8 +686,8 @@ fn handle_inbound_res_err<B: CadToolBackend>(
     }
 }
 
-fn try_send_logged(tx: &mpsc::SyncSender<Envelope>, env: Envelope, context: &'static str) -> bool {
-    match tx.try_send(env) {
+fn try_send_logged(tx: &OutboundTx, env: Envelope, context: &'static str) -> bool {
+    match tx.try_send(Some(env)) {
         Ok(()) => true,
         Err(mpsc::TrySendError::Full(_)) => {
             let _ = writeln!(
@@ -687,11 +706,8 @@ fn try_send_logged(tx: &mpsc::SyncSender<Envelope>, env: Envelope, context: &'st
     }
 }
 
-pub(super) fn try_send_or_disconnect(
-    tx: &mpsc::SyncSender<Envelope>,
-    env: Envelope,
-) -> Option<SessionExit> {
-    if tx.try_send(env).is_err() {
+pub(super) fn try_send_or_disconnect(tx: &OutboundTx, env: Envelope) -> Option<SessionExit> {
+    if tx.try_send(Some(env)).is_err() {
         Some(SessionExit::Disconnected)
     } else {
         None
@@ -707,7 +723,7 @@ fn handle_inbound_request<'scope, 'env, B>(
     service: &'env MakerService<B>,
     config: &'env CtlDaemonConfig,
     state: &'env Arc<CtlDaemonState>,
-    tx: &mpsc::SyncSender<Envelope>,
+    tx: &OutboundTx,
     inflight: &Arc<AtomicUsize>,
     peer_audit_token: AuditToken,
     max_frame_bytes: usize,
@@ -748,7 +764,7 @@ where
                     peer_audit_token,
                     max_frame_bytes,
                 );
-                let _ = tx_worker.send(response);
+                let _ = tx_worker.send(Some(response));
                 inflight_worker.fetch_sub(1, Ordering::SeqCst);
             });
             None
@@ -840,7 +856,7 @@ where
                     let force = parsed.force.unwrap_or(false);
                     state.draining.store(true, Ordering::SeqCst);
                     if tx
-                        .try_send(build_readiness_envelope(service, true))
+                        .try_send(Some(build_readiness_envelope(service, true)))
                         .is_err()
                     {
                         return Some(SessionExit::Disconnected);
@@ -936,10 +952,23 @@ where
                         accepted: true,
                         exiting: true,
                     };
-                    if let Ok(result) = struct_to_map(&res) {
-                        // Reliable blocking send (bounded by writer_handle's write_timeout) so the
-                        // ACK is never dropped under outbound burst load.
-                        let _ = tx.send(Envelope::ResOk { id, result });
+                    match struct_to_map(&res) {
+                        Ok(result) => {
+                            // Reliable blocking send (bounded by writer_handle's write_timeout) so
+                            // the ACK is never dropped under outbound burst load.
+                            if tx.send(Some(Envelope::ResOk { id, result })).is_err() {
+                                let _ = writeln!(
+                                    std::io::stderr(),
+                                    "owo-maker ctl_daemon: outbound writer disconnected before queueing lifecycle.quit ACK"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let _ = writeln!(
+                                std::io::stderr(),
+                                "owo-maker ctl_daemon: failed serializing lifecycle.quit ACK: {err}"
+                            );
+                        }
                     }
                     Some(SessionExit::LifecycleQuit)
                 }
@@ -973,7 +1002,7 @@ fn handle_inbound_notify<B>(
     params: Map<String, Value>,
     service: &MakerService<B>,
     state: &Arc<CtlDaemonState>,
-    tx: &mpsc::SyncSender<Envelope>,
+    tx: &OutboundTx,
     broker: &mut SessionBrokerState,
 ) -> Option<SessionExit>
 where
@@ -1053,7 +1082,7 @@ fn handle_config_changed_notification<B: CadToolBackend>(
     parsed: &ConfigChangedParams,
     service: &MakerService<B>,
     state: &Arc<CtlDaemonState>,
-    tx: &mpsc::SyncSender<Envelope>,
+    tx: &OutboundTx,
     broker: &mut SessionBrokerState,
 ) {
     if parsed.file != "maker.toml" {

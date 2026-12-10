@@ -846,6 +846,9 @@ pub fn run_local_config_watcher(config_path: PathBuf, state: Arc<CtlDaemonState>
                 false
             }
         };
+        if state.is_shutdown_requested() {
+            break;
+        }
         if changed {
             let _ = state.reload_maker_config_if_changed(&config_path, None);
             if let Some(ref owo_path) = owo_config_path {
@@ -885,7 +888,7 @@ fn read_bounded_file_bytes(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
 }
 
 fn send_struct_ok<T: serde::Serialize>(
-    tx: &mpsc::SyncSender<Envelope>,
+    tx: &mpsc::SyncSender<Option<Envelope>>,
     id: u64,
     value: &T,
 ) -> Option<SessionExit> {
