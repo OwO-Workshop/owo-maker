@@ -140,7 +140,8 @@
     if (typeof timestampUnix !== 'number' || !Number.isFinite(timestampUnix) || timestampUnix <= 0) {
       return '';
     }
-    return new Date(timestampUnix * 1000).toLocaleString();
+    const date = new Date(timestampUnix * 1000);
+    return Number.isNaN(date.getTime()) ? '' : date.toLocaleString();
   }
 
   function renderMakerToml(form) {
@@ -497,9 +498,17 @@
       body.appendChild(reasonField);
 
       const footer = el('div', 'owo-card-footer');
-      const submitBtn = el('button', 'owo-btn owo-btn-primary', 'Propose maker.toml Update');
+      const submitBtn = el(
+        'button',
+        'owo-btn owo-btn-primary',
+        state.isProposing ? 'Staging…' : 'Propose maker.toml Update'
+      );
       submitBtn.id = 'maker-config-submit';
       submitBtn.type = 'submit';
+      if (state.isProposing) {
+        submitBtn.disabled = true;
+        submitBtn.setAttribute('aria-busy', 'true');
+      }
       footer.appendChild(submitBtn);
 
       form.addEventListener('submit', async (event) => {
@@ -570,6 +579,7 @@
       }
       const diffLines = String(card.diff_preview || '').split('\n');
       let approved = false;
+      let shouldRefresh = false;
       try {
         approved = await ui.confirmApproval({
           title: `Approve ${card.wire_tool || 'OwO Maker action'}`,
@@ -580,27 +590,31 @@
           danger: true,
           container: hostEl,
         });
+
+        try {
+          await ui.call('/api/approve/confirm', {
+            id: card.approval_id,
+            decision: approved ? 'approve' : 'deny',
+          });
+          if (ui && typeof ui.toast === 'function') {
+            ui.toast(
+              approved ? `Approved ${card.approval_id}` : `Denied ${card.approval_id}`,
+              approved ? 'ok' : 'warn'
+            );
+          }
+          shouldRefresh = true;
+        } catch (err) {
+          if (ui && typeof ui.toast === 'function') {
+            ui.toast(err.message || 'Failed to submit approval decision', 'error');
+          }
+        }
       } finally {
         state.activeApprovalId = null;
         updateChrome();
       }
 
-      try {
-        await ui.call('/api/approve/confirm', {
-          id: card.approval_id,
-          decision: approved ? 'approve' : 'deny',
-        });
-        if (ui && typeof ui.toast === 'function') {
-          ui.toast(
-            approved ? `Approved ${card.approval_id}` : `Denied ${card.approval_id}`,
-            approved ? 'ok' : 'warn'
-          );
-        }
+      if (shouldRefresh) {
         await refresh();
-      } catch (err) {
-        if (ui && typeof ui.toast === 'function') {
-          ui.toast(err.message || 'Failed to submit approval decision', 'error');
-        }
       }
       return approved;
     }
@@ -799,7 +813,6 @@
 
   const api = Object.freeze({
     VALID_SECTIONS,
-    formatRunTimestamp,
     hydrateFragmentToken,
     parseToolPayload,
     renderMakerToml,

@@ -11,10 +11,6 @@
   flex-wrap: wrap;
 }
 
-.owo-topbar-title {
-  min-width: 0;
-}
-
 .owo-topbar-subtitle {
   margin-top: 2px;
   font-size: 12px;
@@ -45,10 +41,8 @@
 
 /* Keep status pill labels at WCAG AA/AAA contrast across all 9 themes while preserving semantic status dots. */
 .owo-pill {
-  font-size: var(--owo-font-mono-min);
   white-space: nowrap;
   flex-shrink: 0;
-  color: var(--owo-text-primary);
 }
 
 .owo-pill.owo-pill--idle,
@@ -58,10 +52,6 @@
 .owo-pill.owo-pill--alert,
 .owo-pill.owo-pill--sleeping {
   color: var(--owo-text-primary);
-}
-
-.owo-pill--idle::before {
-  background: var(--owo-state-idle);
 }
 
 .owo-pill--thinking::before {
@@ -141,7 +131,7 @@
 .maker-row-meta {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: var(--owo-space-1);
   min-width: 0;
   flex: 1 1 200px;
   overflow-wrap: anywhere;

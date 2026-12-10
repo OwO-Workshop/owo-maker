@@ -403,10 +403,18 @@ test('Recent Runs formats timestamps, renders category tags in ALL view, and sho
       summary: 'enclosure.step built',
       timestamp_unix: 1733700000,
     },
+    {
+      wire_tool: 'owo_maker_dfm_check',
+      category: 'dfm',
+      status: 'ok',
+      summary: 'out-of-range timestamp ignored',
+      timestamp_unix: 1e16,
+    },
   ];
   controller.render();
   const allText = doc._main.collectText();
   assert.doesNotMatch(allText, /@1733700000/);
+  assert.doesNotMatch(allText, /Invalid Date/);
   assert.ok(
     doc._main.findAll((n) => n.className.includes('maker-category-tag') && n.textContent === 'MCAD').length === 1,
     'expected MCAD category tag in ALL view'
